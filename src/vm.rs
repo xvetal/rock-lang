@@ -263,7 +263,7 @@ mod tests {
         let program = Parser::new(tokenize(input).unwrap()).parse().unwrap();
         let checked = check(&program, &Env::default());
         assert_eq!(checked.errors, []);
-        let bytecode = compile(&program, &checked.fields, &Scope::default());
+        let bytecode = compile(&program, &checked.resolved, &Scope::default());
         let mut out = Vec::new();
         let result = Vm::new(&mut out).run(&bytecode);
         (result, String::from_utf8(out).unwrap())
@@ -293,7 +293,7 @@ mod tests {
                 if let Some(error) = checked.errors.first() {
                     return Err(error.to_string());
                 }
-                let bytecode = compile(&program, &checked.fields, &scope);
+                let bytecode = compile(&program, &checked.resolved, &scope);
                 let value = vm.run(&bytecode).map_err(|e| e.to_string())?;
                 env = checked.env;
                 scope = bytecode.scope;
@@ -1076,6 +1076,53 @@ mod tests {
                 "struct P { x: int } fn f(mut p: P) -> P { p.x = 5; p } let p = P { x: 1 }; [f(p).x, p.x]"
             ),
             Ok(Value::Array(Rc::new(vec![Value::Int(5), Value::Int(1)])))
+        );
+    }
+
+    #[test]
+    fn methods() {
+        assert_eq!(
+            output(
+                "struct P { x: int, y: int }
+                 impl P {
+                     fn len2(self) -> int { self.x * self.x + self.y * self.y }
+                     fn shifted(self, dx: int) -> P { P { x: self.x + dx, y: self.y } }
+                     fn grow(mut self) -> int { self.x += 1; self.x }
+                 }
+                 let p = P { x: 3, y: 4 };
+                 print(p.len2()); print(p.shifted(1).shifted(-7).len2());
+                 print(p.grow()); print(p.x);
+                 print([p.shifted(2)][0].x);"
+            ),
+            "25\n25\n4\n3\n5\n"
+        );
+        assert_eq!(
+            output(
+                "struct P {} impl P { fn f(self, n: int) -> P { print(n); self } }
+                 fn p(n: int) -> P { print(n); P {} }
+                 p(1).f(2).f(3);"
+            ),
+            "1\n2\n3\n"
+        );
+    }
+
+    #[test]
+    fn session_keeps_methods() {
+        assert_eq!(
+            session(&[
+                "struct P { x: int } impl P { fn get(self) -> int { self.x } }",
+                "let p = P { x: 1 };",
+                "impl P { fn twice(self) -> int { self.get() * 2 } }",
+                "impl P { fn get(self) -> int { 0 } }",
+                "p.twice()"
+            ]),
+            [
+                Ok(Value::Unit),
+                Ok(Value::Unit),
+                Ok(Value::Unit),
+                Err("1:13: duplicate method: get".to_string()),
+                Ok(Value::Int(2)),
+            ]
         );
     }
 

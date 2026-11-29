@@ -3,6 +3,7 @@ use std::fmt;
 
 use crate::ast::{
     Access, BinaryOp, Block, Expr, ExprKind, FnDecl, Iterable, Program, Stmt, Type, UnaryOp,
+    method_name,
 };
 use crate::lexer::Pos;
 
@@ -24,6 +25,7 @@ pub enum CheckErrorKind {
     UndefinedFunction(String),
     AssignToImmutable(String),
     DuplicateFunction(String),
+    DuplicateMethod(String),
     Mismatch {
         expected: Type,
         found: Type,
@@ -57,6 +59,11 @@ pub enum CheckErrorKind {
         name: String,
     },
     NoFields(Type),
+    UnknownMethod {
+        method: String,
+        name: String,
+    },
+    NoMethods(Type),
 }
 
 impl CheckErrorKind {
@@ -74,6 +81,7 @@ impl fmt::Display for CheckErrorKind {
                 write!(f, "cannot assign to immutable variable: {name}")
             }
             CheckErrorKind::DuplicateFunction(name) => write!(f, "duplicate function: {name}"),
+            CheckErrorKind::DuplicateMethod(name) => write!(f, "duplicate method: {name}"),
             CheckErrorKind::Mismatch { expected, found } => {
                 write!(f, "expected {expected}, found {found}")
             }
@@ -111,6 +119,10 @@ impl fmt::Display for CheckErrorKind {
                 write!(f, "unknown field {field} in {name}")
             }
             CheckErrorKind::NoFields(ty) => write!(f, "{ty} has no fields"),
+            CheckErrorKind::UnknownMethod { method, name } => {
+                write!(f, "no method {method} on {name}")
+            }
+            CheckErrorKind::NoMethods(ty) => write!(f, "{ty} has no methods"),
         }
     }
 }
@@ -188,7 +200,9 @@ impl Local {
 
     fn warnings(&self) -> Vec<Warning> {
         let mut warnings = Vec::new();
-        if !self.used && !self.name.starts_with('_') {
+        // A method cannot leave out `self`, so it is not asked to use it.
+        let unused = !self.used && !self.name.starts_with('_') && self.name != "self";
+        if unused {
             warnings.push(WarningKind::UnusedVariable(self.name.clone()).at(self.pos));
         }
         if self.mutable && !self.assigned {
@@ -198,43 +212,47 @@ impl Local {
     }
 }
 
-// The place of each field read in its struct, by the position of the field
-// name. Only the checker knows which struct `p` in `p.x` is.
-pub type Fields = HashMap<Pos, usize>;
+// What each field and method name refers to, by its position. Only the
+// checker knows which struct `p` in `p.x` is.
+#[derive(Debug, Default)]
+pub struct Resolved {
+    // The place of the field in its struct.
+    pub fields: HashMap<Pos, usize>,
+    // The name the method is called by.
+    pub methods: HashMap<Pos, String>,
+}
 
 #[derive(Debug)]
 pub struct Checked {
     pub env: Env,
     pub errors: Vec<CheckError>,
     pub warnings: Vec<Warning>,
-    pub fields: Fields,
+    pub resolved: Resolved,
 }
 
 pub fn check(program: &Program, env: &Env) -> Checked {
     let (structs, struct_errors) = declare_structs(program, env);
-    let decls: Vec<&FnDecl> = program
-        .stmts
-        .iter()
-        .filter_map(|stmt| match stmt {
-            Stmt::Fn(decl) => Some(decl),
-            _ => None,
-        })
-        .collect();
+    let decls = program.functions();
     let mut functions = env.functions.clone();
     functions.extend(
         decls
             .iter()
-            .map(|decl| (decl.name.clone(), resolve(&decl.ty(), &structs))),
+            .map(|(name, decl)| (name.clone(), resolve(&decl.ty(), &structs))),
     );
 
     let mut checker = Checker::new(&functions, &structs, env.locals.clone(), Type::Unit);
     checker.errors.extend(struct_errors);
-    for (i, decl) in decls.iter().enumerate() {
-        if decls[..i].iter().any(|other| other.name == decl.name) {
-            checker.error(
-                CheckErrorKind::DuplicateFunction(decl.name.clone()),
-                decl.pos,
-            );
+    for (i, (name, decl)) in decls.iter().enumerate() {
+        let twice = decls[..i].iter().any(|(other, _)| other == name);
+        if name != &decl.name {
+            // Unlike a function, a method cannot be declared again on a later
+            // line of the REPL, as a struct cannot.
+            let earlier = env.functions.iter().any(|(other, _)| other == name);
+            if twice || earlier {
+                checker.error(CheckErrorKind::DuplicateMethod(decl.name.clone()), decl.pos);
+            }
+        } else if twice {
+            checker.error(CheckErrorKind::DuplicateFunction(name.clone()), decl.pos);
         }
         checker.function(decl);
     }
@@ -247,7 +265,7 @@ pub fn check(program: &Program, env: &Env) -> Checked {
         locals,
         mut errors,
         warnings,
-        fields,
+        resolved,
         ..
     } = checker;
     errors.sort_by_key(|e| e.pos);
@@ -259,7 +277,7 @@ pub fn check(program: &Program, env: &Env) -> Checked {
         },
         errors,
         warnings,
-        fields,
+        resolved,
     }
 }
 
@@ -430,7 +448,7 @@ struct Checker<'a> {
     diverges: bool,
     errors: Vec<CheckError>,
     warnings: Vec<Warning>,
-    fields: Fields,
+    resolved: Resolved,
 }
 
 impl<'a> Checker<'a> {
@@ -448,7 +466,7 @@ impl<'a> Checker<'a> {
             diverges: false,
             errors: Vec::new(),
             warnings: Vec::new(),
-            fields: Fields::new(),
+            resolved: Resolved::default(),
         }
     }
 
@@ -489,7 +507,8 @@ impl<'a> Checker<'a> {
         body.end_scope(0);
         self.errors.extend(body.errors);
         self.warnings.extend(body.warnings);
-        self.fields.extend(body.fields);
+        self.resolved.fields.extend(body.resolved.fields);
+        self.resolved.methods.extend(body.resolved.methods);
     }
 
     fn stmts(&mut self, stmts: &[Stmt]) {
@@ -540,7 +559,7 @@ impl<'a> Checker<'a> {
                 Stmt::Expr(expr) => {
                     self.expr(expr);
                 }
-                Stmt::Fn(_) | Stmt::Struct(_) => {}
+                Stmt::Fn(_) | Stmt::Struct(_) | Stmt::Impl(_) => {}
             }
         }
     }
@@ -824,12 +843,19 @@ impl<'a> Checker<'a> {
                 (Type::Array(element), Access::Index(_)) => *element,
                 (ty @ (Type::Str | Type::Array(_)), Access::Slice { .. }) => ty,
                 (Type::Struct(name), Access::Field(field)) => self.field(&name, field, *step_pos),
+                (Type::Struct(name), Access::Method { name: method, args }) => {
+                    self.method(&name, method, args, *step_pos)
+                }
                 (ty @ (Type::Error | Type::Never), _) => ty,
                 (other, Access::Index(_)) => self.error(CheckErrorKind::NotIndexable(other), pos),
                 (other, Access::Slice { .. }) => {
                     self.error(CheckErrorKind::NotSliceable(other), pos)
                 }
                 (other, Access::Field(_)) => self.error(CheckErrorKind::NoFields(other), *step_pos),
+                (other, Access::Method { args, .. }) => {
+                    self.args(args);
+                    self.error(CheckErrorKind::NoMethods(other), *step_pos)
+                }
             };
             for bound in step.exprs() {
                 let found = self.expr(bound);
@@ -853,8 +879,29 @@ impl<'a> Checker<'a> {
             };
             return self.error(kind, pos);
         };
-        self.fields.insert(pos, place);
+        self.resolved.fields.insert(pos, place);
         info.fields[place].1.clone()
+    }
+
+    fn method(&mut self, name: &str, method: &str, args: &[Expr], pos: Pos) -> Type {
+        let full = method_name(name, method);
+        let Some((_, ty)) = self.functions.iter().rev().find(|(f, _)| *f == full) else {
+            self.args(args);
+            let kind = CheckErrorKind::UnknownMethod {
+                method: method.to_string(),
+                name: name.to_string(),
+            };
+            return self.error(kind, pos);
+        };
+        let Type::Fn { params, ret } = ty.clone() else {
+            panic!("a method is a function");
+        };
+        self.resolved.methods.insert(pos, full);
+        let callee = Type::Fn {
+            params: params[1..].to_vec(),
+            ret,
+        };
+        self.call(method, callee, args, pos)
     }
 
     // The type of a variable, possibly followed by indexes and fields, that is
@@ -1067,6 +1114,11 @@ mod tests {
             "struct P { x: int, a: [int] } let mut p = P { x: 1, a: [] };
              p.x = 2; p.x += 1; push(p.a, p.x); p.a[0] -= 1; p",
             r#"struct P { s: str } let mut ps = [P { s: "a" }]; ps[0].s += "b"; ps"#,
+            "impl P { fn twice(self) -> P { P { x: self.add(self.x) } } }
+             struct P { x: int }
+             impl P { fn add(mut self, n: int) -> int { self.x += n; self.x } fn x(self) {} }
+             let p = P { x: 1 }; p.twice().x + p.add(2)",
+            "struct P {} impl P { fn f(self) -> int { 1 } } fn f(self_: P) -> int { self_.f() } f(P {})",
         ] {
             assert_eq!(check_program(input).errors, [], "{input}");
         }
@@ -1757,6 +1809,46 @@ mod tests {
         assert_eq!(
             error("struct P { x: int } let mut p = P { x: 1 }; push(p.x, 1);"),
             "1:52: expected array, found int"
+        );
+    }
+
+    #[test]
+    fn method_errors() {
+        assert_eq!(
+            errors(
+                "struct P { x: int } impl P { fn f(self) {} fn f(self) {} } impl P { fn f(self) {} }"
+            ),
+            ["1:47: duplicate method: f", "1:72: duplicate method: f"]
+        );
+        assert_eq!(
+            errors(
+                r#"struct P { x: int } impl P { fn f(self, n: int) -> int { n } }
+                   let p = P { x: 1 }; p.g(); p.x(); p.f(); p.f("a"); p.f(1) + true;"#
+            ),
+            [
+                "2:42: no method g on P",
+                "2:49: no method x on P",
+                "2:56: f expects 1 argument, got 0",
+                "2:65: expected int, found str",
+                "2:80: expected int, found bool"
+            ]
+        );
+        assert_eq!(
+            errors("let n = 1; n.f(m); [1].len(); impl Q { fn f(self) {} }"),
+            [
+                "1:14: int has no methods",
+                "1:16: undefined variable: m",
+                "1:24: [int] has no methods",
+                "1:36: unknown type: Q"
+            ]
+        );
+        assert_eq!(
+            error("struct P {} impl P { fn f(self) {} } let p = P {}; push(p.f(), 1);"),
+            "1:59: can only push to a variable or an element of one"
+        );
+        assert_eq!(
+            warnings("struct P {} impl P { fn f(mut self) {} }"),
+            ["1:31: variable does not need to be mutable: self"]
         );
     }
 }

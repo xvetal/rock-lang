@@ -3,7 +3,7 @@ use std::rc::Rc;
 use crate::ast::{
     Access, BinaryOp, Block, Expr, ExprKind, FnDecl, Iterable, LogicalOp, Program, Stmt,
 };
-use crate::checker::Fields;
+use crate::checker::Resolved;
 use crate::chunk::{Bytecode, Chunk, Function, Op, Step, indexes};
 use crate::lexer::Pos;
 use crate::value::StructDef;
@@ -15,17 +15,10 @@ pub struct Scope {
     structs: Vec<Rc<StructDef>>,
 }
 
-pub fn compile(program: &Program, fields: &Fields, scope: &Scope) -> Bytecode {
-    let decls: Vec<&FnDecl> = program
-        .stmts
-        .iter()
-        .filter_map(|stmt| match stmt {
-            Stmt::Fn(decl) => Some(decl),
-            _ => None,
-        })
-        .collect();
+pub fn compile(program: &Program, resolved: &Resolved, scope: &Scope) -> Bytecode {
+    let decls = program.functions();
     let mut names = scope.functions.clone();
-    names.extend(decls.iter().map(|decl| decl.name.clone()));
+    names.extend(decls.iter().map(|(name, _)| name.clone()));
     let mut structs = scope.structs.clone();
     structs.extend(program.stmts.iter().filter_map(|stmt| match stmt {
         Stmt::Struct(decl) => Some(Rc::new(StructDef {
@@ -36,10 +29,10 @@ pub fn compile(program: &Program, fields: &Fields, scope: &Scope) -> Bytecode {
     }));
     let functions = decls
         .iter()
-        .map(|decl| function(decl, &names, &structs, fields))
+        .map(|(name, decl)| function(name, decl, &names, &structs, resolved))
         .collect();
 
-    let mut compiler = Compiler::new(&names, &structs, fields, scope.locals.clone());
+    let mut compiler = Compiler::new(&names, &structs, resolved, scope.locals.clone());
     compiler.stmts(&program.stmts);
     if let Some(expr) = &program.expr {
         compiler.expr(expr);
@@ -61,27 +54,29 @@ pub fn compile(program: &Program, fields: &Fields, scope: &Scope) -> Bytecode {
 }
 
 fn function(
+    name: &str,
     decl: &FnDecl,
     names: &[String],
     structs: &[Rc<StructDef>],
-    fields: &Fields,
+    resolved: &Resolved,
 ) -> Rc<Function> {
     let params = decl.params.iter().map(|p| p.name.clone()).collect();
-    let mut compiler = Compiler::new(names, structs, fields, params);
+    let mut compiler = Compiler::new(names, structs, resolved, params);
     compiler.block(&decl.body, decl.pos);
     compiler.chunk.emit(Op::Return, decl.pos);
     Rc::new(Function {
-        name: decl.name.clone(),
+        name: name.to_string(),
         chunk: compiler.chunk,
     })
 }
 
 const RESOLVED: &str = "the checker resolves every name";
+const NOT_A_PLACE: &str = "a slice or a method result is never assigned to";
 
 struct Compiler<'a> {
     functions: &'a [String],
     structs: &'a [Rc<StructDef>],
-    fields: &'a Fields,
+    resolved: &'a Resolved,
     chunk: Chunk,
     locals: Vec<String>,
     temps: usize,
@@ -100,13 +95,13 @@ impl<'a> Compiler<'a> {
     fn new(
         functions: &'a [String],
         structs: &'a [Rc<StructDef>],
-        fields: &'a Fields,
+        resolved: &'a Resolved,
         locals: Vec<String>,
     ) -> Self {
         Self {
             functions,
             structs,
-            fields,
+            resolved,
             chunk: Chunk::default(),
             locals,
             temps: 0,
@@ -152,7 +147,7 @@ impl<'a> Compiler<'a> {
                     self.expr(expr);
                     self.chunk.emit(Op::Pop, expr.pos);
                 }
-                Stmt::Fn(_) | Stmt::Struct(_) => {}
+                Stmt::Fn(_) | Stmt::Struct(_) | Stmt::Impl(_) => {}
             }
         }
     }
@@ -262,33 +257,7 @@ impl<'a> Compiler<'a> {
                 };
                 self.chunk.emit(op, pos);
             }
-            ExprKind::Access { target, path } => {
-                self.expr(target);
-                for (pos, step) in path {
-                    self.temps += 1;
-                    let op = match step {
-                        Access::Index(index) => {
-                            self.expr(index);
-                            Op::Index
-                        }
-                        Access::Slice { start, end } => {
-                            let bounds: Vec<&Expr> = step.exprs().collect();
-                            for bound in &bounds {
-                                self.expr(bound);
-                                self.temps += 1;
-                            }
-                            self.temps -= bounds.len();
-                            Op::Slice {
-                                start: start.is_some(),
-                                end: end.is_some(),
-                            }
-                        }
-                        Access::Field(_) => Op::Field(self.field(*pos)),
-                    };
-                    self.temps -= 1;
-                    self.chunk.emit(op, *pos);
-                }
-            }
+            ExprKind::Access { target, path } => self.access(target, path),
             ExprKind::Block(block) => self.block(block, pos),
             ExprKind::If {
                 cond,
@@ -464,8 +433,66 @@ impl<'a> Compiler<'a> {
         self.chunk.emit(Op::Push { slot, path }, pos);
     }
 
+    // A method takes the value before it as its first argument, which must
+    // follow the function on the stack, so the path is compiled from its
+    // last method backwards.
+    fn access(&mut self, target: &Expr, path: &[(Pos, Access)]) {
+        let last = path
+            .iter()
+            .rposition(|(_, step)| matches!(step, Access::Method { .. }));
+        let rest = match last {
+            Some(i) => {
+                let (pos, Access::Method { args, .. }) = &path[i] else {
+                    unreachable!("rposition finds a method");
+                };
+                let name = self.resolved.methods.get(pos).expect(RESOLVED);
+                let callee = self.lookup(name).expect(RESOLVED);
+                self.chunk.emit(callee, *pos);
+                self.temps += 1;
+                self.access(target, &path[..i]);
+                self.temps += 1;
+                for arg in args {
+                    self.expr(arg);
+                    self.temps += 1;
+                }
+                self.temps -= args.len() + 2;
+                self.chunk.emit(Op::Call(args.len() + 1), *pos);
+                &path[i + 1..]
+            }
+            None => {
+                self.expr(target);
+                path
+            }
+        };
+        for (pos, step) in rest {
+            self.temps += 1;
+            let op = match step {
+                Access::Index(index) => {
+                    self.expr(index);
+                    Op::Index
+                }
+                Access::Slice { start, end } => {
+                    let bounds: Vec<&Expr> = step.exprs().collect();
+                    for bound in &bounds {
+                        self.expr(bound);
+                        self.temps += 1;
+                    }
+                    self.temps -= bounds.len();
+                    Op::Slice {
+                        start: start.is_some(),
+                        end: end.is_some(),
+                    }
+                }
+                Access::Field(_) => Op::Field(self.field(*pos)),
+                Access::Method { .. } => unreachable!("the last method is called above"),
+            };
+            self.temps -= 1;
+            self.chunk.emit(op, *pos);
+        }
+    }
+
     fn field(&self, pos: Pos) -> usize {
-        *self.fields.get(&pos).expect(RESOLVED)
+        *self.resolved.fields.get(&pos).expect(RESOLVED)
     }
 
     // Leaves the indexes on the stack, counted in `temps`.
@@ -479,7 +506,7 @@ impl<'a> Compiler<'a> {
                     Step::Index
                 }
                 Access::Field(_) => Step::Field(self.field(*pos)),
-                Access::Slice { .. } => panic!("the checker rejects assignment to a slice"),
+                Access::Slice { .. } | Access::Method { .. } => panic!("{NOT_A_PLACE}"),
             });
         }
         steps
@@ -507,7 +534,7 @@ impl<'a> Compiler<'a> {
                     Step::Index
                 }
                 Access::Field(_) => Step::Field(self.field(*step_pos)),
-                Access::Slice { .. } => panic!("the checker rejects assignment to a slice"),
+                Access::Slice { .. } | Access::Method { .. } => panic!("{NOT_A_PLACE}"),
             });
         }
         let depth = indexes(&steps);
@@ -607,7 +634,7 @@ mod tests {
         let program = Parser::new(tokenize(input).unwrap()).parse().unwrap();
         let checked = check(&program, &Env::default());
         assert_eq!(checked.errors, []);
-        compile(&program, &checked.fields, &Scope::default())
+        compile(&program, &checked.resolved, &Scope::default())
             .main
             .chunk
             .code
@@ -935,7 +962,7 @@ mod tests {
             Parser::new(tokenize("fn add(a: int, b: int) -> int { let c = a + b; c }").unwrap())
                 .parse()
                 .unwrap();
-        let bytecode = compile(&program, &Fields::new(), &Scope::default());
+        let bytecode = compile(&program, &Resolved::default(), &Scope::default());
         assert_eq!(
             bytecode.functions[0].chunk.code,
             [
@@ -1043,6 +1070,28 @@ mod tests {
                     path: vec![Step::Field(1)]
                 },
                 Op::GetLocal(0)
+            ]
+        );
+    }
+
+    #[test]
+    fn method_call() {
+        assert_eq!(
+            code("struct P {} impl P { fn f(self, n: int) -> P { self } } P {}.f(1).f(2)"),
+            [
+                Op::Function(0),
+                Op::Function(0),
+                Op::Struct {
+                    def: Rc::new(StructDef {
+                        name: "P".to_string(),
+                        fields: vec![],
+                    }),
+                    fields: vec![]
+                },
+                Op::Int(1),
+                Op::Call(2),
+                Op::Int(2),
+                Op::Call(2)
             ]
         );
     }
@@ -1158,7 +1207,7 @@ mod tests {
     #[test]
     fn positions_follow_code() {
         let program = Parser::new(tokenize("1 +\n  2").unwrap()).parse().unwrap();
-        let bytecode = compile(&program, &Fields::new(), &Scope::default());
+        let bytecode = compile(&program, &Resolved::default(), &Scope::default());
         let positions: Vec<String> = bytecode
             .main
             .chunk

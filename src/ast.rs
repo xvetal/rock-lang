@@ -117,6 +117,11 @@ pub enum Access {
         end: Option<Expr>,
     },
     Field(String),
+    // `a.f(x)`, located at the method name.
+    Method {
+        name: String,
+        args: Vec<Expr>,
+    },
 }
 
 impl Access {
@@ -124,7 +129,7 @@ impl Access {
         let (first, second) = match self {
             Access::Index(index) => (Some(index), None),
             Access::Slice { start, end } => (start.as_ref(), end.as_ref()),
-            Access::Field(_) => (None, None),
+            Access::Field(_) | Access::Method { .. } => (None, None),
         };
         first.into_iter().chain(second)
     }
@@ -144,6 +149,9 @@ impl Expr {
             ExprKind::Access { target, path } => (&**target, &path[..]),
             _ => (self, &[][..]),
         };
+        if has_method(path) {
+            return None;
+        }
         match &var.kind {
             ExprKind::Var(name) => Some(Place {
                 name,
@@ -153,6 +161,12 @@ impl Expr {
             _ => None,
         }
     }
+}
+
+// A change through a method would go to the value it returns and be lost.
+pub fn has_method(path: &[(Pos, Access)]) -> bool {
+    path.iter()
+        .any(|(_, step)| matches!(step, Access::Method { .. }))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -247,6 +261,20 @@ pub struct StructDecl {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct ImplDecl {
+    pub name: String,
+    pub pos: Pos,
+    // Each method has `self` as its first parameter.
+    pub methods: Vec<FnDecl>,
+}
+
+// The name a method is called by: `Point.len` for `len` in `impl Point`.
+// No other function can have it, as a name cannot contain a dot.
+pub fn method_name(ty: &str, method: &str) -> String {
+    format!("{ty}.{method}")
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum Stmt {
     Let {
         name: String,
@@ -265,6 +293,7 @@ pub enum Stmt {
     },
     Fn(FnDecl),
     Struct(StructDecl),
+    Impl(ImplDecl),
     Expr(Expr),
 }
 
@@ -275,4 +304,24 @@ pub struct Program {
     // Each struct name written in a type, such as `Point` in `[Point]`, so
     // that the checker can report an unknown one where it is written.
     pub type_names: Vec<(String, Pos)>,
+}
+
+impl Program {
+    // The functions and methods declared in the program, with the names
+    // they are called by.
+    pub fn functions(&self) -> Vec<(String, &FnDecl)> {
+        let mut functions = Vec::new();
+        for stmt in &self.stmts {
+            match stmt {
+                Stmt::Fn(decl) => functions.push((decl.name.clone(), decl)),
+                Stmt::Impl(decl) => functions.extend(
+                    decl.methods
+                        .iter()
+                        .map(|method| (method_name(&decl.name, &method.name), method)),
+                ),
+                _ => {}
+            }
+        }
+        functions
+    }
 }

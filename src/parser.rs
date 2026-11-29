@@ -1,8 +1,8 @@
 use std::fmt;
 
 use crate::ast::{
-    Access, BinaryOp, Block, Expr, ExprKind, Field, FnDecl, Iterable, LogicalOp, Param, Program,
-    Stmt, StructDecl, Type, UnaryOp,
+    Access, BinaryOp, Block, Expr, ExprKind, Field, FnDecl, ImplDecl, Iterable, LogicalOp, Param,
+    Program, Stmt, StructDecl, Type, UnaryOp, has_method,
 };
 use crate::lexer::{Located, Pos, Token};
 
@@ -25,7 +25,9 @@ pub enum ParseErrorKind {
     IntegerTooLarge,
     NestedFn,
     NestedStruct,
+    NestedImpl,
     ReturnOutsideFn,
+    SelfOutsideMethod,
     BreakOutsideLoop,
     ContinueOutsideLoop,
     TooDeep,
@@ -57,7 +59,11 @@ impl fmt::Display for ParseErrorKind {
             ParseErrorKind::NestedStruct => {
                 write!(f, "structs can only be declared at the top level")
             }
+            ParseErrorKind::NestedImpl => {
+                write!(f, "impl blocks can only be declared at the top level")
+            }
             ParseErrorKind::ReturnOutsideFn => write!(f, "'return' outside of a function"),
+            ParseErrorKind::SelfOutsideMethod => write!(f, "'self' outside of a method"),
             ParseErrorKind::BreakOutsideLoop => write!(f, "'break' outside of a loop"),
             ParseErrorKind::ContinueOutsideLoop => write!(f, "'continue' outside of a loop"),
             ParseErrorKind::TooDeep => {
@@ -74,6 +80,7 @@ pub struct Parser {
     tokens: Vec<Located>,
     pos: usize,
     in_fn: bool,
+    in_method: bool,
     in_loop: bool,
     // False in the condition of `if` and `while` and after `in`, where
     // `x {` starts the body, not a struct literal.
@@ -89,6 +96,7 @@ impl Parser {
             tokens,
             pos: 0,
             in_fn: false,
+            in_method: false,
             in_loop: false,
             struct_literals: true,
             type_names: Vec::new(),
@@ -137,6 +145,8 @@ impl Parser {
                 Token::Fn => Err(ParseErrorKind::NestedFn.at(pos)),
                 Token::Struct if top_level => self.struct_decl(),
                 Token::Struct => Err(ParseErrorKind::NestedStruct.at(pos)),
+                Token::Impl if top_level => self.impl_decl(),
+                Token::Impl => Err(ParseErrorKind::NestedImpl.at(pos)),
                 _ => match self.expr() {
                     Ok(value) => {
                         let pos = self.peek_pos();
@@ -186,7 +196,7 @@ impl Parser {
     }
 
     // Records the error and skips the rest of the broken statement: up to and
-    // including `;`, or up to `}`, `let`, `fn` or `struct`, unless they are
+    // including `;`, or up to `}`, `let`, `fn`, `struct` or `impl`, unless they are
     // inside brackets opened while skipping.
     fn recover(&mut self, error: ParseError, start: usize) {
         // The failed rule may have consumed the token it complains about.
@@ -213,7 +223,7 @@ impl Parser {
                     self.advance();
                     return;
                 }
-                Token::RBrace | Token::Let | Token::Fn | Token::Struct => return,
+                Token::RBrace | Token::Let | Token::Fn | Token::Struct | Token::Impl => return,
                 _ => {}
             }
             skip = false;
@@ -245,23 +255,91 @@ impl Parser {
     }
 
     fn fn_decl(&mut self) -> Result<Stmt, ParseError> {
+        Ok(Stmt::Fn(self.function(None)?))
+    }
+
+    // `receiver` is the struct of the `impl` block that declares a method.
+    fn function(&mut self, receiver: Option<&str>) -> Result<FnDecl, ParseError> {
         self.advance();
         let pos = self.peek_pos();
         let name = self.ident("function name after 'fn'")?;
         self.expect(Token::LParen, "'('")?;
-        let params = self.list(Token::RParen, Self::param)?;
+        let close = self.peek_pos();
+        let mut receiver_left = receiver;
+        let params = self.list(Token::RParen, |p| match receiver_left.take() {
+            Some(ty) => p.self_param(ty),
+            None => p.param(),
+        })?;
+        // The list was empty, so a method lacks `self`.
+        if receiver_left.is_some() {
+            return Err(ParseErrorKind::Expected {
+                what: "'self'",
+                found: Token::RParen,
+            }
+            .at(close));
+        }
         let ret = self.ret_type()?;
         self.expect(Token::LBrace, "'{'")?;
         self.in_fn = true;
+        self.in_method = receiver.is_some();
         let body = self.block()?;
         self.in_fn = false;
-        Ok(Stmt::Fn(FnDecl {
+        self.in_method = false;
+        Ok(FnDecl {
             name,
             pos,
             params,
             ret,
             body,
-        }))
+        })
+    }
+
+    fn self_param(&mut self, ty: &str) -> Result<Param, ParseError> {
+        let mutable = self.mutable();
+        let pos = self.peek_pos();
+        self.expect(Token::SelfValue, "'self'")?;
+        Ok(Param {
+            name: "self".to_string(),
+            mutable,
+            ty: Type::Struct(ty.to_string()),
+            pos,
+        })
+    }
+
+    // A broken method, or anything else in the block, is skipped as a
+    // statement would be, so the methods after it are still parsed.
+    fn impl_decl(&mut self) -> Result<Stmt, ParseError> {
+        self.advance();
+        let pos = self.peek_pos();
+        let name = self.ident("struct name after 'impl'")?;
+        self.type_names.push((name.clone(), pos));
+        self.expect(Token::LBrace, "'{'")?;
+        let mut methods = Vec::new();
+        loop {
+            let start = self.pos;
+            match self.peek() {
+                Token::RBrace => {
+                    self.advance();
+                    return Ok(Stmt::Impl(ImplDecl { name, pos, methods }));
+                }
+                Token::Fn => match self.function(Some(&name)) {
+                    Ok(method) => methods.push(method),
+                    Err(error) => self.recover(error, start),
+                },
+                other => {
+                    let error = ParseErrorKind::Expected {
+                        what: "'fn' or '}'",
+                        found: other.clone(),
+                    }
+                    .at(self.peek_pos());
+                    // Nothing is left to skip.
+                    if other == &Token::Eof {
+                        return Err(error);
+                    }
+                    self.recover(error, start);
+                }
+            }
+        }
     }
 
     fn struct_decl(&mut self) -> Result<Stmt, ParseError> {
@@ -361,8 +439,9 @@ impl Parser {
             ExprKind::Access { target, path } => (*target, path),
             _ => (target, Vec::new()),
         };
-        let ExprKind::Var(name) = var.kind else {
-            return Err(ParseErrorKind::Unexpected(token).at(op_pos));
+        let name = match var.kind {
+            ExprKind::Var(name) if !has_method(&path) => name,
+            _ => return Err(ParseErrorKind::Unexpected(token).at(op_pos)),
         };
         let value = self.expr()?;
         self.expect(Token::Semicolon, "';'")?;
@@ -509,7 +588,15 @@ impl Parser {
                     self.advance();
                     let pos = self.peek_pos();
                     let name = self.ident("field name after '.'")?;
-                    path.push((pos, Access::Field(name)));
+                    let step = if self.peek() == &Token::LParen {
+                        self.advance();
+                        let args =
+                            self.with_struct_literals(true, |p| p.list(Token::RParen, Self::expr))?;
+                        Access::Method { name, args }
+                    } else {
+                        Access::Field(name)
+                    };
+                    path.push((pos, step));
                 }
                 _ => break,
             }
@@ -579,6 +666,8 @@ impl Parser {
             Token::For => self.for_expr(pos),
             Token::Return if self.in_fn => self.return_expr(pos),
             Token::Return => Err(ParseErrorKind::ReturnOutsideFn.at(pos)),
+            Token::SelfValue if self.in_method => Ok(ExprKind::Var("self".to_string()).at(pos)),
+            Token::SelfValue => Err(ParseErrorKind::SelfOutsideMethod.at(pos)),
             Token::Break if self.in_loop => Ok(ExprKind::Break.at(pos)),
             Token::Break => Err(ParseErrorKind::BreakOutsideLoop.at(pos)),
             Token::Continue if self.in_loop => Ok(ExprKind::Continue.at(pos)),
@@ -926,6 +1015,7 @@ mod tests {
                 Access::Index(index) => strip(index),
                 Access::Slice { start, end } => start.iter_mut().chain(end).for_each(strip),
                 Access::Field(_) => {}
+                Access::Method { args, .. } => args.iter_mut().for_each(strip),
             }
         }
     }
@@ -956,16 +1046,22 @@ mod tests {
                 strip_path(path);
                 strip(value);
             }
-            Stmt::Fn(decl) => {
+            Stmt::Fn(decl) => strip_fn(decl),
+            Stmt::Impl(decl) => {
                 decl.pos = NO_POS;
-                decl.params.iter_mut().for_each(|p| p.pos = NO_POS);
-                strip_block(&mut decl.body);
+                decl.methods.iter_mut().for_each(strip_fn);
             }
             Stmt::Struct(decl) => {
                 decl.pos = NO_POS;
                 decl.fields.iter_mut().for_each(|f| f.pos = NO_POS);
             }
         }
+    }
+
+    fn strip_fn(decl: &mut FnDecl) {
+        decl.pos = NO_POS;
+        decl.params.iter_mut().for_each(|p| p.pos = NO_POS);
+        strip_block(&mut decl.body);
     }
 
     fn errors(input: &str) -> Vec<String> {
@@ -1063,6 +1159,13 @@ mod tests {
 
     fn field(name: &str) -> Access {
         Access::Field(name.to_string())
+    }
+
+    fn method(name: &str, args: Vec<Expr>) -> Access {
+        Access::Method {
+            name: name.to_string(),
+            args,
+        }
     }
 
     fn neg(operand: Expr) -> Expr {
@@ -1450,6 +1553,34 @@ mod tests {
                     Some(accessed(var("p"), vec![field("x")])),
                     Some(accessed(var("p"), vec![field("y")]))
                 )]
+            ))
+        );
+    }
+
+    #[test]
+    fn method_call() {
+        assert_eq!(
+            parse("p.f()"),
+            Ok(accessed(var("p"), vec![method("f", vec![])]))
+        );
+        assert_eq!(
+            parse("a[0].f(1, x).g().y"),
+            Ok(accessed(
+                var("a"),
+                vec![
+                    Access::Index(int(0)),
+                    method("f", vec![int(1), var("x")]),
+                    method("g", vec![]),
+                    field("y")
+                ]
+            ))
+        );
+        assert_eq!(
+            parse("if p.eq(P {}) { 1 }"),
+            Ok(if_expr(
+                accessed(var("p"), vec![method("eq", vec![literal("P", vec![])])]),
+                block(vec![], Some(int(1))),
+                None
             ))
         );
     }
@@ -2067,6 +2198,39 @@ mod tests {
                         fields: vec![],
                     }),
                 ],
+                expr: None,
+                type_names: vec![("P".to_string(), NO_POS)]
+            })
+        );
+    }
+
+    #[test]
+    fn impl_declaration() {
+        let Stmt::Fn(len) = fn_decl(
+            "len",
+            &[("self", Type::Struct("P".to_string()))],
+            Type::Int,
+            block(vec![], Some(accessed(var("self"), vec![field("x")]))),
+        ) else {
+            panic!("fn_decl makes a function");
+        };
+        let Stmt::Fn(mut add) = fn_decl(
+            "add",
+            &[("self", Type::Struct("P".to_string())), ("n", Type::Int)],
+            Type::Unit,
+            block(vec![], None),
+        ) else {
+            panic!("fn_decl makes a function");
+        };
+        add.params[0].mutable = true;
+        assert_eq!(
+            parse_program("impl P { fn len(self) -> int { self.x } fn add(mut self, n: int) {} }"),
+            Ok(Program {
+                stmts: vec![Stmt::Impl(ImplDecl {
+                    name: "P".to_string(),
+                    pos: NO_POS,
+                    methods: vec![len, add],
+                })],
                 expr: None,
                 type_names: vec![("P".to_string(), NO_POS)]
             })
@@ -3096,9 +3260,70 @@ mod tests {
             parse_program("p.1;"),
             Err(at(expected("field name after '.'", Token::Int(1)), 1, 3))
         );
+    }
+
+    #[test]
+    fn impl_errors() {
         assert_eq!(
-            parse_program("p.f(1);"),
-            Err(at(ParseErrorKind::Unexpected(Token::LParen), 1, 4))
+            parse_program("{ impl P {} }"),
+            Err(at(ParseErrorKind::NestedImpl, 1, 3))
+        );
+        assert_eq!(
+            parse_program("impl {}"),
+            Err(at(
+                expected("struct name after 'impl'", Token::LBrace),
+                1,
+                6
+            ))
+        );
+        assert_eq!(
+            parse_program("impl P { fn f() {} }"),
+            Err(at(expected("'self'", Token::RParen), 1, 15))
+        );
+        assert_eq!(
+            parse_program("impl P { fn f(x: int) {} }"),
+            Err(at(expected("'self'", Token::Ident("x".to_string())), 1, 15))
+        );
+        assert_eq!(
+            parse_program("impl P { fn f(self) {}"),
+            Err(at(expected("'fn' or '}'", Token::Eof), 1, 23))
+        );
+        assert_eq!(
+            errors("impl P { let x = 1; fn (self) {} fn f(self) { 1 + } }\nlet y = ;"),
+            [
+                "1:10: expected 'fn' or '}', found 'let'",
+                "1:24: expected function name after 'fn', found '('",
+                "1:51: expected expression, found '}'",
+                "2:9: expected expression, found ';'"
+            ]
+        );
+    }
+
+    #[test]
+    fn self_outside_method() {
+        assert_eq!(
+            parse_program("self;"),
+            Err(at(ParseErrorKind::SelfOutsideMethod, 1, 1))
+        );
+        assert_eq!(
+            parse_program("impl P { fn f(self) {} } fn g() { self }"),
+            Err(at(ParseErrorKind::SelfOutsideMethod, 1, 35))
+        );
+    }
+
+    #[test]
+    fn method_call_errors() {
+        assert_eq!(
+            parse_program("p.f(1;"),
+            Err(at(expected("',' or ')'", Token::Semicolon), 1, 6))
+        );
+        assert_eq!(
+            parse_program("p.f().x = 1;"),
+            Err(at(ParseErrorKind::Unexpected(Token::Eq), 1, 9))
+        );
+        assert_eq!(
+            parse_program("p.f()[0] += 1;"),
+            Err(at(ParseErrorKind::Unexpected(Token::PlusEq), 1, 10))
         );
     }
 }

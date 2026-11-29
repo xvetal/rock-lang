@@ -16,6 +16,8 @@ pub enum Token {
     In,
     Fn,
     Struct,
+    Impl,
+    SelfValue,
     Return,
     Break,
     Continue,
@@ -71,6 +73,8 @@ impl fmt::Display for Token {
             Token::In => write!(f, "in"),
             Token::Fn => write!(f, "fn"),
             Token::Struct => write!(f, "struct"),
+            Token::Impl => write!(f, "impl"),
+            Token::SelfValue => write!(f, "self"),
             Token::Return => write!(f, "return"),
             Token::Break => write!(f, "break"),
             Token::Continue => write!(f, "continue"),
@@ -225,6 +229,8 @@ pub fn tokenize(input: &str) -> Result<Vec<Located>, String> {
                     "in" => Token::In,
                     "fn" => Token::Fn,
                     "struct" => Token::Struct,
+                    "impl" => Token::Impl,
+                    "self" => Token::SelfValue,
                     "return" => Token::Return,
                     "break" => Token::Break,
                     "continue" => Token::Continue,
@@ -456,6 +462,19 @@ mod tests {
     }
 
     #[test]
+    fn impl_and_self_keywords() {
+        assert_eq!(
+            tokens("impl self selfish"),
+            Ok(vec![
+                Token::Impl,
+                Token::SelfValue,
+                ident("selfish"),
+                Token::Eof
+            ])
+        );
+    }
+
+    #[test]
     fn return_keyword() {
         assert_eq!(tokens("return"), Ok(vec![Token::Return, Token::Eof]));
     }
@@ -582,7 +601,7 @@ mod tests {
                       == 6 != 7 < 8 <= 9 > 10 >= 11 && ! true || false ; \
                       x += 1 ; x -= 1 ; x *= 1 ; x /= 1 ; x %= 1 ; \
                       { } if x { } else { } while x { break ; continue } \
-                      fn f ( a : int ) -> int { return } [ ] [ .. ] p . x \
+                      fn f ( a : int ) -> int { return } [ ] [ .. ] p . x impl self \
                       \"a\\\"b\\\\c\\nd\\te\"";
         let tokens = tokens(source).unwrap();
         let printed: Vec<String> = tokens
