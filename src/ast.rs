@@ -216,6 +216,11 @@ impl FnDecl {
             ret: Box::new(self.ret.clone()),
         }
     }
+
+    // `self` is a keyword, so no other parameter can have its name.
+    pub fn is_method(&self) -> bool {
+        self.params.first().is_some_and(|p| p.name == "self")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -236,14 +241,15 @@ pub struct StructDecl {
 pub struct ImplDecl {
     pub name: String,
     pub pos: Pos,
-    // Each method has `self` as its first parameter.
+    // Both methods, which have `self` as their first parameter, and other
+    // functions.
     pub methods: Vec<FnDecl>,
 }
 
-// The name a method is called by: `Point.len` for `len` in `impl Point`.
-// No other function can have it, as a name cannot contain a dot.
-pub fn method_name(ty: &str, method: &str) -> String {
-    format!("{ty}.{method}")
+// The name of a function in `impl Point`, such as `Point::len`, which it is
+// called by as `Point::len(p)`. Only these names contain `::`.
+pub fn qualified_name(ty: &str, name: &str) -> String {
+    format!("{ty}::{name}")
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -289,7 +295,7 @@ impl Program {
                 Stmt::Impl(decl) => functions.extend(
                     decl.methods
                         .iter()
-                        .map(|method| (method_name(&decl.name, &method.name), method)),
+                        .map(|method| (qualified_name(&decl.name, &method.name), method)),
                 ),
                 _ => {}
             }

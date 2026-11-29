@@ -44,6 +44,7 @@ pub enum Token {
     Semicolon,
     Comma,
     Colon,
+    ColonColon,
     Arrow,
     LParen,
     RParen,
@@ -101,6 +102,7 @@ impl fmt::Display for Token {
             Token::Semicolon => write!(f, ";"),
             Token::Comma => write!(f, ","),
             Token::Colon => write!(f, ":"),
+            Token::ColonColon => write!(f, "::"),
             Token::Arrow => write!(f, "->"),
             Token::LParen => write!(f, "("),
             Token::RParen => write!(f, ")"),
@@ -184,6 +186,7 @@ pub fn tokenize(input: &str) -> Result<Vec<Located>, String> {
             '>' => Token::Gt,
             ';' => Token::Semicolon,
             ',' => Token::Comma,
+            ':' if eat(&mut chars, &mut pos, ':') => Token::ColonColon,
             ':' => Token::Colon,
             '(' => Token::LParen,
             ')' => Token::RParen,
@@ -469,6 +472,24 @@ mod tests {
                 Token::Impl,
                 Token::SelfValue,
                 ident("selfish"),
+                Token::Eof
+            ])
+        );
+    }
+
+    #[test]
+    fn colon_colon() {
+        assert_eq!(
+            tokens("P::f x: : :::"),
+            Ok(vec![
+                ident("P"),
+                Token::ColonColon,
+                ident("f"),
+                ident("x"),
+                Token::Colon,
+                Token::Colon,
+                Token::ColonColon,
+                Token::Colon,
                 Token::Eof
             ])
         );

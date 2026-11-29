@@ -24,5 +24,5 @@
 
 ## Methods
 - [ ] Methods that change the value they are called on, so that `p.grow()` changes `p`
-- [ ] Functions in `impl` blocks without `self`, such as `Point::new()`
+- [ ] `Self` in `impl` blocks as another name for the type
 - [ ] Calling a function in a field, `p.f(1)`, and calling any expression, such as `fs[0](1)`

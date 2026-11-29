@@ -1120,7 +1120,7 @@ mod tests {
                 Ok(Value::Unit),
                 Ok(Value::Unit),
                 Ok(Value::Unit),
-                Err("1:13: duplicate method: get".to_string()),
+                Err("1:13: duplicate function: P::get".to_string()),
                 Ok(Value::Int(2)),
             ]
         );
@@ -1137,6 +1137,36 @@ mod tests {
                  print(s.len()); print(s.items);"
             ),
             "102\n[1, 1]\n"
+        );
+    }
+
+    #[test]
+    fn functions_in_impl() {
+        assert_eq!(
+            output(
+                "struct Point { x: int, y: int }
+                 impl Point {
+                     fn new(x: int, y: int) -> Point { Point { x: x, y: y } }
+                     fn origin() -> Point { Point::new(0, 0) }
+                     fn len2(self) -> int { self.x * self.x + self.y * self.y }
+                 }
+                 let p = Point::new(3, 4);
+                 print(p.len2()); print(Point::len2(p)); print(Point::origin().len2());
+                 let f = Point::new; print(f(1, 2));"
+            ),
+            "25\n25\n0\nPoint { x: 1, y: 2 }\n"
+        );
+        assert_eq!(
+            session(&[
+                "struct P {} impl P { fn new() -> P { P {} } fn f(self) -> int { 1 } }",
+                "P::new().f()",
+                "P::new().new()"
+            ]),
+            [
+                Ok(Value::Unit),
+                Ok(Value::Int(1)),
+                Err("1:10: no method new on P".to_string()),
+            ]
         );
     }
 
