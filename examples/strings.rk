@@ -14,5 +14,5 @@ print(line);
 let word = "rocket";
 print(word[..4]); // slices count bytes, not characters
 print(word[4..] + word[1..3]);
-print(bytes(word[..4]));
+print(word[..4].bytes());
 line == "*****"

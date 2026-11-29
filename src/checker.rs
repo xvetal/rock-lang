@@ -41,8 +41,6 @@ pub enum CheckErrorKind {
     NotIndexable(Type),
     NotSliceable(Type),
     AssignToSlice,
-    NoLength(Type),
-    NotArray(Type),
     PushToValue,
     NotIterable(Type),
     UnknownType(String),
@@ -99,8 +97,6 @@ impl fmt::Display for CheckErrorKind {
             CheckErrorKind::NotIndexable(ty) => write!(f, "cannot index a value of type {ty}"),
             CheckErrorKind::NotSliceable(ty) => write!(f, "cannot slice a value of type {ty}"),
             CheckErrorKind::AssignToSlice => write!(f, "cannot assign to a slice"),
-            CheckErrorKind::NoLength(ty) => write!(f, "expected str or array, found {ty}"),
-            CheckErrorKind::NotArray(ty) => write!(f, "expected array, found {ty}"),
             CheckErrorKind::PushToValue => {
                 write!(f, "can only push to a variable or an element of one")
             }
@@ -218,8 +214,16 @@ impl Local {
 pub struct Resolved {
     // The place of the field in its struct.
     pub fields: HashMap<Pos, usize>,
-    // The name the method is called by.
-    pub methods: HashMap<Pos, String>,
+    pub methods: HashMap<Pos, Method>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Method {
+    // The name of the function that the method compiles to.
+    User(String),
+    Len,
+    Push,
+    Bytes,
 }
 
 #[derive(Debug)]
@@ -436,9 +440,9 @@ fn comparable(ty: &Type, structs: &[StructInfo], seen: &mut Vec<String>) -> bool
     }
 }
 
-// Built-in functions take arguments of several types, which a function type
-// cannot express, so they are not values and are checked one by one.
-const BUILTINS: [&str; 4] = ["print", "len", "push", "bytes"];
+// `print` takes an argument of any type, which a function type cannot
+// express, so it is not a value and is checked on its own.
+const PRINT: &str = "print";
 
 struct Checker<'a> {
     functions: &'a [(String, Type)],
@@ -606,9 +610,7 @@ impl<'a> Checker<'a> {
             ExprKind::Call { name, args } => {
                 let callee = match self.lookup(name) {
                     Some(ty) => ty,
-                    None if BUILTINS.contains(&name.as_str()) => {
-                        return self.builtin(name, args, pos);
-                    }
+                    None if name == PRINT => return self.print(args, pos),
                     None => self.error(CheckErrorKind::UndefinedFunction(name.clone()), pos),
                 };
                 self.call(name, callee, args, pos)
@@ -656,7 +658,11 @@ impl<'a> Checker<'a> {
             ExprKind::Struct { name, fields } => self.struct_literal(name, fields, pos),
             ExprKind::Access { target, path } => {
                 let ty = self.expr(target);
-                self.access(ty, value_pos(target), path)
+                let receiver = match &target.kind {
+                    ExprKind::Var(name) => Some((name.as_str(), target.pos)),
+                    _ => None,
+                };
+                self.access(ty, value_pos(target), path, receiver)
             }
             ExprKind::Block(block) => self.block(block),
             ExprKind::If {
@@ -836,15 +842,29 @@ impl<'a> Checker<'a> {
     }
 
     // `pos` locates the value of type `ty`, so an error can point at the
-    // part of `a[i][j]` that is not an array.
-    fn access(&mut self, mut ty: Type, mut pos: Pos, path: &[(Pos, Access)]) -> Type {
-        for (step_pos, step) in path {
+    // part of `a[i][j]` that is not an array. `receiver` is the variable that
+    // starts the path, which `push` can change.
+    fn access(
+        &mut self,
+        mut ty: Type,
+        mut pos: Pos,
+        path: &[(Pos, Access)],
+        receiver: Option<(&str, Pos)>,
+    ) -> Type {
+        for (i, (step_pos, step)) in path.iter().enumerate() {
             ty = match (ty, step) {
                 (Type::Array(element), Access::Index(_)) => *element,
                 (ty @ (Type::Str | Type::Array(_)), Access::Slice { .. }) => ty,
                 (Type::Struct(name), Access::Field(field)) => self.field(&name, field, *step_pos),
                 (Type::Struct(name), Access::Method { name: method, args }) => {
                     self.method(&name, method, args, *step_pos)
+                }
+                (ty @ (Type::Str | Type::Array(_)), Access::Method { name: method, args }) => {
+                    let place = path[..i]
+                        .iter()
+                        .all(|(_, step)| matches!(step, Access::Index(_) | Access::Field(_)));
+                    let receiver = receiver.filter(|_| place);
+                    self.builtin_method(ty, method, args, receiver, *step_pos)
                 }
                 (ty @ (Type::Error | Type::Never), _) => ty,
                 (other, Access::Index(_)) => self.error(CheckErrorKind::NotIndexable(other), pos),
@@ -896,10 +916,51 @@ impl<'a> Checker<'a> {
         let Type::Fn { params, ret } = ty.clone() else {
             panic!("a method is a function");
         };
-        self.resolved.methods.insert(pos, full);
+        self.resolved.methods.insert(pos, Method::User(full));
         let callee = Type::Fn {
             params: params[1..].to_vec(),
             ret,
+        };
+        self.call(method, callee, args, pos)
+    }
+
+    // The methods of `str` and arrays. `receiver` is the variable that `push`
+    // changes, if the array is in one.
+    fn builtin_method(
+        &mut self,
+        ty: Type,
+        method: &str,
+        args: &[Expr],
+        receiver: Option<(&str, Pos)>,
+        pos: Pos,
+    ) -> Type {
+        let (resolved, params, ret) = match (&ty, method) {
+            (_, "len") => (Method::Len, vec![], Type::Int),
+            (Type::Str, "bytes") => (Method::Bytes, vec![], Type::Array(Box::new(Type::Int))),
+            (Type::Array(element), "push") => {
+                match receiver {
+                    Some((name, var_pos)) => {
+                        self.assign(name, var_pos);
+                    }
+                    None => {
+                        self.error(CheckErrorKind::PushToValue, pos);
+                    }
+                }
+                (Method::Push, vec![(**element).clone()], Type::Unit)
+            }
+            _ => {
+                self.args(args);
+                let kind = CheckErrorKind::UnknownMethod {
+                    method: method.to_string(),
+                    name: ty.to_string(),
+                };
+                return self.error(kind, pos);
+            }
+        };
+        self.resolved.methods.insert(pos, resolved);
+        let callee = Type::Fn {
+            params,
+            ret: Box::new(ret),
         };
         self.call(method, callee, args, pos)
     }
@@ -908,7 +969,19 @@ impl<'a> Checker<'a> {
     // about to change.
     // A slice is a new value, so a change to it would be lost.
     fn place(&mut self, name: &str, path: &[(Pos, Access)], pos: Pos) -> Type {
-        let ty = match self.local(name) {
+        let ty = self.assign(name, pos);
+        let slice = path
+            .iter()
+            .find(|(_, step)| matches!(step, Access::Slice { .. }));
+        if let Some((bracket, _)) = slice {
+            self.error(CheckErrorKind::AssignToSlice, *bracket);
+        }
+        self.access(ty, pos, path, None)
+    }
+
+    // The type of a variable that is about to change.
+    fn assign(&mut self, name: &str, pos: Pos) -> Type {
+        match self.local(name) {
             Some(local) => {
                 local.assigned = true;
                 let (mutable, ty) = (local.mutable, local.ty.clone());
@@ -918,14 +991,7 @@ impl<'a> Checker<'a> {
                 ty
             }
             None => self.error(CheckErrorKind::UndefinedVariable(name.to_string()), pos),
-        };
-        let slice = path
-            .iter()
-            .find(|(_, step)| matches!(step, Access::Slice { .. }));
-        if let Some((bracket, _)) = slice {
-            self.error(CheckErrorKind::AssignToSlice, *bracket);
         }
-        self.access(ty, pos, path)
     }
 
     // The type of the loop variable.
@@ -952,63 +1018,17 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn builtin(&mut self, name: &str, args: &[Expr], pos: Pos) -> Type {
-        if name == "push" {
-            return self.push(args, pos);
-        }
-        let ret = match name {
-            "len" => Type::Int,
-            "bytes" => Type::Array(Box::new(Type::Int)),
-            _ => Type::Unit,
-        };
-        let [arg] = args else {
+    fn print(&mut self, args: &[Expr], pos: Pos) -> Type {
+        if let [arg] = args {
+            self.expr(arg);
+        } else {
             let kind = CheckErrorKind::ArgumentCount {
-                name: name.to_string(),
+                name: PRINT.to_string(),
                 expected: 1,
                 found: args.len(),
             };
             self.error(kind, pos);
             self.args(args);
-            return ret;
-        };
-        let ty = self.expr(arg);
-        match name {
-            "len" => {
-                let sized = matches!(ty, Type::Str | Type::Array(_) | Type::Error | Type::Never);
-                if !sized {
-                    self.error(CheckErrorKind::NoLength(ty), value_pos(arg));
-                }
-            }
-            "bytes" => self.expect(&Type::Str, &ty, value_pos(arg)),
-            _ => {}
-        }
-        ret
-    }
-
-    fn push(&mut self, args: &[Expr], pos: Pos) -> Type {
-        let [target, value] = args else {
-            let kind = CheckErrorKind::ArgumentCount {
-                name: "push".to_string(),
-                expected: 2,
-                found: args.len(),
-            };
-            self.error(kind, pos);
-            self.args(args);
-            return Type::Unit;
-        };
-        let Some(place) = target.as_place() else {
-            self.error(CheckErrorKind::PushToValue, value_pos(target));
-            self.args(args);
-            return Type::Unit;
-        };
-        let ty = self.place(place.name, place.path, place.pos);
-        let found = self.expr(value);
-        match ty {
-            Type::Array(element) => self.expect(&element, &found, value_pos(value)),
-            Type::Error | Type::Never => {}
-            other => {
-                self.error(CheckErrorKind::NotArray(other), value_pos(target));
-            }
         }
         Type::Unit
     }
@@ -1069,56 +1089,58 @@ mod tests {
             r#"fn greet(name: str) -> str { "hi, " + name } greet("Rock") == "hi, Rock""#,
             r#"let mut s = ""; s = s + "a"; print(s); s != "b""#,
             r#""a" < "b" && "b" >= "a""#,
-            r#"len("abc") + 1"#,
+            r#""abc".len() + 1"#,
             "fn len(n: int) -> int { n } len(1)",
-            "let a = [[1, 2], [3]]; a[1][0] + len(a) + len(a[0])",
+            "let a = [[1, 2], [3]]; a[1][0] + a.len() + a[0].len()",
             "fn f(xs: [str]) -> str { xs[0] } f([\"a\"]) == \"a\"",
             "[1] == [2] && [[true]] != [[false]]",
             "fn f(n: int) -> [int] { [n, return [n]] }",
             "let mut a = [[1], [2]]; a[1][0] = a[0][0]; a",
             "let mut a: [int] = []; a = []; a = [1]; a",
-            "let mut a: [[int]] = [[]]; push(a, []); push(a[1], 2); a",
+            "let mut a: [[int]] = [[]]; a.push([]); a[1].push(2); a",
             "fn push(n: int) -> int { n } push(1)",
             "let a: [[str]] = [[], [\"x\"]]; a",
-            "fn f(xs: [int]) -> [int] { if len(xs) == 0 { return []; } xs } f([])",
+            "fn f(xs: [int]) -> [int] { if xs.len() == 0 { return []; } xs } f([])",
             "fn g() -> [int] { [] }",
             "let a = if true { [] } else { [1] }; a[0] + 1",
-            "let a = [[1], []]; let n: int = len(a); a == [] || n == 2",
+            "let a = [[1], []]; let n: int = a.len(); a == [] || n == 2",
             "fn f(mut xs: [int]) -> [int] { xs[0] = 1; xs }",
             r#"let s = "hello"; let t: str = s[1..3] + s[..1] + s[3..] + s[..]; t"#,
-            "let a = [[1, 2], [3]]; let b: [[int]] = a[1..]; a[..1][0][1..][0] + len(b)",
-            "let mut a = [[1, 2]]; a[0] = a[0][..1]; push(a, a[0][1..]); a",
+            "let a = [[1, 2], [3]]; let b: [[int]] = a[1..]; a[..1][0][1..][0] + b.len()",
+            "let mut a = [[1, 2]]; a[0] = a[0][..1]; a.push(a[0][1..]); a",
             "[][0..0] == [1]",
-            r#"bytes("ab")[1] - bytes("a")[0] + len(bytes(""))"#,
+            r#""ab".bytes()[1] - "a".bytes()[0] + "".bytes().len()"#,
             "fn bytes(n: int) -> int { n } bytes(1)",
-            "let mut sum = 0; for i in 0..len([1, 2]) { if i == 1 { continue; } sum = sum + i; } sum",
+            "let mut sum = 0; for i in 0..[1, 2].len() { if i == 1 { continue; } sum = sum + i; } sum",
             "fn root(n: int) -> int { for i in 0..n { if i * i >= n { return i; } } n }",
             "let i = true; for i in 0..1 { print(i + 1); } i && true",
             "let a = [[1], [2, 3]]; let mut n = 0; for row in a { for x in row { n = n + x; } } n",
             r#"let mut s = ""; for w in ["a", "b"] { s = s + w; } s"#,
-            r#"for b in bytes("ab") { print(b + 1); }"#,
+            r#"for b in "ab".bytes() { print(b + 1); }"#,
             "let a: [int] = []; for _ in a {}",
             "fn first(xs: [int]) -> int { for x in xs { return x; } 0 }",
             "let mut x = 10; x += 1; x -= 2; x *= 3; x /= 4; x %= 5; x",
             r#"let mut s = "a"; s += "b" + s; s"#,
-            r#"let mut a = [["a"]]; a[0][0] += "b"; let mut n = [1]; n[0] *= len(a); n"#,
+            r#"let mut a = [["a"]]; a[0][0] += "b"; let mut n = [1]; n[0] *= a.len(); n"#,
             "struct P { x: int, y: int } P { y: 1, x: 2 } == P { x: 2, y: 1 }",
             r#"let t = T { kids: [T { kids: [], name: "a" }], name: "b" }; struct T { kids: [T], name: str } t == t"#,
             "struct P { x: int } fn f(p: P) -> [P] { [p, P { x: 1 }] } f(P { x: 0 })",
             "struct E {} let e: E = E {}; if e == (E {}) { print(e); }",
             "struct A { b: B } struct B { f: fn(A) -> A } fn g(a: A) -> A { a } A { b: B { f: g } }",
             "struct P { x: int, kids: [P] } let p = P { x: 1, kids: [] };
-             p.x + len(p.kids) + P { x: 2, kids: [p] }.kids[0].x",
+             p.x + p.kids.len() + P { x: 2, kids: [p] }.kids[0].x",
             r#"struct S { name: str } fn f(s: S) -> str { s.name[1..] } f(S { name: "ab" })"#,
             "struct P { f: fn(int) -> int } fn g(n: int) -> int { n } let f = P { f: g }.f; f(1)",
             "struct P { x: int, a: [int] } let mut p = P { x: 1, a: [] };
-             p.x = 2; p.x += 1; push(p.a, p.x); p.a[0] -= 1; p",
+             p.x = 2; p.x += 1; p.a.push(p.x); p.a[0] -= 1; p",
             r#"struct P { s: str } let mut ps = [P { s: "a" }]; ps[0].s += "b"; ps"#,
             "impl P { fn twice(self) -> P { P { x: self.add(self.x) } } }
              struct P { x: int }
              impl P { fn add(mut self, n: int) -> int { self.x += n; self.x } fn x(self) {} }
              let p = P { x: 1 }; p.twice().x + p.add(2)",
             "struct P {} impl P { fn f(self) -> int { 1 } } fn f(self_: P) -> int { self_.f() } f(P {})",
+            "struct S { items: [int] } impl S { fn len(self) -> int { self.items.len() } }
+             let mut s = S { items: [] }; s.items.push(1); s.len() + [s][0].items.len()",
         ] {
             assert_eq!(check_program(input).errors, [], "{input}");
         }
@@ -1133,7 +1155,7 @@ mod tests {
             "let x = 1; { let mut y = x; y = 2; y }",
             "fn f(g: fn()) { g() }",
             "let mut a = [1]; a[0] = 2; a",
-            "let mut a = [1]; push(a, 2); a",
+            "let mut a = [1]; a.push(2); a",
             "let mut x = 0; x += x;",
             "let mut a = [1]; a[0] += 1; a",
         ] {
@@ -1466,11 +1488,12 @@ mod tests {
 
     #[test]
     fn len_errors() {
-        assert_eq!(error("len(1)"), "1:5: expected str or array, found int");
+        assert_eq!(error("1.len();"), "1:3: int has no methods");
         assert_eq!(
-            error(r#"len("a", "b")"#),
-            "1:1: len expects 1 argument, got 2"
+            error(r#""a".len(1);"#),
+            "1:5: len expects 0 arguments, got 1"
         );
+        assert_eq!(error(r#"len("a");"#), "1:1: undefined function: len");
         assert_eq!(error("let f = len;"), "1:9: undefined variable: len");
     }
 
@@ -1543,30 +1566,31 @@ mod tests {
     #[test]
     fn push_errors() {
         assert_eq!(
-            error("let a = [1]; push(a, 2); a"),
-            "1:19: cannot assign to immutable variable: a"
+            error("let a = [1]; a.push(2); a"),
+            "1:14: cannot assign to immutable variable: a"
         );
         assert_eq!(
-            error("let a = [[1]]; push(a[0], 2); a"),
-            "1:21: cannot assign to immutable variable: a"
+            error("let a = [[1]]; a[0].push(2); a"),
+            "1:16: cannot assign to immutable variable: a"
         );
         assert_eq!(
-            error("let mut a = [1]; push(a, true); a"),
-            "1:26: expected int, found bool"
+            error("let mut a = [1]; a.push(true); a"),
+            "1:25: expected int, found bool"
+        );
+        assert_eq!(error(r#""a".push(1);"#), "1:5: no method push on str");
+        assert_eq!(
+            error("[1].push(2);"),
+            "1:5: can only push to a variable or an element of one"
         );
         assert_eq!(
-            error("let mut n = 1; push(n, 2); n"),
-            "1:21: expected array, found int"
+            error("fn f() -> [int] { [] } f().push(1);"),
+            "1:28: can only push to a variable or an element of one"
         );
         assert_eq!(
-            error("push([1], 2);"),
-            "1:6: can only push to a variable or an element of one"
+            error("let mut a = [1]; a.push(); a"),
+            "1:20: push expects 1 argument, got 0"
         );
-        assert_eq!(error("push(b, 1);"), "1:6: undefined variable: b");
-        assert_eq!(
-            error("let mut a = [1]; push(a); a"),
-            "1:18: push expects 2 arguments, got 1"
-        );
+        assert_eq!(error("push([1], 2);"), "1:1: undefined function: push");
     }
 
     #[test]
@@ -1592,8 +1616,8 @@ mod tests {
             "1:21: cannot assign to a slice"
         );
         assert_eq!(
-            error("let mut a = [1]; push(a[0..1], 2); a"),
-            "1:24: cannot assign to a slice"
+            error("let mut a = [1]; a[0..1].push(2); a"),
+            "1:26: can only push to a variable or an element of one"
         );
         assert_eq!(
             errors(r#"let s = "abc"; s[..1] = "x"; s"#),
@@ -1606,16 +1630,16 @@ mod tests {
 
     #[test]
     fn bytes_errors() {
-        assert_eq!(error("bytes(1)"), "1:7: expected str, found int");
-        assert_eq!(error(r#"bytes(["a"])"#), "1:7: expected str, found [str]");
+        assert_eq!(error("1.bytes();"), "1:3: int has no methods");
+        assert_eq!(error(r#"["a"].bytes();"#), "1:7: no method bytes on [str]");
         assert_eq!(
-            error(r#"bytes("a", "b")"#),
-            "1:1: bytes expects 1 argument, got 2"
+            error(r#""a".bytes("b");"#),
+            "1:5: bytes expects 0 arguments, got 1"
         );
-        assert_eq!(error("let f = bytes;"), "1:9: undefined variable: bytes");
+        assert_eq!(error(r#"bytes("a");"#), "1:1: undefined function: bytes");
         assert_eq!(
-            error(r#"let b: [str] = bytes("a");"#),
-            "1:16: expected [str], found [int]"
+            error(r#"let b: [str] = "a".bytes();"#),
+            "1:20: expected [str], found [int]"
         );
     }
 
@@ -1807,8 +1831,8 @@ mod tests {
         );
         assert_eq!(error("let mut n = 1; n.x = 2;"), "1:18: int has no fields");
         assert_eq!(
-            error("struct P { x: int } let mut p = P { x: 1 }; push(p.x, 1);"),
-            "1:52: expected array, found int"
+            error("struct P { x: int } let mut p = P { x: 1 }; p.x.push(1);"),
+            "1:49: int has no methods"
         );
     }
 
@@ -1834,17 +1858,13 @@ mod tests {
             ]
         );
         assert_eq!(
-            errors("let n = 1; n.f(m); [1].len(); impl Q { fn f(self) {} }"),
+            errors("let n = 1; n.f(m); [1].f(); impl Q { fn f(self) {} }"),
             [
                 "1:14: int has no methods",
                 "1:16: undefined variable: m",
-                "1:24: [int] has no methods",
-                "1:36: unknown type: Q"
+                "1:24: no method f on [int]",
+                "1:34: unknown type: Q"
             ]
-        );
-        assert_eq!(
-            error("struct P {} impl P { fn f(self) {} } let p = P {}; push(p.f(), 1);"),
-            "1:59: can only push to a variable or an element of one"
         );
         assert_eq!(
             warnings("struct P {} impl P { fn f(mut self) {} }"),

@@ -467,7 +467,7 @@ mod tests {
             Ok(Value::Int(0))
         );
         assert_eq!(
-            vm("let mut a = [[0]]; while true { push(a[0], break); };"),
+            vm("let mut a = [[0]]; while true { a[0].push(break); };"),
             Ok(Value::Unit)
         );
         assert_eq!(
@@ -680,19 +680,19 @@ mod tests {
 
     #[test]
     fn len_counts_bytes() {
-        assert_eq!(vm(r#"len("")"#), Ok(Value::Int(0)));
-        assert_eq!(vm(r#"len("Rock")"#), Ok(Value::Int(4)));
-        assert_eq!(vm(r#"len("a\n")"#), Ok(Value::Int(2)));
-        assert_eq!(vm(r#"len("привет")"#), Ok(Value::Int(12)));
+        assert_eq!(vm(r#""".len()"#), Ok(Value::Int(0)));
+        assert_eq!(vm(r#""Rock".len()"#), Ok(Value::Int(4)));
+        assert_eq!(vm(r#""a\n".len()"#), Ok(Value::Int(2)));
+        assert_eq!(vm(r#""привет".len()"#), Ok(Value::Int(12)));
     }
 
     #[test]
     fn bytes() {
-        assert_eq!(output(r#"print(bytes("Rock"));"#), "[82, 111, 99, 107]\n");
-        assert_eq!(output(r#"print(bytes("ж\n"));"#), "[208, 182, 10]\n");
-        assert_eq!(output(r#"print(bytes(""));"#), "[]\n");
+        assert_eq!(output(r#"print("Rock".bytes());"#), "[82, 111, 99, 107]\n");
+        assert_eq!(output(r#"print("ж\n".bytes());"#), "[208, 182, 10]\n");
+        assert_eq!(output(r#"print("".bytes());"#), "[]\n");
         assert_eq!(
-            vm(r#"len(bytes("привет")) == len("привет")"#),
+            vm(r#""привет".bytes().len() == "привет".len()"#),
             Ok(Value::Bool(true))
         );
     }
@@ -701,7 +701,7 @@ mod tests {
     fn arrays() {
         assert_eq!(vm("[10, 20, 30][1]"), Ok(Value::Int(20)));
         assert_eq!(vm("let a = [[1], [2, 3]]; a[1][1]"), Ok(Value::Int(3)));
-        assert_eq!(vm("len([1, 2, 3])"), Ok(Value::Int(3)));
+        assert_eq!(vm("[1, 2, 3].len()"), Ok(Value::Int(3)));
         assert_eq!(vm("[1, 2] == [1, 2]"), Ok(Value::Bool(true)));
         assert_eq!(vm("[[1], [2]] != [[1], [3]]"), Ok(Value::Bool(true)));
         assert_eq!(
@@ -737,11 +737,11 @@ mod tests {
     #[test]
     fn push() {
         assert_eq!(
-            output("let mut a: [[int]] = []; push(a, []); push(a[0], 1); push(a, [2]); print(a);"),
+            output("let mut a: [[int]] = []; a.push([]); a[0].push(1); a.push([2]); print(a);"),
             "[[1], [2]]\n"
         );
         assert_eq!(
-            vm("let mut a = [1]; let b = a; push(a, 2); len(a) * 10 + len(b)"),
+            vm("let mut a = [1]; let b = a; a.push(2); a.len() * 10 + b.len()"),
             Ok(Value::Int(21))
         );
     }
@@ -846,7 +846,7 @@ mod tests {
             "a\nb\n[1]\n[2, 3]\n"
         );
         assert_eq!(
-            output(r#"for b in bytes("hi") { print(b); }"#),
+            output(r#"for b in "hi".bytes() { print(b); }"#),
             "104\n105\n"
         );
         assert_eq!(
@@ -869,7 +869,7 @@ mod tests {
     fn for_iterates_over_a_copy() {
         assert_eq!(
             output(
-                "let mut a = [1, 2]; for x in a { push(a, x * 10); a[0] = 0; print(x); } print(a);"
+                "let mut a = [1, 2]; for x in a { a.push(x * 10); a[0] = 0; print(x); } print(a);"
             ),
             "1\n2\n[0, 2, 10, 20]\n"
         );
@@ -1066,7 +1066,7 @@ mod tests {
                  let mut p = P { x: 1, kids: [] };
                  let q = p;
                  p.x = 2; p.x *= 10;
-                 push(p.kids, q); p.kids[0].x += 5; push(p.kids[0].kids, q);
+                 p.kids.push(q); p.kids[0].x += 5; p.kids[0].kids.push(q);
                  print(p); print(q);"
             ),
             "P { x: 20, kids: [P { x: 6, kids: [P { x: 1, kids: [] }] }] }\nP { x: 1, kids: [] }\n"
@@ -1123,6 +1123,20 @@ mod tests {
                 Err("1:13: duplicate method: get".to_string()),
                 Ok(Value::Int(2)),
             ]
+        );
+    }
+
+    #[test]
+    fn builtin_and_declared_methods() {
+        assert_eq!(
+            output(
+                "struct S { items: [int] }
+                 impl S { fn len(self) -> int { self.items.len() + 100 } }
+                 let mut s = S { items: [] };
+                 s.items.push(1); s.items.push(s.items.len());
+                 print(s.len()); print(s.items);"
+            ),
+            "102\n[1, 1]\n"
         );
     }
 
@@ -1319,8 +1333,8 @@ mod tests {
     #[test]
     fn push_out_of_bounds() {
         assert_eq!(
-            error("let mut a = [[1]];\npush(a[1], 2);"),
-            "2:1: index 1 out of bounds for length 1"
+            error("let mut a = [[1]];\na[1].push(2);"),
+            "2:6: index 1 out of bounds for length 1"
         );
     }
 

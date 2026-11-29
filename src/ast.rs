@@ -135,34 +135,6 @@ impl Access {
     }
 }
 
-// A variable, possibly followed by indexes and fields, which can be changed
-// in place.
-pub struct Place<'a> {
-    pub name: &'a str,
-    pub pos: Pos,
-    pub path: &'a [(Pos, Access)],
-}
-
-impl Expr {
-    pub fn as_place(&self) -> Option<Place<'_>> {
-        let (var, path) = match &self.kind {
-            ExprKind::Access { target, path } => (&**target, &path[..]),
-            _ => (self, &[][..]),
-        };
-        if has_method(path) {
-            return None;
-        }
-        match &var.kind {
-            ExprKind::Var(name) => Some(Place {
-                name,
-                pos: var.pos,
-                path,
-            }),
-            _ => None,
-        }
-    }
-}
-
 // A change through a method would go to the value it returns and be lost.
 pub fn has_method(path: &[(Pos, Access)]) -> bool {
     path.iter()

@@ -3,7 +3,7 @@ use std::rc::Rc;
 use crate::ast::{
     Access, BinaryOp, Block, Expr, ExprKind, FnDecl, Iterable, LogicalOp, Program, Stmt,
 };
-use crate::checker::Resolved;
+use crate::checker::{Method, Resolved};
 use crate::chunk::{Bytecode, Chunk, Function, Op, Step, indexes};
 use crate::lexer::Pos;
 use crate::value::StructDef;
@@ -197,9 +197,9 @@ impl<'a> Compiler<'a> {
                 self.chunk.emit(op, pos);
             }
             ExprKind::Call { name, args } => {
-                // Only built-in functions pass the checker without a declaration.
+                // Only `print` passes the checker without a declaration.
                 let Some(callee) = self.lookup(name) else {
-                    return self.builtin(name, args, pos);
+                    return self.print(args, pos);
                 };
                 self.chunk.emit(callee, pos);
                 self.temps += 1;
@@ -402,35 +402,12 @@ impl<'a> Compiler<'a> {
         self.locals.push(String::new());
     }
 
-    fn builtin(&mut self, name: &str, args: &[Expr], pos: Pos) {
-        if name == "push" {
-            return self.push(args, pos);
-        }
+    fn print(&mut self, args: &[Expr], pos: Pos) {
         let [value] = args else {
-            panic!("the checker gives built-in functions exactly one argument");
-        };
-        let op = match name {
-            "print" => Op::Print,
-            "len" => Op::Len,
-            "bytes" => Op::Bytes,
-            _ => panic!("the checker rejects undefined function {name}"),
+            panic!("the checker gives print one argument");
         };
         self.expr(value);
-        self.chunk.emit(op, pos);
-    }
-
-    fn push(&mut self, args: &[Expr], pos: Pos) {
-        let [target, value] = args else {
-            panic!("the checker gives push two arguments");
-        };
-        let place = target
-            .as_place()
-            .expect("the checker only lets push change a variable");
-        let path = self.place_path(place.path);
-        self.expr(value);
-        self.temps -= indexes(&path);
-        let slot = self.local(place.name).expect(RESOLVED);
-        self.chunk.emit(Op::Push { slot, path }, pos);
+        self.chunk.emit(Op::Print, pos);
     }
 
     // A method takes the value before it as its first argument, which must
@@ -445,18 +422,7 @@ impl<'a> Compiler<'a> {
                 let (pos, Access::Method { args, .. }) = &path[i] else {
                     unreachable!("rposition finds a method");
                 };
-                let name = self.resolved.methods.get(pos).expect(RESOLVED);
-                let callee = self.lookup(name).expect(RESOLVED);
-                self.chunk.emit(callee, *pos);
-                self.temps += 1;
-                self.access(target, &path[..i]);
-                self.temps += 1;
-                for arg in args {
-                    self.expr(arg);
-                    self.temps += 1;
-                }
-                self.temps -= args.len() + 2;
-                self.chunk.emit(Op::Call(args.len() + 1), *pos);
+                self.method(target, &path[..i], args, *pos);
                 &path[i + 1..]
             }
             None => {
@@ -489,6 +455,48 @@ impl<'a> Compiler<'a> {
             self.temps -= 1;
             self.chunk.emit(op, *pos);
         }
+    }
+
+    // `target` and `path` lead to the value the method is called on.
+    fn method(&mut self, target: &Expr, path: &[(Pos, Access)], args: &[Expr], pos: Pos) {
+        let resolved = self.resolved;
+        let op = match resolved.methods.get(&pos).expect(RESOLVED) {
+            Method::User(name) => {
+                let callee = self.lookup(name).expect(RESOLVED);
+                self.chunk.emit(callee, pos);
+                self.temps += 1;
+                self.access(target, path);
+                self.temps += 1;
+                for arg in args {
+                    self.expr(arg);
+                    self.temps += 1;
+                }
+                self.temps -= args.len() + 2;
+                Op::Call(args.len() + 1)
+            }
+            Method::Push => {
+                let ExprKind::Var(name) = &target.kind else {
+                    panic!("the checker only lets push change a variable");
+                };
+                let [value] = args else {
+                    panic!("the checker gives push one argument");
+                };
+                let path = self.place_path(path);
+                self.expr(value);
+                self.temps -= indexes(&path);
+                let slot = self.local(name).expect(RESOLVED);
+                Op::Push { slot, path }
+            }
+            Method::Len => {
+                self.access(target, path);
+                Op::Len
+            }
+            Method::Bytes => {
+                self.access(target, path);
+                Op::Bytes
+            }
+        };
+        self.chunk.emit(op, pos);
     }
 
     fn field(&self, pos: Pos) -> usize {
@@ -1145,7 +1153,7 @@ mod tests {
     #[test]
     fn push_compiles_to_instruction() {
         assert_eq!(
-            code("let mut a = [[1]]; push(a[0], 2);"),
+            code("let mut a = [[1]]; a[0].push(2);"),
             [
                 Op::Int(1),
                 Op::Array(1),
@@ -1188,12 +1196,16 @@ mod tests {
 
     #[test]
     fn len_compiles_to_instruction() {
-        assert_eq!(code(r#"len("a")"#), [Op::Str("a".into()), Op::Len]);
+        assert_eq!(code(r#""a".len()"#), [Op::Str("a".into()), Op::Len]);
     }
 
     #[test]
     fn bytes_compiles_to_instruction() {
-        assert_eq!(code(r#"bytes("a")"#), [Op::Str("a".into()), Op::Bytes]);
+        assert_eq!(code(r#""a".bytes()"#), [Op::Str("a".into()), Op::Bytes]);
+        assert_eq!(
+            code(r#""a".bytes().len()"#),
+            [Op::Str("a".into()), Op::Bytes, Op::Len]
+        );
     }
 
     #[test]

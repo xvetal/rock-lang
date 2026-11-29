@@ -5,6 +5,9 @@
 ### Added
 - Methods: `impl Point { fn len2(self) -> int { self.x * self.x + self.y * self.y } }` declares methods, called as `p.len2()`; `self` is the value the method is called on, and `mut self` changes only the method's own copy. `impl` blocks are declared at the top level, a struct can have several of them, and a method may share its name with a field
 
+### Changed
+- `len`, `push` and `bytes` are methods instead of functions: `s.len()`, `a.len()`, `a.push(v)` and `s.bytes()`. `len(a)`, `push(a, v)` and `bytes(s)` are no longer accepted
+
 ## [0.16.0] - 2026-11-29
 
 ### Added

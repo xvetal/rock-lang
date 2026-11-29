@@ -23,7 +23,6 @@
 - [ ] Nested `fn` and `struct` declarations, visible in their whole block
 
 ## Methods
-- [ ] Methods of built-in types such as `a.push(1)` and `a.len()`, replacing the functions `len`, `push` and `bytes`
 - [ ] Methods that change the value they are called on, so that `p.grow()` changes `p`
 - [ ] Functions in `impl` blocks without `self`, such as `Point::new()`
 - [ ] Calling a function in a field, `p.f(1)`, and calling any expression, such as `fs[0](1)`
