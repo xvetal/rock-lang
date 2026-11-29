@@ -14,7 +14,7 @@ pub enum Value {
     Function(Rc<Function>),
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Struct {
     pub def: Rc<StructDef>,
     // In the order of `def.fields`.

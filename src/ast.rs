@@ -130,7 +130,8 @@ impl Access {
     }
 }
 
-// A variable, possibly indexed, which can be changed in place.
+// A variable, possibly followed by indexes and fields, which can be changed
+// in place.
 pub struct Place<'a> {
     pub name: &'a str,
     pub pos: Pos,
@@ -143,12 +144,6 @@ impl Expr {
             ExprKind::Access { target, path } => (&**target, &path[..]),
             _ => (self, &[][..]),
         };
-        if path
-            .iter()
-            .any(|(_, step)| matches!(step, Access::Field(_)))
-        {
-            return None;
-        }
         match &var.kind {
             ExprKind::Var(name) => Some(Place {
                 name,

@@ -343,8 +343,9 @@ impl Parser {
         Ok(Type::Fn { params, ret })
     }
 
-    // Only a variable, possibly indexed, can be assigned to. A write into
-    // any other value, such as `f()[0]`, would be lost with that value.
+    // Only a variable, possibly followed by indexes and fields, can be
+    // assigned to. A write into any other value, such as `f()[0]`, would be
+    // lost with that value.
     fn assign_stmt(&mut self, target: Expr) -> Result<Stmt, ParseError> {
         let op_pos = self.peek_pos();
         let token = self.advance();
@@ -360,12 +361,8 @@ impl Parser {
             ExprKind::Access { target, path } => (*target, path),
             _ => (target, Vec::new()),
         };
-        let field = path
-            .iter()
-            .any(|(_, step)| matches!(step, Access::Field(_)));
-        let name = match var.kind {
-            ExprKind::Var(name) if !field => name,
-            _ => return Err(ParseErrorKind::Unexpected(token).at(op_pos)),
+        let ExprKind::Var(name) = var.kind else {
+            return Err(ParseErrorKind::Unexpected(token).at(op_pos));
         };
         let value = self.expr()?;
         self.expect(Token::Semicolon, "';'")?;
@@ -1758,6 +1755,33 @@ mod tests {
     }
 
     #[test]
+    fn field_assignment() {
+        assert_eq!(
+            parse_program("p.x = 1; a[0].x += 2;"),
+            Ok(Program {
+                stmts: vec![
+                    Stmt::Assign {
+                        name: "p".to_string(),
+                        path: vec![(NO_POS, field("x"))],
+                        op: None,
+                        value: int(1),
+                        pos: NO_POS
+                    },
+                    Stmt::Assign {
+                        name: "a".to_string(),
+                        path: vec![(NO_POS, Access::Index(int(0))), (NO_POS, field("x"))],
+                        op: Some((Add, NO_POS)),
+                        value: int(2),
+                        pos: NO_POS
+                    }
+                ],
+                expr: None,
+                type_names: vec![]
+            })
+        );
+    }
+
+    #[test]
     fn equality_is_not_assignment() {
         assert_eq!(parse("x == 1"), Ok(bin(Eq, var("x"), int(1))));
     }
@@ -3071,14 +3095,6 @@ mod tests {
         assert_eq!(
             parse_program("p.1;"),
             Err(at(expected("field name after '.'", Token::Int(1)), 1, 3))
-        );
-        assert_eq!(
-            parse_program("p.x = 1;"),
-            Err(at(ParseErrorKind::Unexpected(Token::Eq), 1, 5))
-        );
-        assert_eq!(
-            parse_program("a[0].x += 1;"),
-            Err(at(ParseErrorKind::Unexpected(Token::PlusEq), 1, 8))
         );
         assert_eq!(
             parse_program("p.f(1);"),

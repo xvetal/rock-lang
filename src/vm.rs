@@ -2,7 +2,7 @@ use std::io::Write;
 use std::mem;
 use std::rc::Rc;
 
-use crate::chunk::{Bytecode, Function, Op};
+use crate::chunk::{Bytecode, Function, Op, Step, indexes};
 use crate::runtime::{MAX_CALL_DEPTH, RuntimeError, RuntimeErrorKind, binary, slice, unary};
 use crate::value::{Struct, Value};
 
@@ -183,16 +183,16 @@ impl<W: Write> Vm<W> {
                     let value = self.pop();
                     self.stack.push(slice(value, start, end).map_err(at)?);
                 }
-                Op::SetIndex { slot, depth } => {
-                    let indexes = self.stack.split_off(self.stack.len() - depth);
+                Op::SetPlace { slot, path } => {
+                    let values = self.stack.split_off(self.stack.len() - indexes(&path));
                     let value = self.pop();
-                    *self.place(frame.locals + slot, indexes).map_err(at)? = value;
+                    *self.place(frame.locals + slot, &path, values).map_err(at)? = value;
                 }
-                Op::Push { slot, depth } => {
+                Op::Push { slot, path } => {
                     let value = self.pop();
-                    let indexes = self.stack.split_off(self.stack.len() - depth);
+                    let values = self.stack.split_off(self.stack.len() - indexes(&path));
                     let Value::Array(items) =
-                        self.place(frame.locals + slot, indexes).map_err(at)?
+                        self.place(frame.locals + slot, &path, values).map_err(at)?
                     else {
                         panic!("the checker only lets push change an array");
                     };
@@ -204,22 +204,42 @@ impl<W: Write> Vm<W> {
         Ok(self.stack.pop().unwrap_or(Value::Unit))
     }
 
-    // Follows `indexes` from the local in `slot`. Copies every array on the
-    // way that another value still shares, so a change through the result is
-    // not seen through that value.
-    fn place(&mut self, slot: usize, indexes: Vec<Value>) -> Result<&mut Value, RuntimeErrorKind> {
+    // Follows `path` from the local in `slot`, taking each index from
+    // `indexes`. Copies every array and struct on the way that another value
+    // still shares, so a change through the result is not seen through that
+    // value.
+    fn place(
+        &mut self,
+        slot: usize,
+        path: &[Step],
+        indexes: Vec<Value>,
+    ) -> Result<&mut Value, RuntimeErrorKind> {
         let mut place = &mut self.locals[slot];
-        for index in indexes {
-            let index = index.as_int();
-            let Value::Array(items) = place else {
-                panic!("the checker only lets arrays be indexed");
+        let mut indexes = indexes.into_iter();
+        for step in path {
+            place = match step {
+                Step::Index => {
+                    let index = indexes
+                        .next()
+                        .expect("the compiler pushes an index for each index step")
+                        .as_int();
+                    let Value::Array(items) = place else {
+                        panic!("the checker only lets arrays be indexed");
+                    };
+                    let items = Rc::make_mut(items);
+                    let len = items.len();
+                    usize::try_from(index)
+                        .ok()
+                        .and_then(|i| items.get_mut(i))
+                        .ok_or(RuntimeErrorKind::IndexOutOfBounds { index, len })?
+                }
+                Step::Field(field) => {
+                    let Value::Struct(value) = place else {
+                        panic!("the checker only lets structs have fields");
+                    };
+                    &mut Rc::make_mut(value).fields[*field]
+                }
             };
-            let items = Rc::make_mut(items);
-            let len = items.len();
-            place = usize::try_from(index)
-                .ok()
-                .and_then(|i| items.get_mut(i))
-                .ok_or(RuntimeErrorKind::IndexOutOfBounds { index, len })?;
         }
         Ok(place)
     }
@@ -1039,6 +1059,27 @@ mod tests {
     }
 
     #[test]
+    fn field_assignment() {
+        assert_eq!(
+            output(
+                "struct P { x: int, kids: [P] }
+                 let mut p = P { x: 1, kids: [] };
+                 let q = p;
+                 p.x = 2; p.x *= 10;
+                 push(p.kids, q); p.kids[0].x += 5; push(p.kids[0].kids, q);
+                 print(p); print(q);"
+            ),
+            "P { x: 20, kids: [P { x: 6, kids: [P { x: 1, kids: [] }] }] }\nP { x: 1, kids: [] }\n"
+        );
+        assert_eq!(
+            vm(
+                "struct P { x: int } fn f(mut p: P) -> P { p.x = 5; p } let p = P { x: 1 }; [f(p).x, p.x]"
+            ),
+            Ok(Value::Array(Rc::new(vec![Value::Int(5), Value::Int(1)])))
+        );
+    }
+
+    #[test]
     fn functions_shadow_print() {
         assert_eq!(output("fn print(x: int) -> int { x } print(1);"), "");
     }
@@ -1217,6 +1258,14 @@ mod tests {
         assert_eq!(
             error("let mut a = [[1]];\na[0][0 - 1] = 2;"),
             "2:1: index -1 out of bounds for length 1"
+        );
+    }
+
+    #[test]
+    fn field_assignment_out_of_bounds() {
+        assert_eq!(
+            error("struct P { a: [int] } let mut p = P { a: [] };\np.a[0] += 1;"),
+            "2:4: index 0 out of bounds for length 0"
         );
     }
 

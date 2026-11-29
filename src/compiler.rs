@@ -4,7 +4,7 @@ use crate::ast::{
     Access, BinaryOp, Block, Expr, ExprKind, FnDecl, Iterable, LogicalOp, Program, Stmt,
 };
 use crate::checker::Fields;
-use crate::chunk::{Bytecode, Chunk, Function, Op};
+use crate::chunk::{Bytecode, Chunk, Function, Op, Step, indexes};
 use crate::lexer::Pos;
 use crate::value::StructDef;
 
@@ -138,12 +138,13 @@ impl<'a> Compiler<'a> {
                 } => {
                     self.expr(value);
                     self.temps += 1;
-                    self.place_indexes(path);
-                    self.temps -= path.len() + 1;
+                    let path = self.place_path(path);
+                    self.temps -= indexes(&path) + 1;
                     let slot = self.local(name).expect(RESOLVED);
-                    let op = match path.len() {
-                        0 => Op::SetLocal(slot),
-                        depth => Op::SetIndex { slot, depth },
+                    let op = if path.is_empty() {
+                        Op::SetLocal(slot)
+                    } else {
+                        Op::SetPlace { slot, path }
                     };
                     self.chunk.emit(op, *pos);
                 }
@@ -282,7 +283,7 @@ impl<'a> Compiler<'a> {
                                 end: end.is_some(),
                             }
                         }
-                        Access::Field(_) => Op::Field(*self.fields.get(pos).expect(RESOLVED)),
+                        Access::Field(_) => Op::Field(self.field(*pos)),
                     };
                     self.temps -= 1;
                     self.chunk.emit(op, *pos);
@@ -456,28 +457,37 @@ impl<'a> Compiler<'a> {
         let place = target
             .as_place()
             .expect("the checker only lets push change a variable");
-        self.place_indexes(place.path);
+        let path = self.place_path(place.path);
         self.expr(value);
-        let depth = place.path.len();
-        self.temps -= depth;
+        self.temps -= indexes(&path);
         let slot = self.local(place.name).expect(RESOLVED);
-        self.chunk.emit(Op::Push { slot, depth }, pos);
+        self.chunk.emit(Op::Push { slot, path }, pos);
+    }
+
+    fn field(&self, pos: Pos) -> usize {
+        *self.fields.get(&pos).expect(RESOLVED)
     }
 
     // Leaves the indexes on the stack, counted in `temps`.
-    fn place_indexes(&mut self, path: &[(Pos, Access)]) {
-        for (_, step) in path {
-            let Access::Index(index) = step else {
-                panic!("the checker rejects assignment to a slice, the parser to a field");
-            };
-            self.expr(index);
-            self.temps += 1;
+    fn place_path(&mut self, path: &[(Pos, Access)]) -> Vec<Step> {
+        let mut steps = Vec::new();
+        for (pos, step) in path {
+            steps.push(match step {
+                Access::Index(index) => {
+                    self.expr(index);
+                    self.temps += 1;
+                    Step::Index
+                }
+                Access::Field(_) => Step::Field(self.field(*pos)),
+                Access::Slice { .. } => panic!("the checker rejects assignment to a slice"),
+            });
         }
+        steps
     }
 
     // The place is read before the value is evaluated. Each index is
     // evaluated once and kept in an unnamed local for both the read and the
-    // write.
+    // write. A field needs no local, its place is known here.
     fn compound(
         &mut self,
         name: &str,
@@ -487,36 +497,52 @@ impl<'a> Compiler<'a> {
         value: &Expr,
         pos: Pos,
     ) {
-        for (bracket, step) in path {
-            let Access::Index(index) = step else {
-                panic!("the checker rejects assignment to a slice, the parser to a field");
-            };
-            self.expr(index);
-            self.chunk.emit(Op::DefineLocal, *bracket);
-            self.locals.push(String::new());
+        let mut steps = Vec::new();
+        for (step_pos, step) in path {
+            steps.push(match step {
+                Access::Index(index) => {
+                    self.expr(index);
+                    self.chunk.emit(Op::DefineLocal, *step_pos);
+                    self.locals.push(String::new());
+                    Step::Index
+                }
+                Access::Field(_) => Step::Field(self.field(*step_pos)),
+                Access::Slice { .. } => panic!("the checker rejects assignment to a slice"),
+            });
         }
-        let first = self.locals.len() - path.len();
+        let depth = indexes(&steps);
+        let first = self.locals.len() - depth;
         let slot = self.local(name).expect(RESOLVED);
         self.chunk.emit(Op::GetLocal(slot), pos);
-        for (i, (bracket, _)) in path.iter().enumerate() {
-            self.chunk.emit(Op::GetLocal(first + i), *bracket);
-            self.chunk.emit(Op::Index, *bracket);
+        let mut next = first;
+        for ((step_pos, _), step) in path.iter().zip(&steps) {
+            match step {
+                Step::Index => {
+                    self.chunk.emit(Op::GetLocal(next), *step_pos);
+                    self.chunk.emit(Op::Index, *step_pos);
+                    next += 1;
+                }
+                Step::Field(place) => {
+                    self.chunk.emit(Op::Field(*place), *step_pos);
+                }
+            }
         }
         self.temps += 1;
         self.expr(value);
         self.temps -= 1;
         self.chunk.emit(Op::Binary(op.clone()), op_pos);
-        if path.is_empty() {
+        if steps.is_empty() {
             self.chunk.emit(Op::SetLocal(slot), pos);
             return;
         }
-        for i in 0..path.len() {
-            self.chunk.emit(Op::GetLocal(first + i), pos);
+        for local in first..first + depth {
+            self.chunk.emit(Op::GetLocal(local), pos);
         }
-        let depth = path.len();
-        self.chunk.emit(Op::SetIndex { slot, depth }, pos);
-        self.chunk.emit(Op::DropLocals(depth), pos);
-        self.locals.truncate(first);
+        self.chunk.emit(Op::SetPlace { slot, path: steps }, pos);
+        if depth > 0 {
+            self.chunk.emit(Op::DropLocals(depth), pos);
+            self.locals.truncate(first);
+        }
     }
 
     fn innermost_loop(&mut self) -> &mut Loop {
@@ -988,7 +1014,35 @@ mod tests {
                 Op::Int(2),
                 Op::Int(0),
                 Op::Int(0),
-                Op::SetIndex { slot: 0, depth: 2 }
+                Op::SetPlace {
+                    slot: 0,
+                    path: vec![Step::Index, Step::Index]
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn field_assignment() {
+        assert_eq!(
+            code("struct P { x: int, y: int } let mut p = P { x: 1, y: 2 }; p.y = 3; p"),
+            [
+                Op::Int(1),
+                Op::Int(2),
+                Op::Struct {
+                    def: Rc::new(StructDef {
+                        name: "P".to_string(),
+                        fields: vec!["x".to_string(), "y".to_string()],
+                    }),
+                    fields: vec![0, 1]
+                },
+                Op::DefineLocal,
+                Op::Int(3),
+                Op::SetPlace {
+                    slot: 0,
+                    path: vec![Step::Field(1)]
+                },
+                Op::GetLocal(0)
             ]
         );
     }
@@ -1030,7 +1084,10 @@ mod tests {
                 Op::Binary(Mul),
                 Op::GetLocal(1),
                 Op::GetLocal(2),
-                Op::SetIndex { slot: 0, depth: 2 },
+                Op::SetPlace {
+                    slot: 0,
+                    path: vec![Step::Index, Step::Index]
+                },
                 Op::DropLocals(2)
             ]
         );
@@ -1047,7 +1104,10 @@ mod tests {
                 Op::DefineLocal,
                 Op::Int(0),
                 Op::Int(2),
-                Op::Push { slot: 0, depth: 1 },
+                Op::Push {
+                    slot: 0,
+                    path: vec![Step::Index]
+                },
                 Op::Pop
             ]
         );

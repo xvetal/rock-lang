@@ -857,7 +857,8 @@ impl<'a> Checker<'a> {
         info.fields[place].1.clone()
     }
 
-    // The type of a variable, possibly indexed, that is about to change.
+    // The type of a variable, possibly followed by indexes and fields, that is
+    // about to change.
     // A slice is a new value, so a change to it would be lost.
     fn place(&mut self, name: &str, path: &[(Pos, Access)], pos: Pos) -> Type {
         let ty = match self.local(name) {
@@ -1063,6 +1064,9 @@ mod tests {
              p.x + len(p.kids) + P { x: 2, kids: [p] }.kids[0].x",
             r#"struct S { name: str } fn f(s: S) -> str { s.name[1..] } f(S { name: "ab" })"#,
             "struct P { f: fn(int) -> int } fn g(n: int) -> int { n } let f = P { f: g }.f; f(1)",
+            "struct P { x: int, a: [int] } let mut p = P { x: 1, a: [] };
+             p.x = 2; p.x += 1; push(p.a, p.x); p.a[0] -= 1; p",
+            r#"struct P { s: str } let mut ps = [P { s: "a" }]; ps[0].s += "b"; ps"#,
         ] {
             assert_eq!(check_program(input).errors, [], "{input}");
         }
@@ -1731,9 +1735,28 @@ mod tests {
             error("struct P { x: int } let s: str = P { x: 1 }.x; s"),
             "1:45: expected str, found int"
         );
+    }
+
+    #[test]
+    fn field_assignment_errors() {
         assert_eq!(
-            error("struct P { a: [int] } let mut p = P { a: [] }; push(p.a, 1); p"),
-            "1:55: can only push to a variable or an element of one"
+            error("struct P { x: int } let p = P { x: 1 }; p.x = 2;"),
+            "1:41: cannot assign to immutable variable: p"
+        );
+        assert_eq!(
+            errors(
+                r#"struct P { x: int } let mut p = P { x: 1 }; p.y = 2; p.x = "a"; p.x += "b";"#
+            ),
+            [
+                "1:47: unknown field y in P",
+                "1:60: expected int, found str",
+                "1:72: expected int, found str"
+            ]
+        );
+        assert_eq!(error("let mut n = 1; n.x = 2;"), "1:18: int has no fields");
+        assert_eq!(
+            error("struct P { x: int } let mut p = P { x: 1 }; push(p.x, 1);"),
+            "1:52: expected array, found int"
         );
     }
 }

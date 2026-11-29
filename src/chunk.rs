@@ -41,14 +41,26 @@ pub enum Op {
         start: bool,
         end: bool,
     },
-    SetIndex {
+    SetPlace {
         slot: usize,
-        depth: usize,
+        path: Vec<Step>,
     },
     Push {
         slot: usize,
-        depth: usize,
+        path: Vec<Step>,
     },
+}
+
+// One step of the path from a local to the place that changes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Step {
+    // Takes the next index from the stack.
+    Index,
+    Field(usize),
+}
+
+pub fn indexes(path: &[Step]) -> usize {
+    path.iter().filter(|step| **step == Step::Index).count()
 }
 
 #[derive(Debug, Default, PartialEq)]
