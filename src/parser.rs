@@ -28,6 +28,7 @@ pub enum ParseErrorKind {
     NestedImpl,
     ReturnOutsideFn,
     SelfOutsideMethod,
+    RefOutsideParam,
     BreakOutsideLoop,
     ContinueOutsideLoop,
     TooDeep,
@@ -64,6 +65,9 @@ impl fmt::Display for ParseErrorKind {
             }
             ParseErrorKind::ReturnOutsideFn => write!(f, "'return' outside of a function"),
             ParseErrorKind::SelfOutsideMethod => write!(f, "'self' outside of a method"),
+            ParseErrorKind::RefOutsideParam => {
+                write!(f, "a reference can only be the type of a parameter")
+            }
             ParseErrorKind::BreakOutsideLoop => write!(f, "'break' outside of a loop"),
             ParseErrorKind::ContinueOutsideLoop => write!(f, "'continue' outside of a loop"),
             ParseErrorKind::TooDeep => {
@@ -367,7 +371,7 @@ impl Parser {
         let pos = self.peek_pos();
         let name = self.ident("parameter name")?;
         self.expect(Token::Colon, "':'")?;
-        let ty = self.ty()?;
+        let ty = self.param_type()?;
         Ok(Param {
             name,
             mutable,
@@ -403,12 +407,22 @@ impl Parser {
             }
             Token::LBracket => self.nested(Self::array_type),
             Token::Fn => self.nested(Self::fn_type),
+            Token::Amp => Err(ParseErrorKind::RefOutsideParam.at(pos)),
             other => Err(ParseErrorKind::Expected {
                 what: "type",
                 found: other,
             }
             .at(pos)),
         }
+    }
+
+    fn param_type(&mut self) -> Result<Type, ParseError> {
+        if self.peek() != &Token::Amp {
+            return self.ty();
+        }
+        self.advance();
+        self.expect(Token::Mut, "'mut'")?;
+        Ok(Type::Ref(Box::new(self.ty()?)))
     }
 
     fn array_type(&mut self) -> Result<Type, ParseError> {
@@ -419,7 +433,7 @@ impl Parser {
 
     fn fn_type(&mut self) -> Result<Type, ParseError> {
         self.expect(Token::LParen, "'('")?;
-        let params = self.list(Token::RParen, Self::ty)?;
+        let params = self.list(Token::RParen, Self::param_type)?;
         let ret = Box::new(self.ret_type()?);
         Ok(Type::Fn { params, ret })
     }
@@ -438,9 +452,10 @@ impl Parser {
             Token::PercentEq => Some(BinaryOp::Rem),
             _ => None,
         };
-        let (var, path) = match target.kind {
-            ExprKind::Access { target, path } => (*target, path),
-            _ => (target, Vec::new()),
+        let (var, deref, path) = match target.kind {
+            ExprKind::Access { target, path } => (*target, false, path),
+            ExprKind::Deref(target) => (*target, true, Vec::new()),
+            _ => (target, false, Vec::new()),
         };
         let name = match var.kind {
             // `Point::new = f;` would change a function.
@@ -451,6 +466,7 @@ impl Parser {
         self.expect(Token::Semicolon, "';'")?;
         Ok(Stmt::Assign {
             name,
+            deref,
             path,
             op: op.map(|op| (op, op_pos)),
             value,
@@ -541,6 +557,17 @@ impl Parser {
 
     fn prefixed(&mut self) -> Result<Expr, ParseError> {
         let pos = self.peek_pos();
+        if self.peek() == &Token::Star {
+            self.advance();
+            let operand = self.unary()?;
+            return Ok(ExprKind::Deref(Box::new(operand)).at(pos));
+        }
+        if self.peek() == &Token::Amp {
+            self.advance();
+            self.expect(Token::Mut, "'mut'")?;
+            let operand = self.unary()?;
+            return Ok(ExprKind::Ref(Box::new(operand)).at(pos));
+        }
         if self.peek() == &Token::Bang {
             self.advance();
             let operand = self.unary()?;
@@ -984,7 +1011,10 @@ mod tests {
                     strip(right);
                 }
             }
-            ExprKind::Unary { operand, .. } | ExprKind::Return(Some(operand)) => strip(operand),
+            ExprKind::Unary { operand, .. }
+            | ExprKind::Ref(operand)
+            | ExprKind::Deref(operand)
+            | ExprKind::Return(Some(operand)) => strip(operand),
             ExprKind::Block(block) => strip_block(block),
             ExprKind::If {
                 cond,
@@ -1498,6 +1528,7 @@ mod tests {
             Ok(Program {
                 stmts: vec![Stmt::Assign {
                     name: "s".to_string(),
+                    deref: false,
                     path: vec![(NO_POS, slice(Some(int(1)), None))],
                     op: None,
                     value: var("t"),
@@ -1827,6 +1858,7 @@ mod tests {
             Ok(Program {
                 stmts: vec![Stmt::Assign {
                     name: "x".to_string(),
+                    deref: false,
                     path: vec![],
                     op: None,
                     value: bin(Add, var("x"), int(1)),
@@ -1845,6 +1877,7 @@ mod tests {
             Ok(Program {
                 stmts: vec![Stmt::Assign {
                     name: "a".to_string(),
+                    deref: false,
                     path: vec![
                         (NO_POS, Access::Index(int(0))),
                         (NO_POS, Access::Index(var("i")))
@@ -1867,6 +1900,7 @@ mod tests {
                 stmts: vec![
                     Stmt::Assign {
                         name: "x".to_string(),
+                        deref: false,
                         path: vec![],
                         op: Some((Sub, NO_POS)),
                         value: int(1),
@@ -1874,6 +1908,7 @@ mod tests {
                     },
                     Stmt::Assign {
                         name: "a".to_string(),
+                        deref: false,
                         path: vec![(NO_POS, Access::Index(var("i")))],
                         op: Some((Rem, NO_POS)),
                         value: bin(Add, var("y"), int(2)),
@@ -1903,6 +1938,7 @@ mod tests {
                 stmts: vec![
                     Stmt::Assign {
                         name: "p".to_string(),
+                        deref: false,
                         path: vec![(NO_POS, field("x"))],
                         op: None,
                         value: int(1),
@@ -1910,6 +1946,7 @@ mod tests {
                     },
                     Stmt::Assign {
                         name: "a".to_string(),
+                        deref: false,
                         path: vec![(NO_POS, Access::Index(int(0))), (NO_POS, field("x"))],
                         op: Some((Add, NO_POS)),
                         value: int(2),
@@ -2221,6 +2258,50 @@ mod tests {
         assert_eq!(
             parse("P::new().x"),
             Ok(accessed(call("P::new", vec![]), vec![field("x")]))
+        );
+    }
+
+    #[test]
+    fn references() {
+        let borrow = ExprKind::Ref(Box::new(index(var("a"), vec![int(0)]))).at(NO_POS);
+        let deref = ExprKind::Deref(Box::new(var("r"))).at(NO_POS);
+        assert_eq!(
+            parse("f(&mut a[0], *r)"),
+            Ok(call("f", vec![borrow, deref.clone()]))
+        );
+        assert_eq!(parse("*r * 2"), Ok(bin(Mul, deref, int(2))));
+        assert_eq!(
+            parse_program("*r += 1;"),
+            Ok(Program {
+                stmts: vec![Stmt::Assign {
+                    name: "r".to_string(),
+                    deref: true,
+                    path: vec![],
+                    op: Some((Add, NO_POS)),
+                    value: int(1),
+                    pos: NO_POS
+                }],
+                expr: None,
+                type_names: vec![]
+            })
+        );
+        let ref_int = Type::Ref(Box::new(Type::Int));
+        let callback = Type::Fn {
+            params: vec![ref_int.clone()],
+            ret: Box::new(Type::Unit),
+        };
+        assert_eq!(
+            parse_program("fn f(x: &mut int, g: fn(&mut int)) {}"),
+            Ok(Program {
+                stmts: vec![fn_decl(
+                    "f",
+                    &[("x", ref_int), ("g", callback)],
+                    Type::Unit,
+                    block(vec![], None)
+                )],
+                expr: None,
+                type_names: vec![]
+            })
         );
     }
 
@@ -2665,8 +2746,8 @@ mod tests {
     #[test]
     fn missing_left_operand() {
         assert_eq!(
-            parse("* 2"),
-            Err(at(expected("expression", Token::Star), 1, 1))
+            parse("/ 2"),
+            Err(at(expected("expression", Token::Slash), 1, 1))
         );
     }
 
@@ -3375,6 +3456,30 @@ mod tests {
         assert_eq!(
             parse_program("let x = P::f {};"),
             Err(at(expected("';'", Token::LBrace), 1, 14))
+        );
+    }
+
+    #[test]
+    fn reference_errors() {
+        assert_eq!(
+            parse_program("fn f() -> &mut int {}"),
+            Err(at(ParseErrorKind::RefOutsideParam, 1, 11))
+        );
+        assert_eq!(
+            parse_program("let a: [&mut int] = [];"),
+            Err(at(ParseErrorKind::RefOutsideParam, 1, 9))
+        );
+        assert_eq!(
+            parse_program("fn f(x: &mut &mut int) {}"),
+            Err(at(ParseErrorKind::RefOutsideParam, 1, 14))
+        );
+        assert_eq!(
+            parse("f(&a)"),
+            Err(at(expected("'mut'", Token::Ident("a".to_string())), 1, 4))
+        );
+        assert_eq!(
+            parse_program("*r.x = 1;"),
+            Err(at(ParseErrorKind::Unexpected(Token::Eq), 1, 6))
         );
     }
 }

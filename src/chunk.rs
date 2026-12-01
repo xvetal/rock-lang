@@ -49,6 +49,12 @@ pub enum Op {
         slot: usize,
         path: Vec<Step>,
     },
+    Ref {
+        slot: usize,
+        path: Vec<Step>,
+    },
+    // Takes a reference and gives the value in its place.
+    Load,
 }
 
 // One step of the path from a local to the place that changes.

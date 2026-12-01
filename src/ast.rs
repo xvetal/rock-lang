@@ -61,6 +61,9 @@ pub enum ExprKind {
         rest: Vec<(LogicalOp, Pos, Expr)>,
     },
     Array(Vec<Expr>),
+    // `&mut a[i]`. Only a variable, its fields and elements can be borrowed.
+    Ref(Box<Expr>),
+    Deref(Box<Expr>),
     // `Point { x: 1, y: 2 }`, located at the struct name. Each field keeps
     // the position of its name.
     Struct {
@@ -161,6 +164,8 @@ pub enum Type {
     Array(Box<Type>),
     Fn { params: Vec<Type>, ret: Box<Type> },
     Struct(String),
+    // `&mut T`, which only a parameter can have.
+    Ref(Box<Type>),
 }
 
 impl fmt::Display for Type {
@@ -173,6 +178,7 @@ impl fmt::Display for Type {
             Type::Never => write!(f, "!"),
             Type::Error => write!(f, "{{error}}"),
             Type::Array(element) => write!(f, "[{element}]"),
+            Type::Ref(target) => write!(f, "&mut {target}"),
             Type::Fn { params, ret } => {
                 write!(f, "fn(")?;
                 for (i, param) in params.iter().enumerate() {
@@ -263,6 +269,8 @@ pub enum Stmt {
     },
     Assign {
         name: String,
+        // `*r = v` writes through the reference in `r`.
+        deref: bool,
         path: Vec<(Pos, Access)>,
         // The operator of a compound assignment such as `x += 1`.
         op: Option<(BinaryOp, Pos)>,

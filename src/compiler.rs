@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use crate::ast::{
-    Access, BinaryOp, Block, Expr, ExprKind, FnDecl, Iterable, LogicalOp, Program, Stmt,
+    Access, BinaryOp, Block, Expr, ExprKind, FnDecl, Iterable, LogicalOp, Program, Stmt, Type,
 };
 use crate::checker::{Method, Resolved};
 use crate::chunk::{Bytecode, Chunk, Function, Op, Step, indexes};
@@ -62,6 +62,9 @@ fn function(
 ) -> Rc<Function> {
     let params = decl.params.iter().map(|p| p.name.clone()).collect();
     let mut compiler = Compiler::new(names, structs, resolved, params);
+    compiler.refs = (0..decl.params.len())
+        .filter(|&slot| matches!(decl.params[slot].ty, Type::Ref(_)))
+        .collect();
     compiler.block(&decl.body, decl.pos);
     compiler.chunk.emit(Op::Return, decl.pos);
     Rc::new(Function {
@@ -79,6 +82,8 @@ struct Compiler<'a> {
     resolved: &'a Resolved,
     chunk: Chunk,
     locals: Vec<String>,
+    // The slots of the parameters that hold a reference.
+    refs: Vec<usize>,
     temps: usize,
     loops: Vec<Loop>,
 }
@@ -104,6 +109,7 @@ impl<'a> Compiler<'a> {
             resolved,
             chunk: Chunk::default(),
             locals,
+            refs: Vec::new(),
             temps: 0,
             loops: Vec::new(),
         }
@@ -119,6 +125,7 @@ impl<'a> Compiler<'a> {
                 }
                 Stmt::Assign {
                     name,
+                    deref: _,
                     path,
                     op: Some((op, op_pos)),
                     value,
@@ -126,6 +133,7 @@ impl<'a> Compiler<'a> {
                 } => self.compound(name, path, op, *op_pos, value, *pos),
                 Stmt::Assign {
                     name,
+                    deref: _,
                     path,
                     op: None,
                     value,
@@ -136,7 +144,7 @@ impl<'a> Compiler<'a> {
                     let path = self.place_path(path);
                     self.temps -= indexes(&path) + 1;
                     let slot = self.local(name).expect(RESOLVED);
-                    let op = if path.is_empty() {
+                    let op = if path.is_empty() && !self.refs.contains(&slot) {
                         Op::SetLocal(slot)
                     } else {
                         Op::SetPlace { slot, path }
@@ -194,7 +202,11 @@ impl<'a> Compiler<'a> {
             }
             ExprKind::Var(name) => {
                 let op = self.lookup(name).expect(RESOLVED);
+                let is_ref = matches!(op, Op::GetLocal(slot) if self.refs.contains(&slot));
                 self.chunk.emit(op, pos);
+                if is_ref {
+                    self.chunk.emit(Op::Load, pos);
+                }
             }
             ExprKind::Call { name, args } => {
                 // Only `print` passes the checker without a declaration.
@@ -204,12 +216,21 @@ impl<'a> Compiler<'a> {
                 self.chunk.emit(callee, pos);
                 self.temps += 1;
                 for arg in args {
-                    self.expr(arg);
+                    self.arg(arg);
                     self.temps += 1;
                 }
                 self.temps -= args.len() + 1;
                 self.chunk.emit(Op::Call(args.len()), pos);
             }
+            // Outside of an argument, as in `(&mut a).x`, a reference is only
+            // read through.
+            ExprKind::Ref(target) => {
+                self.borrow(target, pos);
+                self.chunk.emit(Op::Load, pos);
+            }
+            // A reference is read through wherever it is not an argument, so
+            // `*r` is the same as `r`.
+            ExprKind::Deref(operand) => self.expr(operand),
             ExprKind::Unary { op, operand } => {
                 self.expr(operand);
                 self.chunk.emit(Op::Unary(op.clone()), pos);
@@ -402,6 +423,34 @@ impl<'a> Compiler<'a> {
         self.locals.push(String::new());
     }
 
+    // A reference is passed on, not read through.
+    fn arg(&mut self, arg: &Expr) {
+        match &arg.kind {
+            ExprKind::Ref(target) => self.borrow(target, arg.pos),
+            ExprKind::Var(name)
+                if let Some(slot) = self.local(name)
+                    && self.refs.contains(&slot) =>
+            {
+                self.chunk.emit(Op::GetLocal(slot), arg.pos);
+            }
+            _ => self.expr(arg),
+        }
+    }
+
+    fn borrow(&mut self, target: &Expr, pos: Pos) {
+        let (var, path) = match &target.kind {
+            ExprKind::Access { target, path } => (&**target, &path[..]),
+            _ => (target, &[][..]),
+        };
+        let ExprKind::Var(name) = &var.kind else {
+            panic!("the checker only lets a variable be borrowed");
+        };
+        let path = self.place_path(path);
+        self.temps -= indexes(&path);
+        let slot = self.local(name).expect(RESOLVED);
+        self.chunk.emit(Op::Ref { slot, path }, pos);
+    }
+
     fn print(&mut self, args: &[Expr], pos: Pos) {
         let [value] = args else {
             panic!("the checker gives print one argument");
@@ -468,7 +517,7 @@ impl<'a> Compiler<'a> {
                 self.access(target, path);
                 self.temps += 1;
                 for arg in args {
-                    self.expr(arg);
+                    self.arg(arg);
                     self.temps += 1;
                 }
                 self.temps -= args.len() + 2;
@@ -548,7 +597,11 @@ impl<'a> Compiler<'a> {
         let depth = indexes(&steps);
         let first = self.locals.len() - depth;
         let slot = self.local(name).expect(RESOLVED);
+        let is_ref = self.refs.contains(&slot);
         self.chunk.emit(Op::GetLocal(slot), pos);
+        if is_ref {
+            self.chunk.emit(Op::Load, pos);
+        }
         let mut next = first;
         for ((step_pos, _), step) in path.iter().zip(&steps) {
             match step {
@@ -566,7 +619,7 @@ impl<'a> Compiler<'a> {
         self.expr(value);
         self.temps -= 1;
         self.chunk.emit(Op::Binary(op.clone()), op_pos);
-        if steps.is_empty() {
+        if steps.is_empty() && !is_ref {
             self.chunk.emit(Op::SetLocal(slot), pos);
             return;
         }
@@ -647,6 +700,15 @@ mod tests {
             .chunk
             .code
             .clone()
+    }
+
+    // The code of the first function declared in `input`.
+    fn function_code(input: &str) -> Vec<Op> {
+        let program = Parser::new(tokenize(input).unwrap()).parse().unwrap();
+        let checked = check(&program, &Env::default());
+        assert_eq!(checked.errors, []);
+        let bytecode = compile(&program, &checked.resolved, &Scope::default());
+        bytecode.functions[0].chunk.code.clone()
     }
 
     #[test]
@@ -1205,6 +1267,51 @@ mod tests {
         assert_eq!(
             code(r#""a".bytes().len()"#),
             [Op::Str("a".into()), Op::Bytes, Op::Len]
+        );
+    }
+
+    #[test]
+    fn references_compile_to_instructions() {
+        assert_eq!(
+            code("fn f(x: &mut int) {} let mut a = [1]; f(&mut a[0]);"),
+            [
+                Op::Int(1),
+                Op::Array(1),
+                Op::DefineLocal,
+                Op::Function(0),
+                Op::Int(0),
+                Op::Ref {
+                    slot: 0,
+                    path: vec![Step::Index]
+                },
+                Op::Call(1),
+                Op::Pop
+            ]
+        );
+        assert_eq!(
+            function_code("fn f(x: &mut int) -> int { *x += 1; *x = 2; f(x) + *x }"),
+            [
+                Op::GetLocal(0),
+                Op::Load,
+                Op::Int(1),
+                Op::Binary(BinaryOp::Add),
+                Op::SetPlace {
+                    slot: 0,
+                    path: vec![]
+                },
+                Op::Int(2),
+                Op::SetPlace {
+                    slot: 0,
+                    path: vec![]
+                },
+                Op::Function(0),
+                Op::GetLocal(0),
+                Op::Call(1),
+                Op::GetLocal(0),
+                Op::Load,
+                Op::Binary(BinaryOp::Add),
+                Op::Return
+            ]
         );
     }
 

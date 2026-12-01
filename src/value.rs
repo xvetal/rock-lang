@@ -12,6 +12,22 @@ pub enum Value {
     Struct(Rc<Struct>),
     Unit,
     Function(Rc<Function>),
+    // Only a parameter holds one, so it never outlives its place.
+    Ref(Rc<Place>),
+}
+
+// A local, followed by fields and elements inside it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Place {
+    // Counted from the first local of the program, not of a function.
+    pub slot: usize,
+    pub path: Vec<Key>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Key {
+    Index(i64),
+    Field(usize),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -60,6 +76,7 @@ impl fmt::Display for Value {
             }
             Value::Unit => write!(f, "()"),
             Value::Function(function) => write!(f, "<fn {}>", function.name),
+            Value::Ref(_) => write!(f, "<ref>"),
         }
     }
 }

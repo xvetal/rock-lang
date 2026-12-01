@@ -65,6 +65,10 @@ pub enum CheckErrorKind {
         name: String,
     },
     NoMethods(Type),
+    RefAsValue,
+    BorrowValue,
+    BorrowImmutable(String),
+    NotARef(Type),
 }
 
 impl CheckErrorKind {
@@ -124,6 +128,16 @@ impl fmt::Display for CheckErrorKind {
                 write!(f, "no function {function} on {name}")
             }
             CheckErrorKind::NoMethods(ty) => write!(f, "{ty} has no methods"),
+            CheckErrorKind::RefAsValue => {
+                write!(f, "a reference can only be passed as an argument")
+            }
+            CheckErrorKind::BorrowValue => {
+                write!(f, "can only borrow a variable or an element of one")
+            }
+            CheckErrorKind::BorrowImmutable(name) => {
+                write!(f, "cannot borrow immutable variable as mutable: {name}")
+            }
+            CheckErrorKind::NotARef(ty) => write!(f, "{ty} cannot be dereferenced"),
         }
     }
 }
@@ -371,6 +385,7 @@ fn resolve(ty: &Type, structs: &[StructInfo]) -> Type {
     match ty {
         Type::Struct(name) if !structs.iter().any(|s| &s.name == name) => Type::Error,
         Type::Array(element) => Type::Array(Box::new(resolve(element, structs))),
+        Type::Ref(target) => Type::Ref(Box::new(resolve(target, structs))),
         Type::Fn { params, ret } => Type::Fn {
             params: params.iter().map(|p| resolve(p, structs)).collect(),
             ret: Box::new(resolve(ret, structs)),
@@ -406,6 +421,14 @@ fn holds(ty: &Type, target: &str, structs: &[StructInfo], seen: &mut Vec<String>
 // Warnings for top-level variables, once no more code can use them.
 pub fn finish(env: &Env) -> Vec<Warning> {
     env.locals.iter().flat_map(Local::warnings).collect()
+}
+
+// `r.x` and `r[0]` read through the reference in `r`.
+fn auto_deref(ty: Type) -> Type {
+    match ty {
+        Type::Ref(target) => *target,
+        ty => ty,
+    }
 }
 
 fn value_pos(expr: &Expr) -> Pos {
@@ -567,23 +590,27 @@ impl<'a> Checker<'a> {
                 }
                 Stmt::Assign {
                     name,
+                    deref,
                     path,
                     op: None,
                     value,
                     pos,
                 } => {
                     let found = self.expr(value);
-                    let ty = self.place(name, path, *pos);
+                    let ty =
+                        self.place(name, *deref, path, *pos, CheckErrorKind::AssignToImmutable);
                     self.expect(&ty, &found, value_pos(value));
                 }
                 Stmt::Assign {
                     name,
+                    deref,
                     path,
                     op: Some((op, _)),
                     value,
                     pos,
                 } => {
-                    let ty = self.place(name, path, *pos);
+                    let ty =
+                        self.place(name, *deref, path, *pos, CheckErrorKind::AssignToImmutable);
                     self.compound(op, ty, *pos, value);
                 }
                 Stmt::Expr(expr) => {
@@ -624,7 +651,16 @@ impl<'a> Checker<'a> {
         Some(ty.clone())
     }
 
+    // A reference can only be passed as an argument or read through, as in
+    // `*r` and `r.x`, so only those places check it with `expr_or_ref`.
     fn expr(&mut self, expr: &Expr) -> Type {
+        match self.expr_or_ref(expr) {
+            Type::Ref(_) => self.error(CheckErrorKind::RefAsValue, value_pos(expr)),
+            ty => ty,
+        }
+    }
+
+    fn expr_or_ref(&mut self, expr: &Expr) -> Type {
         let pos = expr.pos;
         match &expr.kind {
             ExprKind::Int(_) => Type::Int,
@@ -685,8 +721,14 @@ impl<'a> Checker<'a> {
                 Type::Array(Box::new(ty))
             }
             ExprKind::Struct { name, fields } => self.struct_literal(name, fields, pos),
+            ExprKind::Ref(target) => self.borrow(target),
+            ExprKind::Deref(operand) => match self.expr_or_ref(operand) {
+                Type::Ref(target) => *target,
+                ty @ (Type::Error | Type::Never) => ty,
+                ty => self.error(CheckErrorKind::NotARef(ty), value_pos(operand)),
+            },
             ExprKind::Access { target, path } => {
-                let ty = self.expr(target);
+                let ty = auto_deref(self.expr_or_ref(target));
                 let receiver = match &target.kind {
                     ExprKind::Var(name) => Some((name.as_str(), target.pos)),
                     _ => None,
@@ -814,7 +856,7 @@ impl<'a> Checker<'a> {
             return *ret;
         }
         for (arg, param) in args.iter().zip(&params) {
-            let found = self.expr(arg);
+            let found = self.expr_or_ref(arg);
             self.expect(param, &found, value_pos(arg));
         }
         *ret
@@ -822,7 +864,7 @@ impl<'a> Checker<'a> {
 
     fn args(&mut self, args: &[Expr]) {
         for arg in args {
-            self.expr(arg);
+            self.expr_or_ref(arg);
         }
     }
 
@@ -987,7 +1029,7 @@ impl<'a> Checker<'a> {
             (Type::Array(element), "push") => {
                 match receiver {
                     Some((name, var_pos)) => {
-                        self.assign(name, var_pos);
+                        self.assign(name, var_pos, CheckErrorKind::AssignToImmutable);
                     }
                     None => {
                         self.error(CheckErrorKind::PushToValue, pos);
@@ -1015,8 +1057,29 @@ impl<'a> Checker<'a> {
     // The type of a variable, possibly followed by indexes and fields, that is
     // about to change.
     // A slice is a new value, so a change to it would be lost.
-    fn place(&mut self, name: &str, path: &[(Pos, Access)], pos: Pos) -> Type {
-        let ty = self.assign(name, pos);
+    fn place(
+        &mut self,
+        name: &str,
+        deref: bool,
+        path: &[(Pos, Access)],
+        pos: Pos,
+        immutable: fn(String) -> CheckErrorKind,
+    ) -> Type {
+        // Only a reference can be written through, so a variable of another
+        // type is not reported as immutable as well.
+        if deref
+            && let Some(local) = self.local(name)
+            && !matches!(local.ty, Type::Ref(_) | Type::Error)
+        {
+            let ty = local.ty.clone();
+            return self.error(CheckErrorKind::NotARef(ty), pos);
+        }
+        let ty = self.assign(name, pos, immutable);
+        let ty = if deref || !path.is_empty() {
+            auto_deref(ty)
+        } else {
+            ty
+        };
         let slice = path
             .iter()
             .find(|(_, step)| matches!(step, Access::Slice { .. }));
@@ -1026,18 +1089,51 @@ impl<'a> Checker<'a> {
         self.access(ty, pos, path, None)
     }
 
-    // The type of a variable that is about to change.
-    fn assign(&mut self, name: &str, pos: Pos) -> Type {
+    // The type of a variable that is about to change. A reference can always
+    // change its place, and doing so uses it, as the caller sees the change.
+    fn assign(&mut self, name: &str, pos: Pos, immutable: fn(String) -> CheckErrorKind) -> Type {
         match self.local(name) {
             Some(local) => {
                 local.assigned = true;
+                let is_ref = matches!(local.ty, Type::Ref(_));
+                local.used |= is_ref;
                 let (mutable, ty) = (local.mutable, local.ty.clone());
-                if !mutable {
-                    self.error(CheckErrorKind::AssignToImmutable(name.to_string()), pos);
+                if !mutable && !is_ref {
+                    self.error(immutable(name.to_string()), pos);
                 }
                 ty
             }
             None => self.error(CheckErrorKind::UndefinedVariable(name.to_string()), pos),
+        }
+    }
+
+    // `&mut a[i]`. Only a variable, its fields and elements can be borrowed.
+    fn borrow(&mut self, target: &Expr) -> Type {
+        let (var, path) = match &target.kind {
+            ExprKind::Access { target, path } => (&**target, &path[..]),
+            _ => (target, &[][..]),
+        };
+        let place = path
+            .iter()
+            .all(|(_, step)| matches!(step, Access::Index(_) | Access::Field(_)));
+        match &var.kind {
+            ExprKind::Var(name) if place => {
+                let kind = CheckErrorKind::BorrowImmutable;
+                let ty = self.place(name, false, path, var.pos, kind);
+                if let Some(local) = self.local(name) {
+                    local.used = true;
+                }
+                match ty {
+                    Type::Error => Type::Error,
+                    ty => Type::Ref(Box::new(ty)),
+                }
+            }
+            _ => {
+                if self.expr(target) == Type::Error {
+                    return Type::Error;
+                }
+                self.error(CheckErrorKind::BorrowValue, value_pos(target))
+            }
         }
     }
 
@@ -1191,6 +1287,11 @@ mod tests {
             "struct P { x: int }
              impl P { fn new(x: int) -> P { P { x: x } } fn get(self) -> int { self.x } }
              let f = P::new; P::get(f(1)) + P::new(2).get()",
+            "struct C { n: int } fn inc(c: &mut C) { c.n += 1; set(&mut c.n, c.n * 2); }
+             fn set(x: &mut int, v: int) { *x = v; *x += 1; }
+             fn add(v: &mut [int]) -> int { v.push(v.len()); v[0] += 1; v[1] + (*v).len() }
+             let mut c = C { n: 0 }; let mut a = [1]; let f: fn(&mut C) = inc;
+             inc(&mut c); f(&mut c); add(&mut a) + c.n",
         ] {
             assert_eq!(check_program(input).errors, [], "{input}");
         }
@@ -1262,6 +1363,14 @@ mod tests {
         assert_eq!(
             warnings("let mut x = 0; x += 1;"),
             ["1:9: unused variable: x"]
+        );
+    }
+
+    #[test]
+    fn writing_through_a_reference_is_a_use() {
+        assert_eq!(
+            warnings("fn f(x: &mut int) { *x = 1; } let mut a = 0; f(&mut a);"),
+            [] as [String; 0]
         );
     }
 
@@ -1946,6 +2055,61 @@ mod tests {
         assert_eq!(
             error("struct P {} impl P { fn f() {} fn f(self) {} }"),
             "1:35: duplicate function: P::f"
+        );
+    }
+
+    #[test]
+    fn reference_errors() {
+        assert_eq!(
+            error("let mut a = 1; let r = &mut a;"),
+            "1:24: a reference can only be passed as an argument"
+        );
+        assert_eq!(
+            errors("fn f(x: &mut int) -> bool { print(x); x == x }"),
+            [
+                "1:35: a reference can only be passed as an argument",
+                "1:39: a reference can only be passed as an argument",
+                "1:44: a reference can only be passed as an argument"
+            ]
+        );
+        assert_eq!(
+            error("fn f(x: &mut int) {} let a = 1; f(&mut a);"),
+            "1:40: cannot borrow immutable variable as mutable: a"
+        );
+        assert_eq!(
+            error("fn f(x: &mut int) {} f(&mut 1);"),
+            "1:29: can only borrow a variable or an element of one"
+        );
+        assert_eq!(
+            error("fn f(x: &mut [int]) {} let mut a = [1]; f(&mut a[0..1]); a"),
+            "1:49: can only borrow a variable or an element of one"
+        );
+        assert_eq!(
+            error("fn f(x: &mut int) {} let mut a = 1; f(a); a"),
+            "1:39: expected &mut int, found int"
+        );
+        assert_eq!(
+            error("fn f(x: int) {} let mut a = 1; f(&mut a);"),
+            "1:34: expected int, found &mut int"
+        );
+        assert_eq!(
+            error("fn f(x: &mut int) { x = 5; }"),
+            "1:25: expected &mut int, found int"
+        );
+        assert_eq!(
+            errors("let x = 1; *x = 2; print(*x);"),
+            [
+                "1:13: int cannot be dereferenced",
+                "1:27: int cannot be dereferenced"
+            ]
+        );
+        assert_eq!(
+            error("fn f(x: &mut int) {} fn g(y: &mut int) { f(&mut y); }"),
+            "1:44: expected &mut int, found &mut &mut int"
+        );
+        assert_eq!(
+            error("fn f(x: &mut int) {} f(&mut y);"),
+            "1:29: undefined variable: y"
         );
     }
 }

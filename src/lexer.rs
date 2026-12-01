@@ -40,6 +40,7 @@ pub enum Token {
     GtEq,
     Bang,
     AndAnd,
+    Amp,
     OrOr,
     Semicolon,
     Comma,
@@ -98,6 +99,7 @@ impl fmt::Display for Token {
             Token::GtEq => write!(f, ">="),
             Token::Bang => write!(f, "!"),
             Token::AndAnd => write!(f, "&&"),
+            Token::Amp => write!(f, "&"),
             Token::OrOr => write!(f, "||"),
             Token::Semicolon => write!(f, ";"),
             Token::Comma => write!(f, ","),
@@ -179,6 +181,7 @@ pub fn tokenize(input: &str) -> Result<Vec<Located>, String> {
             '!' if eat(&mut chars, &mut pos, '=') => Token::NotEq,
             '!' => Token::Bang,
             '&' if eat(&mut chars, &mut pos, '&') => Token::AndAnd,
+            '&' => Token::Amp,
             '|' if eat(&mut chars, &mut pos, '|') => Token::OrOr,
             '<' if eat(&mut chars, &mut pos, '=') => Token::LtEq,
             '<' => Token::Lt,
@@ -777,8 +780,15 @@ mod tests {
     #[test]
     fn single_ampersand() {
         assert_eq!(
-            tokens("a & b"),
-            Err("1:3: unexpected character: '&'".to_string())
+            tokens("a & &&& b"),
+            Ok(vec![
+                ident("a"),
+                Token::Amp,
+                Token::AndAnd,
+                Token::Amp,
+                ident("b"),
+                Token::Eof
+            ])
         );
     }
 

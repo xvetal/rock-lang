@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use crate::chunk::{Bytecode, Function, Op, Step, indexes};
 use crate::runtime::{MAX_CALL_DEPTH, RuntimeError, RuntimeErrorKind, binary, slice, unary};
-use crate::value::{Struct, Value};
+use crate::value::{Key, Place, Struct, Value};
 
 pub struct Vm<W: Write> {
     out: W,
@@ -184,46 +184,66 @@ impl<W: Write> Vm<W> {
                     self.stack.push(slice(value, start, end).map_err(at)?);
                 }
                 Op::SetPlace { slot, path } => {
-                    let values = self.stack.split_off(self.stack.len() - indexes(&path));
+                    let place = self.resolve(frame.locals + slot, &path);
                     let value = self.pop();
-                    *self.place(frame.locals + slot, &path, values).map_err(at)? = value;
+                    *self.place(&place).map_err(at)? = value;
                 }
                 Op::Push { slot, path } => {
                     let value = self.pop();
-                    let values = self.stack.split_off(self.stack.len() - indexes(&path));
-                    let Value::Array(items) =
-                        self.place(frame.locals + slot, &path, values).map_err(at)?
-                    else {
+                    let place = self.resolve(frame.locals + slot, &path);
+                    let Value::Array(items) = self.place(&place).map_err(at)? else {
                         panic!("the checker only lets push change an array");
                     };
                     Rc::make_mut(items).push(value);
                     self.stack.push(Value::Unit);
+                }
+                Op::Ref { slot, path } => {
+                    let place = self.resolve(frame.locals + slot, &path);
+                    self.place(&place).map_err(at)?;
+                    self.stack.push(Value::Ref(Rc::new(place)));
+                }
+                Op::Load => {
+                    let Value::Ref(place) = self.pop() else {
+                        panic!("the compiler only loads through a reference");
+                    };
+                    let value = self.place(&place).map_err(at)?.clone();
+                    self.stack.push(value);
                 }
             }
         }
         Ok(self.stack.pop().unwrap_or(Value::Unit))
     }
 
-    // Follows `path` from the local in `slot`, taking each index from
-    // `indexes`. Copies every array and struct on the way that another value
-    // still shares, so a change through the result is not seen through that
-    // value.
-    fn place(
-        &mut self,
-        slot: usize,
-        path: &[Step],
-        indexes: Vec<Value>,
-    ) -> Result<&mut Value, RuntimeErrorKind> {
-        let mut place = &mut self.locals[slot];
-        let mut indexes = indexes.into_iter();
-        for step in path {
-            place = match step {
-                Step::Index => {
-                    let index = indexes
-                        .next()
-                        .expect("the compiler pushes an index for each index step")
-                        .as_int();
-                    let Value::Array(items) = place else {
+    // The place that `path` leads to from the local in `slot`, taking the
+    // indexes off the stack. A reference in the local leads to its own place
+    // first.
+    fn resolve(&mut self, slot: usize, path: &[Step]) -> Place {
+        let indexes = self.stack.split_off(self.stack.len() - indexes(path));
+        let mut place = match &self.locals[slot] {
+            Value::Ref(place) => Place::clone(place),
+            _ => Place {
+                slot,
+                path: Vec::new(),
+            },
+        };
+        let mut indexes = indexes.iter();
+        place.path.extend(path.iter().map(|step| match step {
+            Step::Index => Key::Index(indexes.next().expect("counted above").as_int()),
+            Step::Field(field) => Key::Field(*field),
+        }));
+        place
+    }
+
+    // Copies every array and struct on the way that another value still
+    // shares, so a change through the result is not seen through that value.
+    // A reference can outlive an element it leads to, as the array may have
+    // changed through another one, so each index is checked again.
+    fn place(&mut self, place: &Place) -> Result<&mut Value, RuntimeErrorKind> {
+        let mut value = &mut self.locals[place.slot];
+        for key in &place.path {
+            value = match *key {
+                Key::Index(index) => {
+                    let Value::Array(items) = value else {
                         panic!("the checker only lets arrays be indexed");
                     };
                     let items = Rc::make_mut(items);
@@ -233,15 +253,15 @@ impl<W: Write> Vm<W> {
                         .and_then(|i| items.get_mut(i))
                         .ok_or(RuntimeErrorKind::IndexOutOfBounds { index, len })?
                 }
-                Step::Field(field) => {
-                    let Value::Struct(value) = place else {
+                Key::Field(field) => {
+                    let Value::Struct(value) = value else {
                         panic!("the checker only lets structs have fields");
                     };
-                    &mut Rc::make_mut(value).fields[*field]
+                    &mut Rc::make_mut(value).fields[field]
                 }
             };
         }
-        Ok(place)
+        Ok(value)
     }
 
     fn pop(&mut self) -> Value {
@@ -1167,6 +1187,32 @@ mod tests {
                 Ok(Value::Int(1)),
                 Err("1:10: no method new on P".to_string()),
             ]
+        );
+    }
+
+    #[test]
+    fn references() {
+        assert_eq!(
+            output(
+                "struct Counter { n: int }
+                 fn inc(c: &mut Counter) { c.n += 1; }
+                 fn twice(c: &mut Counter) { inc(c); inc(c); }
+                 fn set(x: &mut int, v: int) { *x = v; }
+                 fn add(v: &mut [int], x: int) { v.push(x); v[0] = v.len(); }
+                 let mut c = Counter { n: 0 };
+                 inc(&mut c); twice(&mut c); set(&mut c.n, c.n + 10);
+                 let mut a = [1, 2]; let b = a;
+                 set(&mut a[1], 7); add(&mut a, 3);
+                 print(c.n); print(a); print(b); print((&mut c).n + *&mut a[0]);"
+            ),
+            "13\n[3, 7, 3]\n[1, 2]\n16\n"
+        );
+        assert_eq!(
+            error(
+                "fn f(v: &mut [[int]], x: &mut int) { *v = []; *x = 5; }
+                 let mut a = [[1]]; f(&mut a, &mut a[0][0]);"
+            ),
+            "1:48: index 0 out of bounds for length 0"
         );
     }
 
