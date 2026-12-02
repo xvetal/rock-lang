@@ -40,7 +40,6 @@ pub enum CheckErrorKind {
     NotIndexable(Type),
     NotSliceable(Type),
     AssignToSlice,
-    PushToValue,
     NotIterable(Type),
     UnknownType(String),
     BuiltinType(String),
@@ -103,9 +102,6 @@ impl fmt::Display for CheckErrorKind {
             CheckErrorKind::NotIndexable(ty) => write!(f, "cannot index a value of type {ty}"),
             CheckErrorKind::NotSliceable(ty) => write!(f, "cannot slice a value of type {ty}"),
             CheckErrorKind::AssignToSlice => write!(f, "cannot assign to a slice"),
-            CheckErrorKind::PushToValue => {
-                write!(f, "can only push to a variable or an element of one")
-            }
             CheckErrorKind::NotIterable(ty) => {
                 write!(f, "cannot iterate over a value of type {ty}")
             }
@@ -240,8 +236,9 @@ pub struct Resolved {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Method {
-    // The name of the function that the method compiles to.
-    User(String),
+    // The function that the method compiles to, and whether it takes
+    // `&mut self`.
+    User { name: String, borrow: bool },
     Len,
     Push,
     Bytes,
@@ -914,7 +911,7 @@ impl<'a> Checker<'a> {
 
     // `pos` locates the value of type `ty`, so an error can point at the
     // part of `a[i][j]` that is not an array. `receiver` is the variable that
-    // starts the path, which `push` can change.
+    // starts the path, which `push` and `&mut self` methods can change.
     fn access(
         &mut self,
         mut ty: Type,
@@ -923,18 +920,18 @@ impl<'a> Checker<'a> {
         receiver: Option<(&str, Pos)>,
     ) -> Type {
         for (i, (step_pos, step)) in path.iter().enumerate() {
+            let place = path[..i]
+                .iter()
+                .all(|(_, step)| matches!(step, Access::Index(_) | Access::Field(_)));
+            let receiver = receiver.filter(|_| place);
             ty = match (ty, step) {
                 (Type::Array(element), Access::Index(_)) => *element,
                 (ty @ (Type::Str | Type::Array(_)), Access::Slice { .. }) => ty,
                 (Type::Struct(name), Access::Field(field)) => self.field(&name, field, *step_pos),
                 (Type::Struct(name), Access::Method { name: method, args }) => {
-                    self.method(&name, method, args, *step_pos)
+                    self.method(&name, method, args, receiver, *step_pos)
                 }
                 (ty @ (Type::Str | Type::Array(_)), Access::Method { name: method, args }) => {
-                    let place = path[..i]
-                        .iter()
-                        .all(|(_, step)| matches!(step, Access::Index(_) | Access::Field(_)));
-                    let receiver = receiver.filter(|_| place);
                     self.builtin_method(ty, method, args, receiver, *step_pos)
                 }
                 (ty @ (Type::Error | Type::Never), _) => ty,
@@ -974,6 +971,22 @@ impl<'a> Checker<'a> {
         info.fields[place].1.clone()
     }
 
+    // `a.push(v)` and `c.inc()`, where `inc` takes `&mut self`, borrow `a` and
+    // `c` as `&mut a` and `&mut c` would.
+    fn borrow_receiver(&mut self, receiver: Option<(&str, Pos)>, pos: Pos) {
+        match receiver {
+            Some((name, var_pos)) => {
+                self.assign(name, var_pos, CheckErrorKind::BorrowImmutable);
+                if let Some(local) = self.local(name) {
+                    local.used = true;
+                }
+            }
+            None => {
+                self.error(CheckErrorKind::BorrowValue, pos);
+            }
+        }
+    }
+
     // A name that is not declared. `kind` is the error for a name without
     // `::`, which may be a variable or a function.
     fn undefined(&mut self, name: &str, kind: CheckErrorKind, pos: Pos) -> Type {
@@ -990,7 +1003,14 @@ impl<'a> Checker<'a> {
         self.error(kind, pos)
     }
 
-    fn method(&mut self, name: &str, method: &str, args: &[Expr], pos: Pos) -> Type {
+    fn method(
+        &mut self,
+        name: &str,
+        method: &str,
+        args: &[Expr],
+        receiver: Option<(&str, Pos)>,
+        pos: Pos,
+    ) -> Type {
         let full = qualified_name(name, method);
         let is_method = self.methods.contains(&full);
         let ty = self.functions.iter().rev().find(|(f, _)| *f == full);
@@ -1005,7 +1025,13 @@ impl<'a> Checker<'a> {
         let Type::Fn { params, ret } = ty.clone() else {
             panic!("a method is a function");
         };
-        self.resolved.methods.insert(pos, Method::User(full));
+        let borrow = matches!(params[0], Type::Ref(_));
+        if borrow {
+            self.borrow_receiver(receiver, pos);
+        }
+        self.resolved
+            .methods
+            .insert(pos, Method::User { name: full, borrow });
         let callee = Type::Fn {
             params: params[1..].to_vec(),
             ret,
@@ -1027,14 +1053,7 @@ impl<'a> Checker<'a> {
             (_, "len") => (Method::Len, vec![], Type::Int),
             (Type::Str, "bytes") => (Method::Bytes, vec![], Type::Array(Box::new(Type::Int))),
             (Type::Array(element), "push") => {
-                match receiver {
-                    Some((name, var_pos)) => {
-                        self.assign(name, var_pos, CheckErrorKind::AssignToImmutable);
-                    }
-                    None => {
-                        self.error(CheckErrorKind::PushToValue, pos);
-                    }
-                }
+                self.borrow_receiver(receiver, pos);
                 (Method::Push, vec![(**element).clone()], Type::Unit)
             }
             _ => {
@@ -1292,6 +1311,11 @@ mod tests {
              fn add(v: &mut [int]) -> int { v.push(v.len()); v[0] += 1; v[1] + (*v).len() }
              let mut c = C { n: 0 }; let mut a = [1]; let f: fn(&mut C) = inc;
              inc(&mut c); f(&mut c); add(&mut a) + c.n",
+            "struct C { n: int }
+             impl C { fn inc(&mut self) { self.n += 1; } fn add(&mut self, k: int) -> int { self.inc(); self.n + k } }
+             fn f(c: &mut C) -> int { c.inc(); c.add(1) }
+             let mut cs = [C { n: 0 }]; let g: fn(&mut C, int) -> int = C::add;
+             cs[0].inc(); C::inc(&mut cs[0]); f(&mut cs[0]) + g(&mut cs[0], 2)",
         ] {
             assert_eq!(check_program(input).errors, [], "{input}");
         }
@@ -1726,11 +1750,11 @@ mod tests {
     fn push_errors() {
         assert_eq!(
             error("let a = [1]; a.push(2); a"),
-            "1:14: cannot assign to immutable variable: a"
+            "1:14: cannot borrow immutable variable as mutable: a"
         );
         assert_eq!(
             error("let a = [[1]]; a[0].push(2); a"),
-            "1:16: cannot assign to immutable variable: a"
+            "1:16: cannot borrow immutable variable as mutable: a"
         );
         assert_eq!(
             error("let mut a = [1]; a.push(true); a"),
@@ -1739,11 +1763,11 @@ mod tests {
         assert_eq!(error(r#""a".push(1);"#), "1:5: no method push on str");
         assert_eq!(
             error("[1].push(2);"),
-            "1:5: can only push to a variable or an element of one"
+            "1:5: can only borrow a variable or an element of one"
         );
         assert_eq!(
             error("fn f() -> [int] { [] } f().push(1);"),
-            "1:28: can only push to a variable or an element of one"
+            "1:28: can only borrow a variable or an element of one"
         );
         assert_eq!(
             error("let mut a = [1]; a.push(); a"),
@@ -1776,7 +1800,7 @@ mod tests {
         );
         assert_eq!(
             error("let mut a = [1]; a[0..1].push(2); a"),
-            "1:26: can only push to a variable or an element of one"
+            "1:26: can only borrow a variable or an element of one"
         );
         assert_eq!(
             errors(r#"let s = "abc"; s[..1] = "x"; s"#),
@@ -2110,6 +2134,34 @@ mod tests {
         assert_eq!(
             error("fn f(x: &mut int) {} f(&mut y);"),
             "1:29: undefined variable: y"
+        );
+    }
+
+    #[test]
+    fn ref_self_errors() {
+        assert_eq!(
+            error("struct C {} impl C { fn f(&mut self) {} } let c = C {}; c.f();"),
+            "1:57: cannot borrow immutable variable as mutable: c"
+        );
+        assert_eq!(
+            error("struct C {} impl C { fn f(&mut self) {} } C {}.f();"),
+            "1:48: can only borrow a variable or an element of one"
+        );
+        assert_eq!(
+            error("struct C {} impl C { fn f(&mut self) {} } let mut a = [C {}]; a[..1][0].f(); a"),
+            "1:73: can only borrow a variable or an element of one"
+        );
+        assert_eq!(
+            error("struct C {} impl C { fn f(&mut self) {} fn g(self) { self.f(); } }"),
+            "1:54: cannot borrow immutable variable as mutable: self"
+        );
+        assert_eq!(
+            error("struct C {} impl C { fn f(&mut self) {} } let mut c = C {}; C::f(c); c"),
+            "1:66: expected &mut C, found C"
+        );
+        assert_eq!(
+            error("struct C {} impl C { fn f(&mut self) -> C { self } }"),
+            "1:45: a reference can only be passed as an argument"
         );
     }
 }

@@ -1217,6 +1217,36 @@ mod tests {
     }
 
     #[test]
+    fn ref_self() {
+        assert_eq!(
+            output(
+                "struct Counter { n: int }
+                 impl Counter {
+                     fn inc(&mut self) { self.n += 1; }
+                     fn add(&mut self, k: int) { for _ in 0..k { self.inc(); } }
+                     fn reset(&mut self) { *self = Counter { n: 0 }; }
+                 }
+                 fn twice(c: &mut Counter) { c.inc(); c.inc(); }
+                 let mut c = Counter { n: 0 };
+                 c.inc(); c.add(3); twice(&mut c); print(c.n);
+                 let mut cs = [Counter { n: 10 }];
+                 cs[0].inc(); Counter::inc(&mut cs[0]); print(cs[0].n);
+                 let f = Counter::add; f(&mut c, 100); print(c.n);
+                 c.reset(); print(c);"
+            ),
+            "6\n12\n106\nCounter { n: 0 }\n"
+        );
+        assert_eq!(
+            session(&[
+                "struct C { n: int } impl C { fn inc(&mut self) { self.n += 1; } }",
+                "let mut c = C { n: 0 };",
+                "c.inc(); c.inc(); c.n",
+            ]),
+            [Ok(Value::Unit), Ok(Value::Unit), Ok(Value::Int(2))]
+        );
+    }
+
+    #[test]
     fn functions_shadow_print() {
         assert_eq!(output("fn print(x: int) -> int { x } print(1);"), "");
     }

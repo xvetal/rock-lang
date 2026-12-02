@@ -290,10 +290,14 @@ impl Parser {
         })
     }
 
-    // Whether the parameters start with `self` or `mut self`.
+    // Whether the parameters start with `self`, `mut self` or `&mut self`.
+    // `&self` is taken as well, so that it is reported as missing `mut`.
     fn takes_self(&self) -> bool {
         let mut next = self.pos;
-        if self.peek() == &Token::Mut {
+        if self.peek() == &Token::Amp {
+            next += 1;
+        }
+        if self.tokens.get(next).is_some_and(|t| t.token == Token::Mut) {
             next += 1;
         }
         self.tokens
@@ -302,13 +306,22 @@ impl Parser {
     }
 
     fn self_param(&mut self, ty: &str) -> Result<Param, ParseError> {
-        let mutable = self.mutable();
+        let borrowed = self.peek() == &Token::Amp;
+        if borrowed {
+            self.advance();
+            self.expect(Token::Mut, "'mut'")?;
+        }
+        let mutable = !borrowed && self.mutable();
         let pos = self.peek_pos();
         self.expect(Token::SelfValue, "'self'")?;
+        let mut ty = Type::Struct(ty.to_string());
+        if borrowed {
+            ty = Type::Ref(Box::new(ty));
+        }
         Ok(Param {
             name: "self".to_string(),
             mutable,
-            ty: Type::Struct(ty.to_string()),
+            ty,
             pos,
         })
     }
@@ -2332,16 +2345,24 @@ mod tests {
         ) else {
             panic!("fn_decl makes a function");
         };
+        let Stmt::Fn(inc) = fn_decl(
+            "inc",
+            &[("self", Type::Ref(Box::new(Type::Struct("P".to_string()))))],
+            Type::Unit,
+            block(vec![], None),
+        ) else {
+            panic!("fn_decl makes a function");
+        };
         assert_eq!(
             parse_program(
                 "impl P { fn len(self) -> int { self.x } fn add(mut self, n: int) {}
-                 fn new(x: int) -> P { P { x: x } } }"
+                 fn new(x: int) -> P { P { x: x } } fn inc(&mut self) {} }"
             ),
             Ok(Program {
                 stmts: vec![Stmt::Impl(ImplDecl {
                     name: "P".to_string(),
                     pos: NO_POS,
-                    methods: vec![len, add, new],
+                    methods: vec![len, add, new, inc],
                 })],
                 expr: None,
                 type_names: vec![("P".to_string(), NO_POS), ("P".to_string(), NO_POS)]
@@ -3461,6 +3482,14 @@ mod tests {
 
     #[test]
     fn reference_errors() {
+        assert_eq!(
+            parse_program("impl P { fn f(&self) {} }"),
+            Err(at(expected("'mut'", Token::SelfValue), 1, 16))
+        );
+        assert_eq!(
+            parse_program("impl P { fn f(mut &mut self) {} }"),
+            Err(at(expected("parameter name", Token::Amp), 1, 19))
+        );
         assert_eq!(
             parse_program("fn f() -> &mut int {}"),
             Err(at(ParseErrorKind::RefOutsideParam, 1, 11))

@@ -442,6 +442,12 @@ impl<'a> Compiler<'a> {
             ExprKind::Access { target, path } => (&**target, &path[..]),
             _ => (target, &[][..]),
         };
+        self.borrow_place(var, path, pos);
+    }
+
+    // A reference in the variable `var` leads `Op::Ref` to its own place, so
+    // `r.inc()` passes on the reference in `r`.
+    fn borrow_place(&mut self, var: &Expr, path: &[(Pos, Access)], pos: Pos) {
         let ExprKind::Var(name) = &var.kind else {
             panic!("the checker only lets a variable be borrowed");
         };
@@ -510,11 +516,15 @@ impl<'a> Compiler<'a> {
     fn method(&mut self, target: &Expr, path: &[(Pos, Access)], args: &[Expr], pos: Pos) {
         let resolved = self.resolved;
         let op = match resolved.methods.get(&pos).expect(RESOLVED) {
-            Method::User(name) => {
+            Method::User { name, borrow } => {
                 let callee = self.lookup(name).expect(RESOLVED);
                 self.chunk.emit(callee, pos);
                 self.temps += 1;
-                self.access(target, path);
+                if *borrow {
+                    self.borrow_place(target, path, pos);
+                } else {
+                    self.access(target, path);
+                }
                 self.temps += 1;
                 for arg in args {
                     self.arg(arg);

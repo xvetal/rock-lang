@@ -27,7 +27,6 @@
 - [ ] Calling a function in a field, `p.f(1)`, and calling any expression, such as `fs[0](1)`
 
 ## References
-- [ ] `&mut self` in methods, so that `p.grow()` changes `p`
 - [ ] Shared references `&T`, and no other reference to a place while a `&mut` to it is passed
 - [ ] References in local variables, such as `let r = &mut a;`
 - [ ] Returning references and keeping them in structs

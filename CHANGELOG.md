@@ -6,6 +6,7 @@
 - Methods: `impl Point { fn len2(self) -> int { self.x * self.x + self.y * self.y } }` declares methods, called as `p.len2()`; `self` is the value the method is called on, and `mut self` changes only the method's own copy. `impl` blocks are declared at the top level, a struct can have several of them, and a method may share its name with a field
 - Functions in `impl` blocks without `self`, such as `fn new(x: int, y: int) -> Point`, called as `Point::new(1, 2)`; any function in `impl Point` can be called as `Point::name`, so `Point::len2(p)` calls a method
 - References: a parameter can have the type `&mut T`, such as `fn inc(c: &mut Counter)`, and a call passes `&mut c`, `&mut a[i]` or `&mut p.x`, so the function changes the caller's variable. `*r` reads and `*r = v` writes the value, while `r.x`, `r[i]` and method calls need no `*`. A reference can only be a parameter, passed on as an argument
+- Methods with `&mut self`, such as `fn inc(&mut self) { self.n += 1; }`: `c.inc()` borrows `c` as `&mut c` would and changes it, and `Counter::inc(&mut c)` calls the method as a function
 
 ### Changed
 - `len`, `push` and `bytes` are methods instead of functions: `s.len()`, `a.len()`, `a.push(v)` and `s.bytes()`. `len(a)`, `push(a, v)` and `bytes(s)` are no longer accepted
