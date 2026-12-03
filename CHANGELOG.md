@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-03
+
 ### Added
 - Methods: `impl Point { fn len2(self) -> int { self.x * self.x + self.y * self.y } }` declares methods, called as `p.len2()`; `self` is the value the method is called on, and `mut self` changes only the method's own copy. `impl` blocks are declared at the top level, a struct can have several of them, and a method may share its name with a field
 - Functions in `impl` blocks without `self`, such as `fn new(x: int, y: int) -> Point`, called as `Point::new(1, 2)`; any function in `impl Point` can be called as `Point::name`, so `Point::len2(p)` calls a method
