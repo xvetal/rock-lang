@@ -1262,6 +1262,44 @@ mod tests {
     }
 
     #[test]
+    fn local_references() {
+        assert_eq!(
+            output(
+                "struct Point { x: int, y: int }
+                 impl Point { fn grow(&mut self) { self.x += 1; } }
+                 fn sum(a: &[int]) -> int { let mut s = 0; for x in *a { s += x; } s }
+                 let mut ps = [Point { x: 1, y: 2 }, Point { x: 3, y: 4 }];
+                 let p = &mut ps[1];
+                 p.x += 10; p.grow();
+                 print(ps[1].x);
+                 let a = [1, 2, 3];
+                 let r = &a;
+                 print(sum(r) + r[0]);
+                 let mut q = Point { x: 0, y: 0 };
+                 { let x = &mut q.x; let y = &mut q.y; *x = 5; *y = 6; }
+                 print(q);
+                 fn f(v: &mut [int]) { let r = &mut v[0]; *r = 7; v.push(1); }
+                 let mut z = [0]; f(&mut z); print(z);"
+            ),
+            "14\n7\nPoint { x: 5, y: 6 }\n[7, 1]\n"
+        );
+        assert_eq!(
+            session(&[
+                "let mut a = [1];",
+                "let r = &mut a; r.push(2);",
+                "a.len()",
+                "let r = 0; a.len()"
+            ]),
+            [
+                Ok(Value::Unit),
+                Ok(Value::Unit),
+                Err("1:1: cannot use a because it is borrowed as mutable".to_string()),
+                Ok(Value::Int(2))
+            ]
+        );
+    }
+
+    #[test]
     fn functions_shadow_print() {
         assert_eq!(output("fn print(x: int) -> int { x } print(1);"), "");
     }

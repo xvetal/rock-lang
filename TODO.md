@@ -28,5 +28,6 @@
 
 ## References
 - [ ] Borrowing a value that is not in a variable, such as `&f()`, or `f().len2()` where `len2` takes `&self`
-- [ ] References in local variables, such as `let r = &mut a;`
+- [ ] Copying a reference into another variable, `let s = r;`, pointing a variable at another place, `r = &mut b;`, and borrowing through a reference, `&mut *r`
+- [ ] A borrow that ends in the middle of a statement, so that `if c { r.push(1); } else { a.push(2); }` is allowed
 - [ ] Returning references and keeping them in structs

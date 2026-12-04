@@ -107,6 +107,59 @@ impl ExprKind {
     }
 }
 
+// Whether `name` is written anywhere in the expression, even where another
+// variable takes it.
+impl Expr {
+    pub fn mentions(&self, name: &str) -> bool {
+        let any = |exprs: &[Expr]| exprs.iter().any(|e| e.mentions(name));
+        match &self.kind {
+            ExprKind::Int(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Str(_)
+            | ExprKind::Return(None)
+            | ExprKind::Break
+            | ExprKind::Continue => false,
+            ExprKind::Var(var) => var == name,
+            ExprKind::Call { name: callee, args } => callee == name || any(args),
+            ExprKind::Binary { left, rest } => {
+                left.mentions(name) || rest.iter().any(|(_, _, e)| e.mentions(name))
+            }
+            ExprKind::Logical { left, rest } => {
+                left.mentions(name) || rest.iter().any(|(_, _, e)| e.mentions(name))
+            }
+            ExprKind::Unary { operand, .. }
+            | ExprKind::Ref {
+                target: operand, ..
+            }
+            | ExprKind::Deref(operand)
+            | ExprKind::Return(Some(operand)) => operand.mentions(name),
+            ExprKind::Array(items) => any(items),
+            ExprKind::Struct { fields, .. } => fields.iter().any(|(_, _, e)| e.mentions(name)),
+            ExprKind::Access { target, path } => {
+                target.mentions(name) || path.iter().any(|(_, step)| step.mentions(name))
+            }
+            ExprKind::Block(block) => block.mentions(name),
+            ExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                cond.mentions(name)
+                    || then_branch.mentions(name)
+                    || else_branch.as_ref().is_some_and(|e| e.mentions(name))
+            }
+            ExprKind::While { cond, body } => cond.mentions(name) || body.mentions(name),
+            ExprKind::For { iter, body, .. } => {
+                let iter = match iter {
+                    Iterable::Range { start, end } => start.mentions(name) || end.mentions(name),
+                    Iterable::Array(array) => array.mentions(name),
+                };
+                iter || body.mentions(name)
+            }
+        }
+    }
+}
+
 // What stands after `in` in `for x in ...`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Iterable {
@@ -140,6 +193,13 @@ impl Access {
         };
         first.into_iter().chain(second)
     }
+
+    fn mentions(&self, name: &str) -> bool {
+        match self {
+            Access::Method { args, .. } => args.iter().any(|e| e.mentions(name)),
+            _ => self.exprs().any(|e| e.mentions(name)),
+        }
+    }
 }
 
 // A change through a method would go to the value it returns and be lost.
@@ -152,6 +212,13 @@ pub fn has_method(path: &[(Pos, Access)]) -> bool {
 pub struct Block {
     pub stmts: Vec<Stmt>,
     pub expr: Option<Box<Expr>>,
+}
+
+impl Block {
+    fn mentions(&self, name: &str) -> bool {
+        self.stmts.iter().any(|s| s.mentions(name))
+            || self.expr.as_ref().is_some_and(|e| e.mentions(name))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -289,6 +356,28 @@ pub enum Stmt {
     Struct(StructDecl),
     Impl(ImplDecl),
     Expr(Expr),
+}
+
+impl Stmt {
+    // A function cannot see the variables around it, so its body does not
+    // mention them.
+    pub fn mentions(&self, name: &str) -> bool {
+        match self {
+            Stmt::Let { value, .. } => value.mentions(name),
+            Stmt::Assign {
+                name: target,
+                path,
+                value,
+                ..
+            } => {
+                target == name
+                    || path.iter().any(|(_, step)| step.mentions(name))
+                    || value.mentions(name)
+            }
+            Stmt::Expr(expr) => expr.mentions(name),
+            Stmt::Fn(_) | Stmt::Struct(_) | Stmt::Impl(_) => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

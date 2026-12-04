@@ -28,7 +28,7 @@ pub enum ParseErrorKind {
     NestedImpl,
     ReturnOutsideFn,
     SelfOutsideMethod,
-    RefOutsideParam,
+    MisplacedRef,
     BreakOutsideLoop,
     ContinueOutsideLoop,
     TooDeep,
@@ -65,8 +65,11 @@ impl fmt::Display for ParseErrorKind {
             }
             ParseErrorKind::ReturnOutsideFn => write!(f, "'return' outside of a function"),
             ParseErrorKind::SelfOutsideMethod => write!(f, "'self' outside of a method"),
-            ParseErrorKind::RefOutsideParam => {
-                write!(f, "a reference can only be the type of a parameter")
+            ParseErrorKind::MisplacedRef => {
+                write!(
+                    f,
+                    "a reference can only be the type of a parameter or a variable"
+                )
             }
             ParseErrorKind::BreakOutsideLoop => write!(f, "'break' outside of a loop"),
             ParseErrorKind::ContinueOutsideLoop => write!(f, "'continue' outside of a loop"),
@@ -242,7 +245,7 @@ impl Parser {
         let name = self.ident("variable name after 'let'")?;
         let ty = if self.peek() == &Token::Colon {
             self.advance();
-            Some(self.ty()?)
+            Some(self.binding_type()?)
         } else {
             None
         };
@@ -386,7 +389,7 @@ impl Parser {
         let pos = self.peek_pos();
         let name = self.ident("parameter name")?;
         self.expect(Token::Colon, "':'")?;
-        let ty = self.param_type()?;
+        let ty = self.binding_type()?;
         Ok(Param {
             name,
             mutable,
@@ -422,7 +425,7 @@ impl Parser {
             }
             Token::LBracket => self.nested(Self::array_type),
             Token::Fn => self.nested(Self::fn_type),
-            Token::Amp => Err(ParseErrorKind::RefOutsideParam.at(pos)),
+            Token::Amp => Err(ParseErrorKind::MisplacedRef.at(pos)),
             other => Err(ParseErrorKind::Expected {
                 what: "type",
                 found: other,
@@ -431,7 +434,9 @@ impl Parser {
         }
     }
 
-    fn param_type(&mut self) -> Result<Type, ParseError> {
+    // The type of a parameter or a variable, the only types that can be
+    // references.
+    fn binding_type(&mut self) -> Result<Type, ParseError> {
         if self.peek() != &Token::Amp {
             return self.ty();
         }
@@ -451,7 +456,7 @@ impl Parser {
 
     fn fn_type(&mut self) -> Result<Type, ParseError> {
         self.expect(Token::LParen, "'('")?;
-        let params = self.list(Token::RParen, Self::param_type)?;
+        let params = self.list(Token::RParen, Self::binding_type)?;
         let ret = Box::new(self.ret_type()?);
         Ok(Type::Fn { params, ret })
     }
@@ -2339,6 +2344,20 @@ mod tests {
                 type_names: vec![]
             })
         );
+        assert_eq!(
+            parse_program("let r: &int = &a;"),
+            Ok(Program {
+                stmts: vec![Stmt::Let {
+                    name: "r".to_string(),
+                    mutable: false,
+                    ty: Some(ref_int(false)),
+                    value: borrow(var("a"), false),
+                    pos: NO_POS
+                }],
+                expr: None,
+                type_names: vec![]
+            })
+        );
     }
 
     #[test]
@@ -3523,15 +3542,15 @@ mod tests {
         );
         assert_eq!(
             parse_program("fn f() -> &mut int {}"),
-            Err(at(ParseErrorKind::RefOutsideParam, 1, 11))
+            Err(at(ParseErrorKind::MisplacedRef, 1, 11))
         );
         assert_eq!(
             parse_program("let a: [&mut int] = [];"),
-            Err(at(ParseErrorKind::RefOutsideParam, 1, 9))
+            Err(at(ParseErrorKind::MisplacedRef, 1, 9))
         );
         assert_eq!(
             parse_program("fn f(x: &mut &mut int) {}"),
-            Err(at(ParseErrorKind::RefOutsideParam, 1, 14))
+            Err(at(ParseErrorKind::MisplacedRef, 1, 14))
         );
         assert_eq!(
             parse_program("*r.x = 1;"),

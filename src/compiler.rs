@@ -11,6 +11,7 @@ use crate::value::StructDef;
 #[derive(Debug, Clone, Default)]
 pub struct Scope {
     locals: Vec<String>,
+    refs: Vec<usize>,
     functions: Vec<String>,
     structs: Vec<Rc<StructDef>>,
 }
@@ -33,6 +34,7 @@ pub fn compile(program: &Program, resolved: &Resolved, scope: &Scope) -> Bytecod
         .collect();
 
     let mut compiler = Compiler::new(&names, &structs, resolved, scope.locals.clone());
+    compiler.refs = scope.refs.clone();
     compiler.stmts(&program.stmts);
     if let Some(expr) = &program.expr {
         compiler.expr(expr);
@@ -43,6 +45,7 @@ pub fn compile(program: &Program, resolved: &Resolved, scope: &Scope) -> Bytecod
     };
     let scope = Scope {
         locals: compiler.locals,
+        refs: compiler.refs,
         functions: names,
         structs,
     };
@@ -82,7 +85,7 @@ struct Compiler<'a> {
     resolved: &'a Resolved,
     chunk: Chunk,
     locals: Vec<String>,
-    // The slots of the parameters that hold a reference.
+    // The slots of the parameters and variables that hold a reference.
     refs: Vec<usize>,
     temps: usize,
     loops: Vec<Loop>,
@@ -119,7 +122,11 @@ impl<'a> Compiler<'a> {
         for stmt in stmts {
             match stmt {
                 Stmt::Let { name, value, .. } => {
-                    self.expr(value);
+                    // `let r = &a` keeps the reference, as an argument does.
+                    if matches!(value.kind, ExprKind::Ref { .. }) {
+                        self.refs.push(self.locals.len());
+                    }
+                    self.arg(value);
                     self.chunk.emit(Op::DefineLocal, value.pos);
                     self.locals.push(name.clone());
                 }
@@ -173,6 +180,7 @@ impl<'a> Compiler<'a> {
         if count > 0 {
             self.chunk.emit(Op::DropLocals(count), pos);
             self.locals.truncate(outer);
+            self.refs.retain(|&slot| slot < outer);
         }
     }
 
