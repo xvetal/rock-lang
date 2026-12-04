@@ -68,6 +68,14 @@ pub enum CheckErrorKind {
     BorrowValue,
     BorrowImmutable(String),
     NotARef(Type),
+    ChangeBehindRef(String),
+    // `mutable` tells how `name` is borrowed a second time, `earlier` how it
+    // was borrowed before in the same call.
+    BorrowConflict {
+        name: String,
+        mutable: bool,
+        earlier: bool,
+    },
 }
 
 impl CheckErrorKind {
@@ -134,6 +142,28 @@ impl fmt::Display for CheckErrorKind {
                 write!(f, "cannot borrow immutable variable as mutable: {name}")
             }
             CheckErrorKind::NotARef(ty) => write!(f, "{ty} cannot be dereferenced"),
+            CheckErrorKind::ChangeBehindRef(name) => {
+                write!(f, "cannot change a value behind a & reference: {name}")
+            }
+            CheckErrorKind::BorrowConflict {
+                name,
+                mutable: true,
+                earlier: true,
+            } => write!(
+                f,
+                "cannot borrow {name} as mutable more than once in one call"
+            ),
+            CheckErrorKind::BorrowConflict { name, mutable, .. } => {
+                let (now, before) = if *mutable {
+                    ("mutable", "immutable")
+                } else {
+                    ("immutable", "mutable")
+                };
+                write!(
+                    f,
+                    "cannot borrow {name} as {now} because it is also borrowed as {before}"
+                )
+            }
         }
     }
 }
@@ -382,7 +412,10 @@ fn resolve(ty: &Type, structs: &[StructInfo]) -> Type {
     match ty {
         Type::Struct(name) if !structs.iter().any(|s| &s.name == name) => Type::Error,
         Type::Array(element) => Type::Array(Box::new(resolve(element, structs))),
-        Type::Ref(target) => Type::Ref(Box::new(resolve(target, structs))),
+        Type::Ref { target, mutable } => Type::Ref {
+            target: Box::new(resolve(target, structs)),
+            mutable: *mutable,
+        },
         Type::Fn { params, ret } => Type::Fn {
             params: params.iter().map(|p| resolve(p, structs)).collect(),
             ret: Box::new(resolve(ret, structs)),
@@ -423,8 +456,56 @@ pub fn finish(env: &Env) -> Vec<Warning> {
 // `r.x` and `r[0]` read through the reference in `r`.
 fn auto_deref(ty: Type) -> Type {
     match ty {
-        Type::Ref(target) => *target,
+        Type::Ref { target, .. } => *target,
         ty => ty,
+    }
+}
+
+// A place that a call borrows: a variable and the fields that follow it.
+// The path ends at the first index, as any two indexes may be equal.
+struct Loan {
+    name: String,
+    fields: Vec<String>,
+    mutable: bool,
+    pos: Pos,
+}
+
+impl Loan {
+    fn new(name: &str, path: &[(Pos, Access)], mutable: bool, pos: Pos) -> Loan {
+        let fields = path
+            .iter()
+            .map_while(|(_, step)| match step {
+                Access::Field(field) => Some(field.clone()),
+                _ => None,
+            })
+            .collect();
+        Loan {
+            name: name.to_string(),
+            fields,
+            mutable,
+            pos,
+        }
+    }
+
+    // Two places overlap when one of them is inside the other.
+    fn overlaps(&self, other: &Loan) -> bool {
+        self.name == other.name && self.fields.iter().zip(&other.fields).all(|(a, b)| a == b)
+    }
+}
+
+// The place `target` names, if it is a variable followed only by fields and
+// indexes.
+fn place_of(target: &Expr) -> Option<(&str, &[(Pos, Access)])> {
+    let (var, path) = match &target.kind {
+        ExprKind::Access { target, path } => (&**target, &path[..]),
+        _ => (target, &[][..]),
+    };
+    let place = path
+        .iter()
+        .all(|(_, step)| matches!(step, Access::Index(_) | Access::Field(_)));
+    match &var.kind {
+        ExprKind::Var(name) if place => Some((name, path)),
+        _ => None,
     }
 }
 
@@ -442,6 +523,14 @@ fn block_value_pos(block: &Block, fallback: Pos) -> Pos {
 fn fits(found: &Type, expected: &Type) -> bool {
     match (found, expected) {
         (Type::Array(found), Type::Array(expected)) => fits(found, expected),
+        // `&mut T` can be passed where `&T` is expected, not the other way.
+        (
+            Type::Ref {
+                target: found,
+                mutable: found_mutable,
+            },
+            Type::Ref { target, mutable },
+        ) => (*found_mutable || !mutable) && fits(found, target),
         _ => {
             found == expected
                 || matches!(found, Type::Never | Type::Error)
@@ -652,7 +741,7 @@ impl<'a> Checker<'a> {
     // `*r` and `r.x`, so only those places check it with `expr_or_ref`.
     fn expr(&mut self, expr: &Expr) -> Type {
         match self.expr_or_ref(expr) {
-            Type::Ref(_) => self.error(CheckErrorKind::RefAsValue, value_pos(expr)),
+            Type::Ref { .. } => self.error(CheckErrorKind::RefAsValue, value_pos(expr)),
             ty => ty,
         }
     }
@@ -675,7 +764,10 @@ impl<'a> Checker<'a> {
                         self.undefined(name, kind, pos)
                     }
                 };
-                self.call(name, callee, args, pos)
+                let ty = self.call(name, callee, args, pos);
+                let loans = self.loans(args);
+                self.exclusive(loans);
+                ty
             }
             ExprKind::Unary { op, operand } => {
                 let ty = match op {
@@ -718,9 +810,9 @@ impl<'a> Checker<'a> {
                 Type::Array(Box::new(ty))
             }
             ExprKind::Struct { name, fields } => self.struct_literal(name, fields, pos),
-            ExprKind::Ref(target) => self.borrow(target),
+            ExprKind::Ref { target, mutable } => self.borrow(target, *mutable),
             ExprKind::Deref(operand) => match self.expr_or_ref(operand) {
-                Type::Ref(target) => *target,
+                Type::Ref { target, .. } => *target,
                 ty @ (Type::Error | Type::Never) => ty,
                 ty => self.error(CheckErrorKind::NotARef(ty), value_pos(operand)),
             },
@@ -865,6 +957,45 @@ impl<'a> Checker<'a> {
         }
     }
 
+    // The places that the references among `args` lead to.
+    fn loans(&mut self, args: &[Expr]) -> Vec<Loan> {
+        let mut loans = Vec::new();
+        for arg in args {
+            let loan = match &arg.kind {
+                ExprKind::Ref { target, mutable } => {
+                    place_of(target).map(|(name, path)| Loan::new(name, path, *mutable, arg.pos))
+                }
+                ExprKind::Var(name) => match self.local(name).map(|local| &local.ty) {
+                    Some(Type::Ref { mutable, .. }) => {
+                        Some(Loan::new(name, &[], *mutable, arg.pos))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            loans.extend(loan);
+        }
+        loans
+    }
+
+    // One call cannot take a `&mut` to a place along with any other reference
+    // to it.
+    fn exclusive(&mut self, loans: Vec<Loan>) {
+        for (i, loan) in loans.iter().enumerate() {
+            let earlier = loans[..i]
+                .iter()
+                .find(|earlier| (earlier.mutable || loan.mutable) && earlier.overlaps(loan));
+            if let Some(earlier) = earlier {
+                let kind = CheckErrorKind::BorrowConflict {
+                    name: loan.name.clone(),
+                    mutable: loan.mutable,
+                    earlier: earlier.mutable,
+                };
+                self.error(kind, loan.pos);
+            }
+        }
+    }
+
     fn binary(
         &mut self,
         op: &BinaryOp,
@@ -929,7 +1060,7 @@ impl<'a> Checker<'a> {
                 (ty @ (Type::Str | Type::Array(_)), Access::Slice { .. }) => ty,
                 (Type::Struct(name), Access::Field(field)) => self.field(&name, field, *step_pos),
                 (Type::Struct(name), Access::Method { name: method, args }) => {
-                    self.method(&name, method, args, receiver, *step_pos)
+                    self.method(&name, method, args, receiver, &path[..i], *step_pos)
                 }
                 (ty @ (Type::Str | Type::Array(_)), Access::Method { name: method, args }) => {
                     self.builtin_method(ty, method, args, receiver, *step_pos)
@@ -972,11 +1103,14 @@ impl<'a> Checker<'a> {
     }
 
     // `a.push(v)` and `c.inc()`, where `inc` takes `&mut self`, borrow `a` and
-    // `c` as `&mut a` and `&mut c` would.
-    fn borrow_receiver(&mut self, receiver: Option<(&str, Pos)>, pos: Pos) {
+    // `c` as `&mut a` and `&mut c` would, and `c.get()`, where `get` takes
+    // `&self`, as `&c` would.
+    fn borrow_receiver(&mut self, receiver: Option<(&str, Pos)>, mutable: bool, pos: Pos) {
         match receiver {
             Some((name, var_pos)) => {
-                self.assign(name, var_pos, CheckErrorKind::BorrowImmutable);
+                if mutable {
+                    self.assign(name, var_pos, CheckErrorKind::BorrowImmutable);
+                }
                 if let Some(local) = self.local(name) {
                     local.used = true;
                 }
@@ -1009,6 +1143,7 @@ impl<'a> Checker<'a> {
         method: &str,
         args: &[Expr],
         receiver: Option<(&str, Pos)>,
+        receiver_path: &[(Pos, Access)],
         pos: Pos,
     ) -> Type {
         let full = qualified_name(name, method);
@@ -1025,10 +1160,17 @@ impl<'a> Checker<'a> {
         let Type::Fn { params, ret } = ty.clone() else {
             panic!("a method is a function");
         };
-        let borrow = matches!(params[0], Type::Ref(_));
-        if borrow {
-            self.borrow_receiver(receiver, pos);
-        }
+        let mut loans = Vec::new();
+        let borrow = match params[0] {
+            Type::Ref { mutable, .. } => {
+                self.borrow_receiver(receiver, mutable, pos);
+                if let Some((name, _)) = receiver {
+                    loans.push(Loan::new(name, receiver_path, mutable, pos));
+                }
+                true
+            }
+            _ => false,
+        };
         self.resolved
             .methods
             .insert(pos, Method::User { name: full, borrow });
@@ -1036,7 +1178,10 @@ impl<'a> Checker<'a> {
             params: params[1..].to_vec(),
             ret,
         };
-        self.call(method, callee, args, pos)
+        let ty = self.call(method, callee, args, pos);
+        loans.extend(self.loans(args));
+        self.exclusive(loans);
+        ty
     }
 
     // The methods of `str` and arrays. `receiver` is the variable that `push`
@@ -1053,7 +1198,7 @@ impl<'a> Checker<'a> {
             (_, "len") => (Method::Len, vec![], Type::Int),
             (Type::Str, "bytes") => (Method::Bytes, vec![], Type::Array(Box::new(Type::Int))),
             (Type::Array(element), "push") => {
-                self.borrow_receiver(receiver, pos);
+                self.borrow_receiver(receiver, true, pos);
                 (Method::Push, vec![(**element).clone()], Type::Unit)
             }
             _ => {
@@ -1088,7 +1233,7 @@ impl<'a> Checker<'a> {
         // type is not reported as immutable as well.
         if deref
             && let Some(local) = self.local(name)
-            && !matches!(local.ty, Type::Ref(_) | Type::Error)
+            && !matches!(local.ty, Type::Ref { .. } | Type::Error)
         {
             let ty = local.ty.clone();
             return self.error(CheckErrorKind::NotARef(ty), pos);
@@ -1108,16 +1253,19 @@ impl<'a> Checker<'a> {
         self.access(ty, pos, path, None)
     }
 
-    // The type of a variable that is about to change. A reference can always
-    // change its place, and doing so uses it, as the caller sees the change.
+    // The type of a variable that is about to change. A `&mut` reference can
+    // always change its place, and doing so uses it, as the caller sees the
+    // change.
     fn assign(&mut self, name: &str, pos: Pos, immutable: fn(String) -> CheckErrorKind) -> Type {
         match self.local(name) {
             Some(local) => {
                 local.assigned = true;
-                let is_ref = matches!(local.ty, Type::Ref(_));
+                let is_ref = matches!(local.ty, Type::Ref { .. });
                 local.used |= is_ref;
                 let (mutable, ty) = (local.mutable, local.ty.clone());
-                if !mutable && !is_ref {
+                if let Type::Ref { mutable: false, .. } = ty {
+                    self.error(CheckErrorKind::ChangeBehindRef(name.to_string()), pos);
+                } else if !mutable && !is_ref {
                     self.error(immutable(name.to_string()), pos);
                 }
                 ty
@@ -1126,33 +1274,33 @@ impl<'a> Checker<'a> {
         }
     }
 
-    // `&mut a[i]`. Only a variable, its fields and elements can be borrowed.
-    fn borrow(&mut self, target: &Expr) -> Type {
-        let (var, path) = match &target.kind {
-            ExprKind::Access { target, path } => (&**target, &path[..]),
-            _ => (target, &[][..]),
-        };
-        let place = path
-            .iter()
-            .all(|(_, step)| matches!(step, Access::Index(_) | Access::Field(_)));
-        match &var.kind {
-            ExprKind::Var(name) if place => {
+    // `&a[i]` and `&mut a[i]`. Only a variable, its fields and elements can be
+    // borrowed. A function is not a variable, though its name reads as one.
+    fn borrow(&mut self, target: &Expr, mutable: bool) -> Type {
+        let place = place_of(target).filter(|(name, _)| self.local(name).is_some());
+        let ty = match place {
+            Some((name, path)) if mutable => {
                 let kind = CheckErrorKind::BorrowImmutable;
-                let ty = self.place(name, false, path, var.pos, kind);
+                let ty = self.place(name, false, path, target.pos, kind);
                 if let Some(local) = self.local(name) {
                     local.used = true;
                 }
-                match ty {
-                    Type::Error => Type::Error,
-                    ty => Type::Ref(Box::new(ty)),
-                }
+                ty
             }
-            _ => {
+            Some(_) => self.expr_or_ref(target),
+            None => {
                 if self.expr(target) == Type::Error {
                     return Type::Error;
                 }
-                self.error(CheckErrorKind::BorrowValue, value_pos(target))
+                return self.error(CheckErrorKind::BorrowValue, value_pos(target));
             }
+        };
+        match ty {
+            Type::Error => Type::Error,
+            ty => Type::Ref {
+                target: Box::new(ty),
+                mutable,
+            },
         }
     }
 
@@ -1316,6 +1464,12 @@ mod tests {
              fn f(c: &mut C) -> int { c.inc(); c.add(1) }
              let mut cs = [C { n: 0 }]; let g: fn(&mut C, int) -> int = C::add;
              cs[0].inc(); C::inc(&mut cs[0]); f(&mut cs[0]) + g(&mut cs[0], 2)",
+            "struct P { x: int, y: int } impl P { fn len2(&self) -> int { self.x * self.x } }
+             fn sum(a: &[int], p: &P) -> int { a[0] + (*a).len() + p.x + p.len2() }
+             fn swap(x: &mut int, y: &mut int) { let t = *x; *x = *y; *y = t; }
+             fn g(a: &mut [int], p: &mut P) -> int { swap(&mut p.x, &mut p.y); sum(a, p) }
+             let a = [1]; let mut b = [2]; let mut p = P { x: 1, y: 2 }; let f: fn(&[int], &P) -> int = sum;
+             sum(&a, &p) + f(&a, &p) + sum(&mut b, &p) + g(&mut b, &mut p) + p.len2()",
         ] {
             assert_eq!(check_program(input).errors, [], "{input}");
         }
@@ -1395,6 +1549,14 @@ mod tests {
         assert_eq!(
             warnings("fn f(x: &mut int) { *x = 1; } let mut a = 0; f(&mut a);"),
             [] as [String; 0]
+        );
+    }
+
+    #[test]
+    fn shared_borrow_does_not_need_mut() {
+        assert_eq!(
+            warnings("fn f(x: &int) -> int { *x } let mut a = 1; f(&a);"),
+            ["1:37: variable does not need to be mutable: a"]
         );
     }
 
@@ -2162,6 +2324,85 @@ mod tests {
         assert_eq!(
             error("struct C {} impl C { fn f(&mut self) -> C { self } }"),
             "1:45: a reference can only be passed as an argument"
+        );
+    }
+
+    #[test]
+    fn shared_reference_errors() {
+        assert_eq!(
+            error("fn f(r: &int) { *r = 1; }"),
+            "1:18: cannot change a value behind a & reference: r"
+        );
+        assert_eq!(
+            errors("fn f(r: &[int]) { r[0] += 1; r.push(1); }"),
+            [
+                "1:19: cannot change a value behind a & reference: r",
+                "1:30: cannot change a value behind a & reference: r"
+            ]
+        );
+        assert_eq!(
+            error("struct C { n: int } impl C { fn f(&self) { self.n = 1; } }"),
+            "1:44: cannot change a value behind a & reference: self"
+        );
+        assert_eq!(
+            error("struct C {} impl C { fn f(&mut self) {} } fn g(r: &C) { r.f(); }"),
+            "1:57: cannot change a value behind a & reference: r"
+        );
+        assert_eq!(
+            error("fn f(r: &mut int) {} fn g(r: &int) { f(r); }"),
+            "1:40: expected &mut int, found &int"
+        );
+        assert_eq!(
+            error("fn f(x: &int) {} f(&1);"),
+            "1:21: can only borrow a variable or an element of one"
+        );
+        assert_eq!(
+            error("fn f(x: &int) {} fn g() {} f(&g);"),
+            "1:31: can only borrow a variable or an element of one"
+        );
+        assert_eq!(
+            error("let a = 1; let r = &a;"),
+            "1:20: a reference can only be passed as an argument"
+        );
+        assert_eq!(
+            error("struct C {} impl C { fn f(&self) {} } fn g() -> C { C {} } g().f();"),
+            "1:64: can only borrow a variable or an element of one"
+        );
+    }
+
+    #[test]
+    fn borrow_conflict_errors() {
+        assert_eq!(
+            error("fn f(x: &mut int, y: &mut int) {} let mut a = [1]; f(&mut a[0], &mut a[1]);"),
+            "1:65: cannot borrow a as mutable more than once in one call"
+        );
+        assert_eq!(
+            error("fn f(x: &mut [int], y: &int) {} let mut a = [1]; f(&mut a, &a[0]);"),
+            "1:60: cannot borrow a as immutable because it is also borrowed as mutable"
+        );
+        assert_eq!(
+            error("fn f(y: &int, x: &mut [int]) {} let mut a = [1]; f(&a[0], &mut a);"),
+            "1:59: cannot borrow a as mutable because it is also borrowed as immutable"
+        );
+        assert_eq!(
+            error("fn f(x: &mut [int], y: &mut [int]) {} fn g(r: &mut [int]) { f(r, r); }"),
+            "1:66: cannot borrow r as mutable more than once in one call"
+        );
+        assert_eq!(
+            error("struct C {} impl C { fn f(&mut self, o: &C) {} } let mut c = C {}; c.f(&c);"),
+            "1:72: cannot borrow c as immutable because it is also borrowed as mutable"
+        );
+        assert_eq!(
+            error(
+                "struct C { n: int } impl C { fn f(&self, n: &mut int) {} } let mut c = C { n: 0 }; c.f(&mut c.n);"
+            ),
+            "1:88: cannot borrow c as mutable because it is also borrowed as immutable"
+        );
+        assert_eq!(
+            error(
+                "struct P { x: int } fn f(a: &mut int, b: &P) {} let mut p = P { x: 1 }; f(&mut p.x, &p);"
+            ),
+            "1:85: cannot borrow p as immutable because it is also borrowed as mutable"
         );
     }
 }

@@ -290,8 +290,8 @@ impl Parser {
         })
     }
 
-    // Whether the parameters start with `self`, `mut self` or `&mut self`.
-    // `&self` is taken as well, so that it is reported as missing `mut`.
+    // Whether the parameters start with `self`, `mut self`, `&self` or
+    // `&mut self`.
     fn takes_self(&self) -> bool {
         let mut next = self.pos;
         if self.peek() == &Token::Amp {
@@ -309,18 +309,20 @@ impl Parser {
         let borrowed = self.peek() == &Token::Amp;
         if borrowed {
             self.advance();
-            self.expect(Token::Mut, "'mut'")?;
         }
-        let mutable = !borrowed && self.mutable();
+        let mutable = self.mutable();
         let pos = self.peek_pos();
         self.expect(Token::SelfValue, "'self'")?;
         let mut ty = Type::Struct(ty.to_string());
         if borrowed {
-            ty = Type::Ref(Box::new(ty));
+            ty = Type::Ref {
+                target: Box::new(ty),
+                mutable,
+            };
         }
         Ok(Param {
             name: "self".to_string(),
-            mutable,
+            mutable: mutable && !borrowed,
             ty,
             pos,
         })
@@ -434,8 +436,11 @@ impl Parser {
             return self.ty();
         }
         self.advance();
-        self.expect(Token::Mut, "'mut'")?;
-        Ok(Type::Ref(Box::new(self.ty()?)))
+        let mutable = self.mutable();
+        Ok(Type::Ref {
+            target: Box::new(self.ty()?),
+            mutable,
+        })
     }
 
     fn array_type(&mut self) -> Result<Type, ParseError> {
@@ -577,9 +582,9 @@ impl Parser {
         }
         if self.peek() == &Token::Amp {
             self.advance();
-            self.expect(Token::Mut, "'mut'")?;
-            let operand = self.unary()?;
-            return Ok(ExprKind::Ref(Box::new(operand)).at(pos));
+            let mutable = self.mutable();
+            let target = Box::new(self.unary()?);
+            return Ok(ExprKind::Ref { target, mutable }.at(pos));
         }
         if self.peek() == &Token::Bang {
             self.advance();
@@ -1025,7 +1030,9 @@ mod tests {
                 }
             }
             ExprKind::Unary { operand, .. }
-            | ExprKind::Ref(operand)
+            | ExprKind::Ref {
+                target: operand, ..
+            }
             | ExprKind::Deref(operand)
             | ExprKind::Return(Some(operand)) => strip(operand),
             ExprKind::Block(block) => strip_block(block),
@@ -2276,11 +2283,24 @@ mod tests {
 
     #[test]
     fn references() {
-        let borrow = ExprKind::Ref(Box::new(index(var("a"), vec![int(0)]))).at(NO_POS);
+        let borrow = |target: Expr, mutable| {
+            ExprKind::Ref {
+                target: Box::new(target),
+                mutable,
+            }
+            .at(NO_POS)
+        };
         let deref = ExprKind::Deref(Box::new(var("r"))).at(NO_POS);
         assert_eq!(
-            parse("f(&mut a[0], *r)"),
-            Ok(call("f", vec![borrow, deref.clone()]))
+            parse("f(&mut a[0], &b, *r)"),
+            Ok(call(
+                "f",
+                vec![
+                    borrow(index(var("a"), vec![int(0)]), true),
+                    borrow(var("b"), false),
+                    deref.clone()
+                ]
+            ))
         );
         assert_eq!(parse("*r * 2"), Ok(bin(Mul, deref, int(2))));
         assert_eq!(
@@ -2298,17 +2318,20 @@ mod tests {
                 type_names: vec![]
             })
         );
-        let ref_int = Type::Ref(Box::new(Type::Int));
+        let ref_int = |mutable| Type::Ref {
+            target: Box::new(Type::Int),
+            mutable,
+        };
         let callback = Type::Fn {
-            params: vec![ref_int.clone()],
+            params: vec![ref_int(true), ref_int(false)],
             ret: Box::new(Type::Unit),
         };
         assert_eq!(
-            parse_program("fn f(x: &mut int, g: fn(&mut int)) {}"),
+            parse_program("fn f(x: &mut int, y: &int, g: fn(&mut int, &int)) {}"),
             Ok(Program {
                 stmts: vec![fn_decl(
                     "f",
-                    &[("x", ref_int), ("g", callback)],
+                    &[("x", ref_int(true)), ("y", ref_int(false)), ("g", callback)],
                     Type::Unit,
                     block(vec![], None)
                 )],
@@ -2345,9 +2368,21 @@ mod tests {
         ) else {
             panic!("fn_decl makes a function");
         };
+        let ref_self = |mutable| Type::Ref {
+            target: Box::new(Type::Struct("P".to_string())),
+            mutable,
+        };
         let Stmt::Fn(inc) = fn_decl(
             "inc",
-            &[("self", Type::Ref(Box::new(Type::Struct("P".to_string()))))],
+            &[("self", ref_self(true))],
+            Type::Unit,
+            block(vec![], None),
+        ) else {
+            panic!("fn_decl makes a function");
+        };
+        let Stmt::Fn(get) = fn_decl(
+            "get",
+            &[("self", ref_self(false))],
             Type::Unit,
             block(vec![], None),
         ) else {
@@ -2356,13 +2391,13 @@ mod tests {
         assert_eq!(
             parse_program(
                 "impl P { fn len(self) -> int { self.x } fn add(mut self, n: int) {}
-                 fn new(x: int) -> P { P { x: x } } fn inc(&mut self) {} }"
+                 fn new(x: int) -> P { P { x: x } } fn inc(&mut self) {} fn get(&self) {} }"
             ),
             Ok(Program {
                 stmts: vec![Stmt::Impl(ImplDecl {
                     name: "P".to_string(),
                     pos: NO_POS,
-                    methods: vec![len, add, new, inc],
+                    methods: vec![len, add, new, inc, get],
                 })],
                 expr: None,
                 type_names: vec![("P".to_string(), NO_POS), ("P".to_string(), NO_POS)]
@@ -3483,10 +3518,6 @@ mod tests {
     #[test]
     fn reference_errors() {
         assert_eq!(
-            parse_program("impl P { fn f(&self) {} }"),
-            Err(at(expected("'mut'", Token::SelfValue), 1, 16))
-        );
-        assert_eq!(
             parse_program("impl P { fn f(mut &mut self) {} }"),
             Err(at(expected("parameter name", Token::Amp), 1, 19))
         );
@@ -3501,10 +3532,6 @@ mod tests {
         assert_eq!(
             parse_program("fn f(x: &mut &mut int) {}"),
             Err(at(ParseErrorKind::RefOutsideParam, 1, 14))
-        );
-        assert_eq!(
-            parse("f(&a)"),
-            Err(at(expected("'mut'", Token::Ident("a".to_string())), 1, 4))
         );
         assert_eq!(
             parse_program("*r.x = 1;"),

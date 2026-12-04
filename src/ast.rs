@@ -61,8 +61,12 @@ pub enum ExprKind {
         rest: Vec<(LogicalOp, Pos, Expr)>,
     },
     Array(Vec<Expr>),
-    // `&mut a[i]`. Only a variable, its fields and elements can be borrowed.
-    Ref(Box<Expr>),
+    // `&a[i]` or `&mut a[i]`. Only a variable, its fields and elements can be
+    // borrowed.
+    Ref {
+        target: Box<Expr>,
+        mutable: bool,
+    },
     Deref(Box<Expr>),
     // `Point { x: 1, y: 2 }`, located at the struct name. Each field keeps
     // the position of its name.
@@ -164,8 +168,8 @@ pub enum Type {
     Array(Box<Type>),
     Fn { params: Vec<Type>, ret: Box<Type> },
     Struct(String),
-    // `&mut T`, which only a parameter can have.
-    Ref(Box<Type>),
+    // `&T` or `&mut T`, which only a parameter can have.
+    Ref { target: Box<Type>, mutable: bool },
 }
 
 impl fmt::Display for Type {
@@ -178,7 +182,11 @@ impl fmt::Display for Type {
             Type::Never => write!(f, "!"),
             Type::Error => write!(f, "{{error}}"),
             Type::Array(element) => write!(f, "[{element}]"),
-            Type::Ref(target) => write!(f, "&mut {target}"),
+            Type::Ref {
+                target,
+                mutable: true,
+            } => write!(f, "&mut {target}"),
+            Type::Ref { target, .. } => write!(f, "&{target}"),
             Type::Fn { params, ret } => {
                 write!(f, "fn(")?;
                 for (i, param) in params.iter().enumerate() {

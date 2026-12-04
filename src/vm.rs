@@ -236,8 +236,8 @@ impl<W: Write> Vm<W> {
 
     // Copies every array and struct on the way that another value still
     // shares, so a change through the result is not seen through that value.
-    // A reference can outlive an element it leads to, as the array may have
-    // changed through another one, so each index is checked again.
+    // Each index is checked again, though no call can pass a `&mut` to an
+    // array together with a reference into it.
     fn place(&mut self, place: &Place) -> Result<&mut Value, RuntimeErrorKind> {
         let mut value = &mut self.locals[place.slot];
         for key in &place.path {
@@ -1207,13 +1207,6 @@ mod tests {
             ),
             "13\n[3, 7, 3]\n[1, 2]\n16\n"
         );
-        assert_eq!(
-            error(
-                "fn f(v: &mut [[int]], x: &mut int) { *v = []; *x = 5; }
-                 let mut a = [[1]]; f(&mut a, &mut a[0][0]);"
-            ),
-            "1:48: index 0 out of bounds for length 0"
-        );
     }
 
     #[test]
@@ -1243,6 +1236,28 @@ mod tests {
                 "c.inc(); c.inc(); c.n",
             ]),
             [Ok(Value::Unit), Ok(Value::Unit), Ok(Value::Int(2))]
+        );
+    }
+
+    #[test]
+    fn shared_references() {
+        assert_eq!(
+            output(
+                "struct Point { x: int, y: int }
+                 impl Point {
+                     fn len2(&self) -> int { self.x * self.x + self.y * self.y }
+                     fn grow(&mut self) { self.x += 1; print(self.len2()); }
+                 }
+                 fn sum(a: &[int]) -> int { let mut s = 0; for x in *a { s += x; } s }
+                 fn swap(x: &mut int, y: &mut int) { let t = *x; *x = *y; *y = t; }
+                 fn total(v: &mut [int]) -> int { v.push(4); sum(v) }
+                 let a = [1, 2, 3]; print(sum(&a));
+                 let mut p = Point { x: 1, y: 2 };
+                 swap(&mut p.x, &mut p.y); print(p); p.grow();
+                 let ps = [Point { x: 3, y: 4 }]; print(ps[0].len2());
+                 let mut b = [1]; print(total(&mut b)); print(sum(&mut b));"
+            ),
+            "6\nPoint { x: 2, y: 1 }\n10\n25\n5\n5\n"
         );
     }
 

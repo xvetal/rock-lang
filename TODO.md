@@ -27,6 +27,6 @@
 - [ ] Calling a function in a field, `p.f(1)`, and calling any expression, such as `fs[0](1)`
 
 ## References
-- [ ] Shared references `&T`, and no other reference to a place while a `&mut` to it is passed
+- [ ] Borrowing a value that is not in a variable, such as `&f()`, or `f().len2()` where `len2` takes `&self`
 - [ ] References in local variables, such as `let r = &mut a;`
 - [ ] Returning references and keeping them in structs

@@ -63,7 +63,7 @@ fn function(
     let params = decl.params.iter().map(|p| p.name.clone()).collect();
     let mut compiler = Compiler::new(names, structs, resolved, params);
     compiler.refs = (0..decl.params.len())
-        .filter(|&slot| matches!(decl.params[slot].ty, Type::Ref(_)))
+        .filter(|&slot| matches!(decl.params[slot].ty, Type::Ref { .. }))
         .collect();
     compiler.block(&decl.body, decl.pos);
     compiler.chunk.emit(Op::Return, decl.pos);
@@ -224,7 +224,7 @@ impl<'a> Compiler<'a> {
             }
             // Outside of an argument, as in `(&mut a).x`, a reference is only
             // read through.
-            ExprKind::Ref(target) => {
+            ExprKind::Ref { target, .. } => {
                 self.borrow(target, pos);
                 self.chunk.emit(Op::Load, pos);
             }
@@ -426,7 +426,7 @@ impl<'a> Compiler<'a> {
     // A reference is passed on, not read through.
     fn arg(&mut self, arg: &Expr) {
         match &arg.kind {
-            ExprKind::Ref(target) => self.borrow(target, arg.pos),
+            ExprKind::Ref { target, .. } => self.borrow(target, arg.pos),
             ExprKind::Var(name)
                 if let Some(slot) = self.local(name)
                     && self.refs.contains(&slot) =>
