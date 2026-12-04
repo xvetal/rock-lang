@@ -5,7 +5,7 @@
 
 ## Parser
 - [ ] Switch to a Pratt parser when more precedence levels appear
-- [ ] A trailing comma in lists: calls, arrays, parameters, struct fields and struct literals
+- [ ] A trailing comma in lists: calls, arrays, parameters, struct fields, struct literals and enum variants
 
 ## Ranges
 - [ ] Ranges as values, such as `let r = 0..n;`, with their own type, printing and slicing with `s[r]`
@@ -21,6 +21,10 @@
 ## Structs
 - [ ] Field shorthand `Point { x, y }` and update syntax `Point { x: 1, ..p }`
 - [ ] Nested `fn` and `struct` declarations, visible in their whole block
+
+## Enums
+- [ ] Variants with named fields, such as `Rect { w: int, h: int }`
+- [ ] Generic `Option<T>` and `Result<T, E>`
 
 ## Methods
 - [ ] `Self` in `impl` blocks as another name for the type

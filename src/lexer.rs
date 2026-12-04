@@ -16,6 +16,7 @@ pub enum Token {
     In,
     Fn,
     Struct,
+    Enum,
     Impl,
     SelfValue,
     Return,
@@ -75,6 +76,7 @@ impl fmt::Display for Token {
             Token::In => write!(f, "in"),
             Token::Fn => write!(f, "fn"),
             Token::Struct => write!(f, "struct"),
+            Token::Enum => write!(f, "enum"),
             Token::Impl => write!(f, "impl"),
             Token::SelfValue => write!(f, "self"),
             Token::Return => write!(f, "return"),
@@ -235,6 +237,7 @@ pub fn tokenize(input: &str) -> Result<Vec<Located>, String> {
                     "in" => Token::In,
                     "fn" => Token::Fn,
                     "struct" => Token::Struct,
+                    "enum" => Token::Enum,
                     "impl" => Token::Impl,
                     "self" => Token::SelfValue,
                     "return" => Token::Return,
@@ -464,6 +467,14 @@ mod tests {
         assert_eq!(
             tokens("struct structure"),
             Ok(vec![Token::Struct, ident("structure"), Token::Eof])
+        );
+    }
+
+    #[test]
+    fn enum_keyword() {
+        assert_eq!(
+            tokens("enum enumerate"),
+            Ok(vec![Token::Enum, ident("enumerate"), Token::Eof])
         );
     }
 

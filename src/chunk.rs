@@ -3,7 +3,7 @@ use std::rc::Rc;
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::compiler::Scope;
 use crate::lexer::Pos;
-use crate::value::StructDef;
+use crate::value::{EnumDef, StructDef};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Op {
@@ -32,6 +32,11 @@ pub enum Op {
     Struct {
         def: Rc<StructDef>,
         fields: Vec<usize>,
+    },
+    // Takes the fields of the variant.
+    Enum {
+        def: Rc<EnumDef>,
+        variant: usize,
     },
     Index,
     // Takes the field at this place in the struct.

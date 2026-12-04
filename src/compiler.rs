@@ -2,11 +2,12 @@ use std::rc::Rc;
 
 use crate::ast::{
     Access, BinaryOp, Block, Expr, ExprKind, FnDecl, Iterable, LogicalOp, Program, Stmt, Type,
+    qualified_name,
 };
 use crate::checker::{Method, Resolved};
 use crate::chunk::{Bytecode, Chunk, Function, Op, Step, indexes};
 use crate::lexer::Pos;
-use crate::value::StructDef;
+use crate::value::{EnumDef, StructDef};
 
 #[derive(Debug, Clone, Default)]
 pub struct Scope {
@@ -14,12 +15,35 @@ pub struct Scope {
     refs: Vec<usize>,
     functions: Vec<String>,
     structs: Vec<Rc<StructDef>>,
+    enums: Vec<Rc<EnumDef>>,
 }
 
 pub fn compile(program: &Program, resolved: &Resolved, scope: &Scope) -> Bytecode {
+    let mut enums = scope.enums.clone();
+    let mut constructors = Vec::new();
+    for stmt in &program.stmts {
+        let Stmt::Enum(decl) = stmt else {
+            continue;
+        };
+        let def = Rc::new(EnumDef {
+            name: decl.name.clone(),
+            variants: decl
+                .variants
+                .iter()
+                .map(|v| (v.name.clone(), v.fields.len()))
+                .collect(),
+        });
+        for (i, variant) in decl.variants.iter().enumerate() {
+            if !variant.fields.is_empty() {
+                constructors.push(constructor(&def, i, variant.pos));
+            }
+        }
+        enums.push(def);
+    }
     let decls = program.functions();
     let mut names = scope.functions.clone();
     names.extend(decls.iter().map(|(name, _)| name.clone()));
+    names.extend(constructors.iter().map(|f| f.name.clone()));
     let mut structs = scope.structs.clone();
     structs.extend(program.stmts.iter().filter_map(|stmt| match stmt {
         Stmt::Struct(decl) => Some(Rc::new(StructDef {
@@ -28,12 +52,13 @@ pub fn compile(program: &Program, resolved: &Resolved, scope: &Scope) -> Bytecod
         })),
         _ => None,
     }));
-    let functions = decls
+    let mut functions: Vec<_> = decls
         .iter()
-        .map(|(name, decl)| function(name, decl, &names, &structs, resolved))
+        .map(|(name, decl)| function(name, decl, &names, &structs, &enums, resolved))
         .collect();
+    functions.extend(constructors);
 
-    let mut compiler = Compiler::new(&names, &structs, resolved, scope.locals.clone());
+    let mut compiler = Compiler::new(&names, &structs, &enums, resolved, scope.locals.clone());
     compiler.refs = scope.refs.clone();
     compiler.stmts(&program.stmts);
     if let Some(expr) = &program.expr {
@@ -48,6 +73,7 @@ pub fn compile(program: &Program, resolved: &Resolved, scope: &Scope) -> Bytecod
         refs: compiler.refs,
         functions: names,
         structs,
+        enums,
     };
     Bytecode {
         main: Rc::new(main),
@@ -61,10 +87,11 @@ fn function(
     decl: &FnDecl,
     names: &[String],
     structs: &[Rc<StructDef>],
+    enums: &[Rc<EnumDef>],
     resolved: &Resolved,
 ) -> Rc<Function> {
     let params = decl.params.iter().map(|p| p.name.clone()).collect();
-    let mut compiler = Compiler::new(names, structs, resolved, params);
+    let mut compiler = Compiler::new(names, structs, enums, resolved, params);
     compiler.refs = (0..decl.params.len())
         .filter(|&slot| matches!(decl.params[slot].ty, Type::Ref { .. }))
         .collect();
@@ -76,12 +103,33 @@ fn function(
     })
 }
 
+// A variant with fields is also a function that makes it, as in
+// `let f = Shape::Circle;`.
+fn constructor(def: &Rc<EnumDef>, variant: usize, pos: Pos) -> Rc<Function> {
+    let (name, count) = &def.variants[variant];
+    let mut chunk = Chunk::default();
+    for slot in 0..*count {
+        chunk.emit(Op::GetLocal(slot), pos);
+    }
+    let op = Op::Enum {
+        def: Rc::clone(def),
+        variant,
+    };
+    chunk.emit(op, pos);
+    chunk.emit(Op::Return, pos);
+    Rc::new(Function {
+        name: qualified_name(&def.name, name),
+        chunk,
+    })
+}
+
 const RESOLVED: &str = "the checker resolves every name";
 const NOT_A_PLACE: &str = "a slice or a method result is never assigned to";
 
 struct Compiler<'a> {
     functions: &'a [String],
     structs: &'a [Rc<StructDef>],
+    enums: &'a [Rc<EnumDef>],
     resolved: &'a Resolved,
     chunk: Chunk,
     locals: Vec<String>,
@@ -103,12 +151,14 @@ impl<'a> Compiler<'a> {
     fn new(
         functions: &'a [String],
         structs: &'a [Rc<StructDef>],
+        enums: &'a [Rc<EnumDef>],
         resolved: &'a Resolved,
         locals: Vec<String>,
     ) -> Self {
         Self {
             functions,
             structs,
+            enums,
             resolved,
             chunk: Chunk::default(),
             locals,
@@ -162,7 +212,7 @@ impl<'a> Compiler<'a> {
                     self.expr(expr);
                     self.chunk.emit(Op::Pop, expr.pos);
                 }
-                Stmt::Fn(_) | Stmt::Struct(_) | Stmt::Impl(_) => {}
+                Stmt::Fn(_) | Stmt::Struct(_) | Stmt::Enum(_) | Stmt::Impl(_) => {}
             }
         }
     }
@@ -192,8 +242,17 @@ impl<'a> Compiler<'a> {
         if let Some(slot) = self.local(name) {
             return Some(Op::GetLocal(slot));
         }
-        let index = self.functions.iter().rposition(|f| f == name)?;
-        Some(Op::Function(index))
+        if let Some(index) = self.functions.iter().rposition(|f| f == name) {
+            return Some(Op::Function(index));
+        }
+        // Only a variant without fields is not a function.
+        let (ty, name) = name.split_once("::")?;
+        let def = self.enums.iter().find(|def| def.name == ty)?;
+        let variant = def.variants.iter().position(|(v, _)| v == name)?;
+        Some(Op::Enum {
+            def: Rc::clone(def),
+            variant,
+        })
     }
 
     fn expr(&mut self, expr: &Expr) {

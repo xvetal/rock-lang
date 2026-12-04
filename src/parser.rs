@@ -1,8 +1,9 @@
 use std::fmt;
 
 use crate::ast::{
-    Access, BinaryOp, Block, Expr, ExprKind, Field, FnDecl, ImplDecl, Iterable, LogicalOp, Param,
-    Program, Stmt, StructDecl, Type, UnaryOp, has_method, qualified_name,
+    Access, BinaryOp, Block, EnumDecl, Expr, ExprKind, Field, FnDecl, ImplDecl, Iterable,
+    LogicalOp, Param, Program, Stmt, StructDecl, Type, UnaryOp, Variant, has_method,
+    qualified_name,
 };
 use crate::lexer::{Located, Pos, Token};
 
@@ -25,6 +26,7 @@ pub enum ParseErrorKind {
     IntegerTooLarge,
     NestedFn,
     NestedStruct,
+    NestedEnum,
     NestedImpl,
     ReturnOutsideFn,
     SelfOutsideMethod,
@@ -59,6 +61,9 @@ impl fmt::Display for ParseErrorKind {
             }
             ParseErrorKind::NestedStruct => {
                 write!(f, "structs can only be declared at the top level")
+            }
+            ParseErrorKind::NestedEnum => {
+                write!(f, "enums can only be declared at the top level")
             }
             ParseErrorKind::NestedImpl => {
                 write!(f, "impl blocks can only be declared at the top level")
@@ -152,6 +157,8 @@ impl Parser {
                 Token::Fn => Err(ParseErrorKind::NestedFn.at(pos)),
                 Token::Struct if top_level => self.struct_decl(),
                 Token::Struct => Err(ParseErrorKind::NestedStruct.at(pos)),
+                Token::Enum if top_level => self.enum_decl(),
+                Token::Enum => Err(ParseErrorKind::NestedEnum.at(pos)),
                 Token::Impl if top_level => self.impl_decl(),
                 Token::Impl => Err(ParseErrorKind::NestedImpl.at(pos)),
                 _ => match self.expr() {
@@ -230,7 +237,12 @@ impl Parser {
                     self.advance();
                     return;
                 }
-                Token::RBrace | Token::Let | Token::Fn | Token::Struct | Token::Impl => return,
+                Token::RBrace
+                | Token::Let
+                | Token::Fn
+                | Token::Struct
+                | Token::Enum
+                | Token::Impl => return,
                 _ => {}
             }
             skip = false;
@@ -316,7 +328,7 @@ impl Parser {
         let mutable = self.mutable();
         let pos = self.peek_pos();
         self.expect(Token::SelfValue, "'self'")?;
-        let mut ty = Type::Struct(ty.to_string());
+        let mut ty = Type::Named(ty.to_string());
         if borrowed {
             ty = Type::Ref {
                 target: Box::new(ty),
@@ -336,7 +348,7 @@ impl Parser {
     fn impl_decl(&mut self) -> Result<Stmt, ParseError> {
         self.advance();
         let pos = self.peek_pos();
-        let name = self.ident("struct name after 'impl'")?;
+        let name = self.ident("type name after 'impl'")?;
         self.type_names.push((name.clone(), pos));
         self.expect(Token::LBrace, "'{'")?;
         let mut methods = Vec::new();
@@ -374,6 +386,39 @@ impl Parser {
         self.expect(Token::LBrace, "'{'")?;
         let fields = self.list(Token::RBrace, Self::field)?;
         Ok(Stmt::Struct(StructDecl { name, pos, fields }))
+    }
+
+    fn enum_decl(&mut self) -> Result<Stmt, ParseError> {
+        self.advance();
+        let pos = self.peek_pos();
+        let name = self.ident("enum name after 'enum'")?;
+        self.expect(Token::LBrace, "'{'")?;
+        let variants = self.list(Token::RBrace, Self::variant)?;
+        Ok(Stmt::Enum(EnumDecl {
+            name,
+            pos,
+            variants,
+        }))
+    }
+
+    fn variant(&mut self) -> Result<Variant, ParseError> {
+        let pos = self.peek_pos();
+        let name = self.ident("variant name")?;
+        let fields = if self.peek() == &Token::LParen {
+            self.advance();
+            // `A()` would be a function that makes `A`, unlike `A`.
+            if self.peek() == &Token::RParen {
+                return Err(ParseErrorKind::Expected {
+                    what: "type",
+                    found: Token::RParen,
+                }
+                .at(self.peek_pos()));
+            }
+            self.list(Token::RParen, Self::ty)?
+        } else {
+            Vec::new()
+        };
+        Ok(Variant { name, pos, fields })
     }
 
     fn field(&mut self) -> Result<Field, ParseError> {
@@ -416,7 +461,7 @@ impl Parser {
                 "str" => Ok(Type::Str),
                 _ => {
                     self.type_names.push((name.clone(), pos));
-                    Ok(Type::Struct(name))
+                    Ok(Type::Named(name))
                 }
             },
             Token::LParen => {
@@ -699,8 +744,8 @@ impl Parser {
                 let path = self.peek() == &Token::ColonColon;
                 if path {
                     self.advance();
-                    let function = self.ident("function name after '::'")?;
-                    name = qualified_name(&name, &function);
+                    let item = self.ident("name after '::'")?;
+                    name = qualified_name(&name, &item);
                 }
                 if self.peek() == &Token::LParen {
                     self.advance();
@@ -1119,6 +1164,10 @@ mod tests {
             Stmt::Struct(decl) => {
                 decl.pos = NO_POS;
                 decl.fields.iter_mut().for_each(|f| f.pos = NO_POS);
+            }
+            Stmt::Enum(decl) => {
+                decl.pos = NO_POS;
+                decl.variants.iter_mut().for_each(|v| v.pos = NO_POS);
             }
         }
     }
@@ -2261,7 +2310,7 @@ mod tests {
                         pos: NO_POS,
                         fields: vec![
                             field("x", Type::Int),
-                            field("kids", Type::Array(Box::new(Type::Struct("P".to_string())))),
+                            field("kids", Type::Array(Box::new(Type::Named("P".to_string())))),
                         ],
                     }),
                     Stmt::Struct(StructDecl {
@@ -2273,6 +2322,40 @@ mod tests {
                 expr: None,
                 type_names: vec![("P".to_string(), NO_POS)]
             })
+        );
+    }
+
+    #[test]
+    fn enum_declaration() {
+        let variant = |name: &str, fields| Variant {
+            name: name.to_string(),
+            pos: NO_POS,
+            fields,
+        };
+        let shape = Type::Named("Shape".to_string());
+        assert_eq!(
+            parse_program("enum Shape { Circle(int), Pair(Shape, [Shape]), Empty }"),
+            Ok(Program {
+                stmts: vec![Stmt::Enum(EnumDecl {
+                    name: "Shape".to_string(),
+                    pos: NO_POS,
+                    variants: vec![
+                        variant("Circle", vec![Type::Int]),
+                        variant("Pair", vec![shape.clone(), Type::Array(Box::new(shape))]),
+                        variant("Empty", vec![]),
+                    ],
+                })],
+                expr: None,
+                type_names: vec![("Shape".to_string(), NO_POS), ("Shape".to_string(), NO_POS)]
+            })
+        );
+        assert_eq!(
+            parse("Shape::Circle(1) == Shape::Empty"),
+            Ok(bin(
+                Eq,
+                call("Shape::Circle", vec![int(1)]),
+                var("Shape::Empty")
+            ))
         );
     }
 
@@ -2364,7 +2447,7 @@ mod tests {
     fn impl_declaration() {
         let Stmt::Fn(len) = fn_decl(
             "len",
-            &[("self", Type::Struct("P".to_string()))],
+            &[("self", Type::Named("P".to_string()))],
             Type::Int,
             block(vec![], Some(accessed(var("self"), vec![field("x")]))),
         ) else {
@@ -2372,7 +2455,7 @@ mod tests {
         };
         let Stmt::Fn(mut add) = fn_decl(
             "add",
-            &[("self", Type::Struct("P".to_string())), ("n", Type::Int)],
+            &[("self", Type::Named("P".to_string())), ("n", Type::Int)],
             Type::Unit,
             block(vec![], None),
         ) else {
@@ -2382,13 +2465,13 @@ mod tests {
         let Stmt::Fn(new) = fn_decl(
             "new",
             &[("x", Type::Int)],
-            Type::Struct("P".to_string()),
+            Type::Named("P".to_string()),
             block(vec![], Some(literal("P", vec![("x", var("x"))]))),
         ) else {
             panic!("fn_decl makes a function");
         };
         let ref_self = |mutable| Type::Ref {
-            target: Box::new(Type::Struct("P".to_string())),
+            target: Box::new(Type::Named("P".to_string())),
             mutable,
         };
         let Stmt::Fn(inc) = fn_decl(
@@ -2750,6 +2833,10 @@ mod tests {
         assert_eq!(
             ParseErrorKind::NestedStruct.to_string(),
             "structs can only be declared at the top level"
+        );
+        assert_eq!(
+            ParseErrorKind::NestedEnum.to_string(),
+            "enums can only be declared at the top level"
         );
         assert_eq!(
             ParseErrorKind::ReturnOutsideFn.to_string(),
@@ -3457,11 +3544,7 @@ mod tests {
         );
         assert_eq!(
             parse_program("impl {}"),
-            Err(at(
-                expected("struct name after 'impl'", Token::LBrace),
-                1,
-                6
-            ))
+            Err(at(expected("type name after 'impl'", Token::LBrace), 1, 6))
         );
         assert_eq!(
             parse_program("impl P { fn f(x: int, self) {} }"),
@@ -3518,11 +3601,7 @@ mod tests {
     fn qualified_name_errors() {
         assert_eq!(
             parse("P::1"),
-            Err(at(
-                expected("function name after '::'", Token::Int(1)),
-                1,
-                4
-            ))
+            Err(at(expected("name after '::'", Token::Int(1)), 1, 4))
         );
         assert_eq!(
             parse_program("P::f = 1;"),
@@ -3555,6 +3634,32 @@ mod tests {
         assert_eq!(
             parse_program("*r.x = 1;"),
             Err(at(ParseErrorKind::Unexpected(Token::Eq), 1, 6))
+        );
+    }
+
+    #[test]
+    fn enum_declaration_errors() {
+        assert_eq!(
+            parse_program("enum {}"),
+            Err(at(expected("enum name after 'enum'", Token::LBrace), 1, 6))
+        );
+        assert_eq!(
+            parse_program("enum E { A, }"),
+            Err(at(expected("variant name", Token::RBrace), 1, 13))
+        );
+        // Recovery reports the closing '}' as well, as after any error in a
+        // declaration.
+        assert_eq!(
+            errors("enum E { A() }")[0],
+            "1:12: expected type, found ')'"
+        );
+        assert_eq!(
+            parse_program("enum E { A(int"),
+            Err(at(expected("',' or ')'", Token::Eof), 1, 15))
+        );
+        assert_eq!(
+            parse_program("fn f() { enum E { A } }"),
+            Err(at(ParseErrorKind::NestedEnum, 1, 10))
         );
     }
 }

@@ -6,6 +6,10 @@
 - Shared references: a parameter can have the type `&T`, such as `fn sum(a: &[int])`, and a call passes `&a`, which needs no `mut`. A `&T` reference only reads its place, and a `&mut T` can be passed where `&T` is expected. Methods can take `&self`, so `p.len2()` borrows `p` as `&p` would
 - One call cannot pass a `&mut` reference to a place together with another reference to the same place or to a part of it: `swap(&mut a[0], &mut a[1])` and `f(&mut a, &a)` are errors, while `swap(&mut p.x, &mut p.y)` is not
 - References in variables: `let r = &mut a;` and `let r: &[int] = &a;`. While `r` is still used later in its block, nothing else uses `a` if `r` is a `&mut`, and nothing changes `a` if `r` is a `&`. A borrow from an earlier line of the REPL lasts until another variable takes its name
+- Enums: `enum Shape { Circle(int), Rect(int, int), Empty }` declares variants without fields or with fields in parentheses; `Shape::Circle(2)` and `Shape::Empty` make values, which `==` compares and `print` shows as `Circle(2)` and `Empty`; `impl Shape` adds methods; a variant with fields is also a function, as in `let f = Shape::Circle;`
+
+### Changed
+- The errors `duplicate struct` and `recursive struct` are now `duplicate type` and `recursive type`, as they also apply to enums
 
 ## [0.17.0] - 2026-12-03
 

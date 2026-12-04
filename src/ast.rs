@@ -234,7 +234,8 @@ pub enum Type {
     Error,
     Array(Box<Type>),
     Fn { params: Vec<Type>, ret: Box<Type> },
-    Struct(String),
+    // A struct or an enum.
+    Named(String),
     // `&T` or `&mut T`, which only a parameter can have.
     Ref { target: Box<Type>, mutable: bool },
 }
@@ -268,7 +269,7 @@ impl fmt::Display for Type {
                 }
                 Ok(())
             }
-            Type::Struct(name) => write!(f, "{name}"),
+            Type::Named(name) => write!(f, "{name}"),
         }
     }
 }
@@ -319,6 +320,21 @@ pub struct StructDecl {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct EnumDecl {
+    pub name: String,
+    pub pos: Pos,
+    pub variants: Vec<Variant>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Variant {
+    pub name: String,
+    pub pos: Pos,
+    // The types of its fields, which have no names.
+    pub fields: Vec<Type>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct ImplDecl {
     pub name: String,
     pub pos: Pos,
@@ -328,7 +344,8 @@ pub struct ImplDecl {
 }
 
 // The name of a function in `impl Point`, such as `Point::len`, which it is
-// called by as `Point::len(p)`. Only these names contain `::`.
+// called by as `Point::len(p)`, or of a variant, such as `Shape::Circle`.
+// Only these names contain `::`.
 pub fn qualified_name(ty: &str, name: &str) -> String {
     format!("{ty}::{name}")
 }
@@ -354,6 +371,7 @@ pub enum Stmt {
     },
     Fn(FnDecl),
     Struct(StructDecl),
+    Enum(EnumDecl),
     Impl(ImplDecl),
     Expr(Expr),
 }
@@ -375,7 +393,7 @@ impl Stmt {
                     || value.mentions(name)
             }
             Stmt::Expr(expr) => expr.mentions(name),
-            Stmt::Fn(_) | Stmt::Struct(_) | Stmt::Impl(_) => false,
+            Stmt::Fn(_) | Stmt::Struct(_) | Stmt::Enum(_) | Stmt::Impl(_) => false,
         }
     }
 }

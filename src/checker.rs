@@ -43,9 +43,10 @@ pub enum CheckErrorKind {
     NotIterable(Type),
     UnknownType(String),
     BuiltinType(String),
-    DuplicateStruct(String),
+    DuplicateType(String),
     DuplicateField(String),
-    RecursiveStruct(String),
+    DuplicateVariant(String),
+    RecursiveType(String),
     MissingField {
         field: String,
         name: String,
@@ -63,6 +64,11 @@ pub enum CheckErrorKind {
         function: String,
         name: String,
     },
+    UnknownVariant {
+        variant: String,
+        name: String,
+    },
+    NotAStruct(String),
     NoMethods(Type),
     RefAsValue,
     BorrowValue,
@@ -118,9 +124,12 @@ impl fmt::Display for CheckErrorKind {
             }
             CheckErrorKind::UnknownType(name) => write!(f, "unknown type: {name}"),
             CheckErrorKind::BuiltinType(name) => write!(f, "{name} is a built-in type"),
-            CheckErrorKind::DuplicateStruct(name) => write!(f, "duplicate struct: {name}"),
+            CheckErrorKind::DuplicateType(name) => write!(f, "duplicate type: {name}"),
             CheckErrorKind::DuplicateField(field) => write!(f, "duplicate field: {field}"),
-            CheckErrorKind::RecursiveStruct(name) => write!(f, "recursive struct: {name}"),
+            CheckErrorKind::DuplicateVariant(variant) => {
+                write!(f, "duplicate variant: {variant}")
+            }
+            CheckErrorKind::RecursiveType(name) => write!(f, "recursive type: {name}"),
             CheckErrorKind::MissingField { field, name } => {
                 write!(f, "missing field {field} in {name}")
             }
@@ -134,6 +143,10 @@ impl fmt::Display for CheckErrorKind {
             CheckErrorKind::UnknownFunction { function, name } => {
                 write!(f, "no function {function} on {name}")
             }
+            CheckErrorKind::UnknownVariant { variant, name } => {
+                write!(f, "no variant or function {variant} on {name}")
+            }
+            CheckErrorKind::NotAStruct(name) => write!(f, "{name} is not a struct"),
             CheckErrorKind::NoMethods(ty) => write!(f, "{ty} has no methods"),
             CheckErrorKind::RefAsValue => {
                 write!(
@@ -221,17 +234,78 @@ impl fmt::Display for WarningKind {
 #[derive(Debug, Clone, Default)]
 pub struct Env {
     locals: Vec<Local>,
+    // Also the variants of enums, as in `Shape::Circle(1)` and `Shape::Empty`.
     functions: Vec<(String, Type)>,
     // The functions in `functions` that take `self`.
     methods: Vec<String>,
-    structs: Vec<StructInfo>,
+    types: Vec<TypeInfo>,
 }
 
 #[derive(Debug, Clone)]
-struct StructInfo {
+struct TypeInfo {
     name: String,
-    fields: Vec<(String, Type)>,
+    kind: TypeKind,
     pos: Pos,
+}
+
+#[derive(Debug, Clone)]
+enum TypeKind {
+    Struct(Vec<(String, Type)>),
+    // Each variant with the types of its fields.
+    Enum(Vec<(String, Vec<Type>)>),
+}
+
+impl TypeInfo {
+    // The types of the values that a value of this type holds.
+    fn parts(&self) -> Vec<&Type> {
+        match &self.kind {
+            TypeKind::Struct(fields) => fields.iter().map(|(_, ty)| ty).collect(),
+            TypeKind::Enum(variants) => variants.iter().flat_map(|(_, fields)| fields).collect(),
+        }
+    }
+
+    fn resolved(&self, types: &[TypeInfo]) -> TypeKind {
+        match &self.kind {
+            TypeKind::Struct(fields) => TypeKind::Struct(
+                fields
+                    .iter()
+                    .map(|(name, ty)| (name.clone(), resolve(ty, types)))
+                    .collect(),
+            ),
+            TypeKind::Enum(variants) => TypeKind::Enum(
+                variants
+                    .iter()
+                    .map(|(name, fields)| {
+                        let fields = fields.iter().map(|ty| resolve(ty, types)).collect();
+                        (name.clone(), fields)
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    // The type of each variant that a function makes, such as
+    // `fn(int) -> Shape` for `Shape::Circle`, and of each other one, which
+    // is a value, such as `Shape` for `Shape::Empty`.
+    fn variants(&self) -> Vec<(String, Type)> {
+        let TypeKind::Enum(variants) = &self.kind else {
+            return Vec::new();
+        };
+        let ty = Type::Named(self.name.clone());
+        variants
+            .iter()
+            .map(|(variant, fields)| {
+                let name = qualified_name(&self.name, variant);
+                if fields.is_empty() {
+                    (name, ty.clone())
+                } else {
+                    let params = fields.clone();
+                    let ret = Box::new(ty.clone());
+                    (name, Type::Fn { params, ret })
+                }
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -306,13 +380,15 @@ pub struct Checked {
 }
 
 pub fn check(program: &Program, env: &Env) -> Checked {
-    let (structs, struct_errors) = declare_structs(program, env);
+    let (types, type_errors) = declare_types(program, env);
     let decls = program.functions();
     let mut functions = env.functions.clone();
+    functions.extend(types[env.types.len()..].iter().flat_map(TypeInfo::variants));
+    let declared = functions.len();
     functions.extend(
         decls
             .iter()
-            .map(|(name, decl)| (name.clone(), resolve(&decl.ty(), &structs))),
+            .map(|(name, decl)| (name.clone(), resolve(&decl.ty(), &types))),
     );
     let mut methods = env.methods.clone();
     methods.extend(
@@ -322,19 +398,15 @@ pub fn check(program: &Program, env: &Env) -> Checked {
             .map(|(name, _)| name.clone()),
     );
 
-    let mut checker = Checker::new(
-        &functions,
-        &methods,
-        &structs,
-        env.locals.clone(),
-        Type::Unit,
-    );
-    checker.errors.extend(struct_errors);
+    let mut checker = Checker::new(&functions, &methods, &types, env.locals.clone(), Type::Unit);
+    checker.errors.extend(type_errors);
     for (i, (name, decl)) in decls.iter().enumerate() {
         let twice = decls[..i].iter().any(|(other, _)| other == name);
         // Unlike other functions, those in `impl` cannot be declared again on
-        // a later line of the REPL, as a struct cannot.
-        let earlier = name != &decl.name && env.functions.iter().any(|(other, _)| other == name);
+        // a later line of the REPL, as a type cannot, nor take the name of a
+        // variant.
+        let earlier =
+            name != &decl.name && functions[..declared].iter().any(|(other, _)| other == name);
         if twice || earlier {
             checker.error(CheckErrorKind::DuplicateFunction(name.clone()), decl.pos);
         }
@@ -366,7 +438,7 @@ pub fn check(program: &Program, env: &Env) -> Checked {
             locals,
             functions,
             methods,
-            structs,
+            types,
         },
         errors,
         warnings,
@@ -374,92 +446,98 @@ pub fn check(program: &Program, env: &Env) -> Checked {
     }
 }
 
-// Adds the structs declared in `program` to those in `env`. A struct can be
+// Adds the types declared in `program` to those in `env`. A type can be
 // used before its declaration, so names in types are resolved only after
 // all of them are known.
-fn declare_structs(program: &Program, env: &Env) -> (Vec<StructInfo>, Vec<CheckError>) {
-    let mut structs = env.structs.clone();
+fn declare_types(program: &Program, env: &Env) -> (Vec<TypeInfo>, Vec<CheckError>) {
+    let mut types = env.types.clone();
     let mut errors = Vec::new();
     for stmt in &program.stmts {
-        let Stmt::Struct(decl) = stmt else {
-            continue;
-        };
-        for (i, field) in decl.fields.iter().enumerate() {
-            if decl.fields[..i]
-                .iter()
-                .any(|other| other.name == field.name)
-            {
-                errors.push(CheckErrorKind::DuplicateField(field.name.clone()).at(field.pos));
+        let (name, pos, kind) = match stmt {
+            Stmt::Struct(decl) => {
+                for (i, field) in decl.fields.iter().enumerate() {
+                    if decl.fields[..i].iter().any(|f| f.name == field.name) {
+                        let kind = CheckErrorKind::DuplicateField(field.name.clone());
+                        errors.push(kind.at(field.pos));
+                    }
+                }
+                let fields = decl
+                    .fields
+                    .iter()
+                    .map(|field| (field.name.clone(), field.ty.clone()))
+                    .collect();
+                (&decl.name, decl.pos, TypeKind::Struct(fields))
             }
-        }
-        let name = decl.name.clone();
+            Stmt::Enum(decl) => {
+                for (i, variant) in decl.variants.iter().enumerate() {
+                    if decl.variants[..i].iter().any(|v| v.name == variant.name) {
+                        let kind = CheckErrorKind::DuplicateVariant(variant.name.clone());
+                        errors.push(kind.at(variant.pos));
+                    }
+                }
+                let variants = decl
+                    .variants
+                    .iter()
+                    .map(|variant| (variant.name.clone(), variant.fields.clone()))
+                    .collect();
+                (&decl.name, decl.pos, TypeKind::Enum(variants))
+            }
+            _ => continue,
+        };
+        let name = name.clone();
         if ["int", "bool", "str"].contains(&name.as_str()) {
-            errors.push(CheckErrorKind::BuiltinType(name).at(decl.pos));
-        } else if structs.iter().any(|s| s.name == name) {
-            errors.push(CheckErrorKind::DuplicateStruct(name).at(decl.pos));
+            errors.push(CheckErrorKind::BuiltinType(name).at(pos));
+        } else if types.iter().any(|s| s.name == name) {
+            errors.push(CheckErrorKind::DuplicateType(name).at(pos));
         } else {
-            let fields = decl
-                .fields
-                .iter()
-                .map(|field| (field.name.clone(), field.ty.clone()))
-                .collect();
-            structs.push(StructInfo {
-                name,
-                fields,
-                pos: decl.pos,
-            });
+            types.push(TypeInfo { name, kind, pos });
         }
     }
     for (name, pos) in &program.type_names {
-        if !structs.iter().any(|s| &s.name == name) {
+        if !types.iter().any(|s| &s.name == name) {
             errors.push(CheckErrorKind::UnknownType(name.clone()).at(*pos));
         }
     }
-    let new = env.structs.len();
-    for i in new..structs.len() {
-        let fields = structs[i]
-            .fields
-            .iter()
-            .map(|(name, ty)| (name.clone(), resolve(ty, &structs)))
-            .collect();
-        structs[i].fields = fields;
+    let new = env.types.len();
+    for i in new..types.len() {
+        types[i].kind = types[i].resolved(&types);
     }
-    for info in &structs[new..] {
+    for info in &types[new..] {
         let mut seen = Vec::new();
         let recursive = info
-            .fields
-            .iter()
-            .any(|(_, ty)| holds(ty, &info.name, &structs, &mut seen));
+            .parts()
+            .into_iter()
+            .any(|ty| holds(ty, &info.name, &types, &mut seen));
         if recursive {
-            errors.push(CheckErrorKind::RecursiveStruct(info.name.clone()).at(info.pos));
+            errors.push(CheckErrorKind::RecursiveType(info.name.clone()).at(info.pos));
         }
     }
-    (structs, errors)
+    (types, errors)
 }
 
-// An unknown struct name is reported where it is written, so here it
+// An unknown type name is reported where it is written, so here it
 // becomes `Error`, which fits any type.
-fn resolve(ty: &Type, structs: &[StructInfo]) -> Type {
+fn resolve(ty: &Type, types: &[TypeInfo]) -> Type {
     match ty {
-        Type::Struct(name) if !structs.iter().any(|s| &s.name == name) => Type::Error,
-        Type::Array(element) => Type::Array(Box::new(resolve(element, structs))),
+        Type::Named(name) if !types.iter().any(|s| &s.name == name) => Type::Error,
+        Type::Array(element) => Type::Array(Box::new(resolve(element, types))),
         Type::Ref { target, mutable } => Type::Ref {
-            target: Box::new(resolve(target, structs)),
+            target: Box::new(resolve(target, types)),
             mutable: *mutable,
         },
         Type::Fn { params, ret } => Type::Fn {
-            params: params.iter().map(|p| resolve(p, structs)).collect(),
-            ret: Box::new(resolve(ret, structs)),
+            params: params.iter().map(|p| resolve(p, types)).collect(),
+            ret: Box::new(resolve(ret, types)),
         },
         ty => ty.clone(),
     }
 }
 
-// Whether a value of type `ty` contains a `target` struct other than through
-// an array. Such a struct could never be built. `seen` keeps a cycle that
+// Whether a value of type `ty` contains a `target` value other than through
+// an array. Such a value could never be built. `seen` keeps a cycle that
 // does not pass through `target` from repeating forever.
-fn holds(ty: &Type, target: &str, structs: &[StructInfo], seen: &mut Vec<String>) -> bool {
-    let Type::Struct(name) = ty else {
+fn holds(ty: &Type, target: &str, types: &[TypeInfo], seen: &mut Vec<String>) -> bool {
+    let Type::Named(name) = ty else {
         return false;
     };
     if name == target {
@@ -469,14 +547,11 @@ fn holds(ty: &Type, target: &str, structs: &[StructInfo], seen: &mut Vec<String>
         return false;
     }
     seen.push(name.clone());
-    structs
-        .iter()
-        .find(|s| &s.name == name)
-        .is_some_and(|info| {
-            info.fields
-                .iter()
-                .any(|(_, ty)| holds(ty, target, structs, seen))
-        })
+    types.iter().find(|s| &s.name == name).is_some_and(|info| {
+        info.parts()
+            .into_iter()
+            .any(|ty| holds(ty, target, types, seen))
+    })
 }
 
 // Warnings for top-level variables, once no more code can use them.
@@ -580,18 +655,18 @@ fn has_empty_array(ty: &Type) -> bool {
     }
 }
 
-// `seen` holds the structs already being checked, as a struct can contain
+// `seen` holds the types already being checked, as a type can contain
 // itself through an array.
-fn comparable(ty: &Type, structs: &[StructInfo], seen: &mut Vec<String>) -> bool {
+fn comparable(ty: &Type, types: &[TypeInfo], seen: &mut Vec<String>) -> bool {
     match ty {
         Type::Fn { .. } => false,
-        Type::Array(element) => comparable(element, structs, seen),
-        Type::Struct(name) if !seen.contains(name) => {
+        Type::Array(element) => comparable(element, types, seen),
+        Type::Named(name) if !seen.contains(name) => {
             seen.push(name.clone());
-            structs.iter().find(|s| &s.name == name).is_none_or(|info| {
-                info.fields
-                    .iter()
-                    .all(|(_, ty)| comparable(ty, structs, seen))
+            types.iter().find(|s| &s.name == name).is_none_or(|info| {
+                info.parts()
+                    .into_iter()
+                    .all(|ty| comparable(ty, types, seen))
             })
         }
         _ => true,
@@ -605,7 +680,7 @@ const PRINT: &str = "print";
 struct Checker<'a> {
     functions: &'a [(String, Type)],
     methods: &'a [String],
-    structs: &'a [StructInfo],
+    types: &'a [TypeInfo],
     locals: Vec<Local>,
     ret: Type,
     diverges: bool,
@@ -618,14 +693,14 @@ impl<'a> Checker<'a> {
     fn new(
         functions: &'a [(String, Type)],
         methods: &'a [String],
-        structs: &'a [StructInfo],
+        types: &'a [TypeInfo],
         locals: Vec<Local>,
         ret: Type,
     ) -> Self {
         Self {
             functions,
             methods,
-            structs,
+            types,
             locals,
             ret,
             diverges: false,
@@ -663,13 +738,13 @@ impl<'a> Checker<'a> {
         let params = decl
             .params
             .iter()
-            .map(|p| Local::new(&p.name, resolve(&p.ty, self.structs), p.mutable, p.pos))
+            .map(|p| Local::new(&p.name, resolve(&p.ty, self.types), p.mutable, p.pos))
             .collect();
-        let ret = resolve(&decl.ret, self.structs);
+        let ret = resolve(&decl.ret, self.types);
         let mut body = Checker::new(
             self.functions,
             self.methods,
-            self.structs,
+            self.types,
             params,
             ret.clone(),
         );
@@ -698,7 +773,7 @@ impl<'a> Checker<'a> {
                     let found = self.value(value);
                     let ty = match ty {
                         Some(ty) => {
-                            let ty = resolve(ty, self.structs);
+                            let ty = resolve(ty, self.types);
                             self.expect(&ty, &found, value_pos(value));
                             ty
                         }
@@ -755,7 +830,7 @@ impl<'a> Checker<'a> {
                 Stmt::Expr(expr) => {
                     self.expr(expr);
                 }
-                Stmt::Fn(_) | Stmt::Struct(_) | Stmt::Impl(_) => {}
+                Stmt::Fn(_) | Stmt::Struct(_) | Stmt::Enum(_) | Stmt::Impl(_) => {}
             }
             for local in &mut self.locals[outer..] {
                 if local.until == Some(i) {
@@ -1024,9 +1099,13 @@ impl<'a> Checker<'a> {
     }
 
     fn struct_literal(&mut self, name: &str, fields: &[(String, Pos, Expr)], pos: Pos) -> Type {
-        let structs = self.structs;
-        let Some(info) = structs.iter().find(|s| s.name == name) else {
-            self.error(CheckErrorKind::UnknownType(name.to_string()), pos);
+        let info = self.types.iter().find(|s| s.name == name);
+        let Some(TypeKind::Struct(declared)) = info.map(|info| &info.kind) else {
+            let kind = match info {
+                Some(_) => CheckErrorKind::NotAStruct(name.to_string()),
+                None => CheckErrorKind::UnknownType(name.to_string()),
+            };
+            self.error(kind, pos);
             for (_, _, value) in fields {
                 self.expr(value);
             }
@@ -1036,7 +1115,7 @@ impl<'a> Checker<'a> {
             let found = self.expr(value);
             if fields[..i].iter().any(|(other, _, _)| other == field) {
                 self.error(CheckErrorKind::DuplicateField(field.clone()), *field_pos);
-            } else if let Some((_, ty)) = info.fields.iter().find(|(n, _)| n == field) {
+            } else if let Some((_, ty)) = declared.iter().find(|(n, _)| n == field) {
                 self.expect(ty, &found, value_pos(value));
             } else {
                 let kind = CheckErrorKind::UnknownField {
@@ -1046,7 +1125,7 @@ impl<'a> Checker<'a> {
                 self.error(kind, *field_pos);
             }
         }
-        for (field, _) in &info.fields {
+        for (field, _) in declared {
             if !fields.iter().any(|(given, _, _)| given == field) {
                 let kind = CheckErrorKind::MissingField {
                     field: field.clone(),
@@ -1055,7 +1134,7 @@ impl<'a> Checker<'a> {
                 self.error(kind, pos);
             }
         }
-        Type::Struct(name.to_string())
+        Type::Named(name.to_string())
     }
 
     fn call(&mut self, name: &str, callee: Type, args: &[Expr], pos: Pos) -> Type {
@@ -1136,7 +1215,7 @@ impl<'a> Checker<'a> {
         let right_ty = self.expr(right);
         if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
             let ty = self.join(left_ty, right_ty, value_pos(right));
-            if !comparable(&ty, self.structs, &mut Vec::new()) {
+            if !comparable(&ty, self.types, &mut Vec::new()) {
                 self.error(CheckErrorKind::CannotCompare(ty), pos);
             }
             return Type::Bool;
@@ -1189,8 +1268,8 @@ impl<'a> Checker<'a> {
             ty = match (ty, step) {
                 (Type::Array(element), Access::Index(_)) => *element,
                 (ty @ (Type::Str | Type::Array(_)), Access::Slice { .. }) => ty,
-                (Type::Struct(name), Access::Field(field)) => self.field(&name, field, *step_pos),
-                (Type::Struct(name), Access::Method { name: method, args }) => {
+                (Type::Named(name), Access::Field(field)) => self.field(&name, field, *step_pos),
+                (Type::Named(name), Access::Method { name: method, args }) => {
                     self.method(&name, method, args, receiver, *step_pos)
                 }
                 (ty @ (Type::Str | Type::Array(_)), Access::Method { name: method, args }) => {
@@ -1217,12 +1296,12 @@ impl<'a> Checker<'a> {
     }
 
     fn field(&mut self, name: &str, field: &str, pos: Pos) -> Type {
-        let structs = self.structs;
-        let info = structs
-            .iter()
-            .find(|s| s.name == name)
-            .expect("a struct type names a declared struct");
-        let Some(place) = info.fields.iter().position(|(n, _)| n == field) else {
+        let info = self.types.iter().find(|s| s.name == name);
+        let info = info.expect("a named type is declared");
+        let TypeKind::Struct(fields) = &info.kind else {
+            return self.error(CheckErrorKind::NoFields(Type::Named(name.to_string())), pos);
+        };
+        let Some(place) = fields.iter().position(|(n, _)| n == field) else {
             let kind = CheckErrorKind::UnknownField {
                 field: field.to_string(),
                 name: name.to_string(),
@@ -1230,7 +1309,7 @@ impl<'a> Checker<'a> {
             return self.error(kind, pos);
         };
         self.resolved.fields.insert(pos, place);
-        info.fields[place].1.clone()
+        fields[place].1.clone()
     }
 
     // `a.push(v)` and `c.inc()`, where `inc` takes `&mut self`, borrow `a` and
@@ -1275,15 +1354,20 @@ impl<'a> Checker<'a> {
     // A name that is not declared. `kind` is the error for a name without
     // `::`, which may be a variable or a function.
     fn undefined(&mut self, name: &str, kind: CheckErrorKind, pos: Pos) -> Type {
-        let kind = match name.split_once("::") {
-            Some((ty, _)) if !self.structs.iter().any(|s| s.name == ty) => {
-                CheckErrorKind::UnknownType(ty.to_string())
-            }
-            Some((ty, function)) => CheckErrorKind::UnknownFunction {
-                function: function.to_string(),
-                name: ty.to_string(),
+        let Some((ty, item)) = name.split_once("::") else {
+            return self.error(kind, pos);
+        };
+        let (item, name) = (item.to_string(), ty.to_string());
+        let kind = match self.types.iter().find(|s| s.name == ty).map(|s| &s.kind) {
+            None => CheckErrorKind::UnknownType(name),
+            Some(TypeKind::Struct(_)) => CheckErrorKind::UnknownFunction {
+                function: item,
+                name,
             },
-            None => kind,
+            Some(TypeKind::Enum(_)) => CheckErrorKind::UnknownVariant {
+                variant: item,
+                name,
+            },
         };
         self.error(kind, pos)
     }
@@ -1657,6 +1741,14 @@ mod tests {
              let mut ps = [P { x: 1, y: 2 }]; let p = &mut ps[0]; p.x += 1; p.grow();
              let mut q = P { x: 1, y: 2 }; let x = &mut q.x; let y: &int = &mut q.y; *x += *y;
              let a = &ps; let b = &ps[0]; let n = a.len() + b.x + ps.len(); n + f(&mut ps) + q.x",
+            "fn area(s: &Shape) -> int { if *s == Shape::Empty { 0 } else { s.size() } }
+             enum Shape { Circle(int), Rect(Size, Size), Empty }
+             struct Size { n: int }
+             impl Shape { fn size(self) -> int { 1 } fn unit() -> Shape { Shape::Circle(1) } }
+             enum Tree { Leaf(int), Node([Tree]) }
+             let make: fn(int) -> Shape = Shape::Circle; let mut s = make(2); s = Shape::Empty;
+             let t = Tree::Node([Tree::Leaf(1)]); let r = Shape::Rect(Size { n: 1 }, Size { n: 2 });
+             area(&s) + Shape::unit().size() + r.size() + if t == Tree::Leaf(1) { 1 } else { 0 }",
         ] {
             assert_eq!(check_program(input).errors, [], "{input}");
         }
@@ -2267,16 +2359,16 @@ mod tests {
         assert_eq!(error("struct int {}"), "1:8: int is a built-in type");
         assert_eq!(
             error("struct P {} struct P { x: int }"),
-            "1:20: duplicate struct: P"
+            "1:20: duplicate type: P"
         );
         assert_eq!(
             error("struct P { x: int, x: bool }"),
             "1:20: duplicate field: x"
         );
-        assert_eq!(error("struct A { a: A }"), "1:8: recursive struct: A");
+        assert_eq!(error("struct A { a: A }"), "1:8: recursive type: A");
         assert_eq!(
             errors("struct B { c: C } struct C { b: [B], c: B }"),
-            ["1:8: recursive struct: B", "1:26: recursive struct: C"]
+            ["1:8: recursive type: B", "1:26: recursive type: C"]
         );
     }
 
@@ -2638,6 +2730,43 @@ mod tests {
         assert_eq!(
             error("let a = 1; let r: &mut int = &a;"),
             "1:30: expected &mut int, found &int"
+        );
+    }
+
+    #[test]
+    fn enum_errors() {
+        assert_eq!(error("enum E { A, B, A }"), "1:16: duplicate variant: A");
+        assert_eq!(error("struct E {} enum E { A }"), "1:18: duplicate type: E");
+        assert_eq!(error("enum E { A(E) }"), "1:6: recursive type: E");
+        assert_eq!(error("enum E { A(Q) }"), "1:12: unknown type: Q");
+        assert_eq!(
+            error("enum E { A } E::B"),
+            "1:14: no variant or function B on E"
+        );
+        assert_eq!(
+            error("enum E { A } E::A()"),
+            "1:14: expected function, found E"
+        );
+        assert_eq!(
+            error("enum E { A(int) } E::A(true)"),
+            "1:24: expected int, found bool"
+        );
+        assert_eq!(
+            error("enum E { A(int) } E::A(1, 2)"),
+            "1:19: E::A expects 1 argument, got 2"
+        );
+        assert_eq!(error("enum E { A } E {}"), "1:14: E is not a struct");
+        assert_eq!(
+            error("enum E { A } let e = E::A; e.x"),
+            "1:30: E has no fields"
+        );
+        assert_eq!(
+            error("enum E { A } impl E { fn A() {} }"),
+            "1:26: duplicate function: E::A"
+        );
+        assert_eq!(
+            error("fn f() {} enum E { A(fn()) } E::A(f) == E::A(f)"),
+            "1:38: cannot compare values of type E"
         );
     }
 }

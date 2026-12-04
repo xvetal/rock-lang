@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use crate::chunk::{Bytecode, Function, Op, Step, indexes};
 use crate::runtime::{MAX_CALL_DEPTH, RuntimeError, RuntimeErrorKind, binary, slice, unary};
-use crate::value::{Key, Place, Struct, Value};
+use crate::value::{Enum, Key, Place, Struct, Value};
 
 pub struct Vm<W: Write> {
     out: W,
@@ -154,6 +154,16 @@ impl<W: Write> Vm<W> {
                         fields: ordered,
                     };
                     self.stack.push(Value::Struct(Rc::new(value)));
+                }
+                Op::Enum { def, variant } => {
+                    let count = def.variants[variant].1;
+                    let fields = self.stack.split_off(self.stack.len() - count);
+                    let value = Enum {
+                        def,
+                        variant,
+                        fields,
+                    };
+                    self.stack.push(Value::Enum(Rc::new(value)));
                 }
                 Op::Index => {
                     let index = self.pop().as_int();
@@ -1039,7 +1049,7 @@ mod tests {
             [
                 Ok(Value::Unit),
                 Ok(Value::Unit),
-                Err("1:8: duplicate struct: P".to_string()),
+                Err("1:8: duplicate type: P".to_string()),
                 Ok(Value::Unit),
                 Ok(Value::Bool(true)),
             ]
@@ -1295,6 +1305,42 @@ mod tests {
                 Ok(Value::Unit),
                 Err("1:1: cannot use a because it is borrowed as mutable".to_string()),
                 Ok(Value::Int(2))
+            ]
+        );
+    }
+
+    #[test]
+    fn enums() {
+        assert_eq!(
+            output(
+                r#"enum Shape { Circle(int), Rect(int, int), Empty }
+                 impl Shape {
+                     fn area(self) -> int {
+                         if self == Shape::Empty { 0 } else { 1 }
+                     }
+                 }
+                 let shapes = [Shape::Circle(2), Shape::Rect(3, 4), Shape::Empty];
+                 for s in shapes { print(s.area()); }
+                 print(shapes);
+                 let f = Shape::Circle; print(f(5) == Shape::Circle(5));
+                 enum Name { Full(str, str) }
+                 struct P { n: Name }
+                 print(P { n: Name::Full("a", "b") });"#
+            ),
+            "1\n1\n0\n[Circle(2), Rect(3, 4), Empty]\ntrue\nP { n: Full(\"a\", \"b\") }\n"
+        );
+        assert_eq!(
+            session(&[
+                "enum E { A, B(int) }",
+                "let e = E::B(1);",
+                "enum E { C }",
+                "e == E::B(1) && e != E::A"
+            ]),
+            [
+                Ok(Value::Unit),
+                Ok(Value::Unit),
+                Err("1:6: duplicate type: E".to_string()),
+                Ok(Value::Bool(true))
             ]
         );
     }

@@ -10,6 +10,7 @@ pub enum Value {
     Str(Rc<str>),
     Array(Rc<Vec<Value>>),
     Struct(Rc<Struct>),
+    Enum(Rc<Enum>),
     Unit,
     Function(Rc<Function>),
     // Only a parameter holds one, so it never outlives its place.
@@ -44,6 +45,21 @@ pub struct StructDef {
     pub fields: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct Enum {
+    pub def: Rc<EnumDef>,
+    // The place of the variant in `def.variants`.
+    pub variant: usize,
+    pub fields: Vec<Value>,
+}
+
+// The names of the variants, each with its number of fields.
+#[derive(Debug, PartialEq)]
+pub struct EnumDef {
+    pub name: String,
+    pub variants: Vec<(String, usize)>,
+}
+
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
@@ -73,6 +89,20 @@ impl fmt::Display for Value {
                     write!(f, " ")?;
                 }
                 write!(f, "}}")
+            }
+            Value::Enum(value) => {
+                write!(f, "{}", value.def.variants[value.variant].0)?;
+                if value.fields.is_empty() {
+                    return Ok(());
+                }
+                write!(f, "(")?;
+                for (i, field) in value.fields.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write_inner(f, field)?;
+                }
+                write!(f, ")")
             }
             Value::Unit => write!(f, "()"),
             Value::Function(function) => write!(f, "<fn {}>", function.name),
