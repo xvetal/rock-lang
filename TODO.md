@@ -23,9 +23,8 @@
 - [ ] Nested `fn` and `struct` declarations, visible in their whole block
 
 ## Enums
-- [ ] Nested patterns, such as `Some(Shape::Circle(r))`, and literals in fields
-- [ ] Guards, as in `n if n > 0 => ...`, and `|`, as in `0 | 1 => ...`
 - [ ] `if let`
+- [ ] Ranges in patterns, such as `1..=5`, and naming a matched value, as in `c @ Shape::Circle(_)`
 - [ ] Variants with named fields, such as `Rect { w: int, h: int }`
 - [ ] Generic `Option<T>` and `Result<T, E>`
 

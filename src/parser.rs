@@ -860,6 +860,12 @@ impl Parser {
         let mut arms = Vec::new();
         while self.peek() != &Token::RBrace {
             let pattern = self.pattern()?;
+            let guard = if self.peek() == &Token::If {
+                self.advance();
+                Some(self.with_struct_literals(false, Self::expr)?)
+            } else {
+                None
+            };
             self.expect(Token::FatArrow, "'=>'")?;
             // An arm is not a condition, even in `if match x { ... } {}`.
             let body = self.with_struct_literals(true, Self::expr)?;
@@ -872,7 +878,11 @@ impl Parser {
                     | ExprKind::For { .. }
                     | ExprKind::Match { .. }
             );
-            arms.push(Arm { pattern, body });
+            arms.push(Arm {
+                pattern,
+                guard,
+                body,
+            });
             match self.peek() {
                 Token::Comma => {
                     self.advance();
@@ -897,6 +907,24 @@ impl Parser {
     }
 
     fn pattern(&mut self) -> Result<Pattern, ParseError> {
+        let first = self.alternative()?;
+        if self.peek() != &Token::Pipe {
+            return Ok(first);
+        }
+        let pos = first.pos;
+        let mut alternatives = vec![first];
+        while self.peek() == &Token::Pipe {
+            self.advance();
+            alternatives.push(self.alternative()?);
+        }
+        Ok(Pattern {
+            kind: PatternKind::Or(alternatives),
+            pos,
+        })
+    }
+
+    // A pattern with `|` only inside the fields of a variant.
+    fn alternative(&mut self) -> Result<Pattern, ParseError> {
         let pos = self.peek_pos();
         let kind = match self.advance() {
             Token::Int(n) => {
@@ -930,7 +958,7 @@ impl Parser {
                 let variant = self.ident("variant name after '::'")?;
                 let fields = if self.peek() == &Token::LParen {
                     self.advance();
-                    self.list(Token::RParen, Self::binding)?
+                    self.list(Token::RParen, Self::pattern)?
                 } else {
                     Vec::new()
                 };
@@ -949,16 +977,6 @@ impl Parser {
             }
         };
         Ok(Pattern { kind, pos })
-    }
-
-    // A field of a variant in a pattern, which is only a name or `_`.
-    fn binding(&mut self) -> Result<Pattern, ParseError> {
-        let pos = self.peek_pos();
-        let name = self.ident("name or '_'")?;
-        Ok(Pattern {
-            kind: binding_kind(name),
-            pos,
-        })
     }
 
     fn iterable(&mut self) -> Result<Iterable, ParseError> {
@@ -1236,6 +1254,7 @@ mod tests {
                 strip(scrutinee);
                 for arm in arms {
                     strip_pattern(&mut arm.pattern);
+                    arm.guard.iter_mut().for_each(strip);
                     strip(&mut arm.body);
                 }
             }
@@ -1244,8 +1263,10 @@ mod tests {
 
     fn strip_pattern(pattern: &mut Pattern) {
         pattern.pos = NO_POS;
-        if let PatternKind::Variant { fields, .. } = &mut pattern.kind {
-            fields.iter_mut().for_each(strip_pattern);
+        match &mut pattern.kind {
+            PatternKind::Variant { fields, .. } => fields.iter_mut().for_each(strip_pattern),
+            PatternKind::Or(alternatives) => alternatives.iter_mut().for_each(strip_pattern),
+            _ => {}
         }
     }
 
@@ -1535,11 +1556,16 @@ mod tests {
         ExprKind::Continue.at(NO_POS)
     }
 
+    fn pattern(kind: PatternKind) -> Pattern {
+        Pattern { kind, pos: NO_POS }
+    }
+
     fn match_expr(scrutinee: Expr, arms: Vec<(PatternKind, Expr)>) -> Expr {
         let arms = arms
             .into_iter()
             .map(|(kind, body)| Arm {
-                pattern: Pattern { kind, pos: NO_POS },
+                pattern: pattern(kind),
+                guard: None,
                 body,
             })
             .collect();
@@ -2510,16 +2536,7 @@ mod tests {
         let bind = |name: &str| PatternKind::Bind(name.to_string());
         let rect = PatternKind::Variant {
             name: "Shape::Rect".to_string(),
-            fields: vec![
-                Pattern {
-                    kind: bind("w"),
-                    pos: NO_POS,
-                },
-                Pattern {
-                    kind: PatternKind::Wildcard,
-                    pos: NO_POS,
-                },
-            ],
+            fields: vec![pattern(bind("w")), pattern(PatternKind::Wildcard)],
         };
         let empty = PatternKind::Variant {
             name: "Shape::Empty".to_string(),
@@ -2559,6 +2576,40 @@ mod tests {
         );
         // Like `if`, `match` at the start of a statement needs no `;` after it.
         assert_eq!(parse("match x { _ => {} } 1"), Ok(int(1)));
+    }
+
+    #[test]
+    fn nested_patterns_and_guards() {
+        let variant = |name: &str, fields: Vec<PatternKind>| PatternKind::Variant {
+            name: name.to_string(),
+            fields: fields.into_iter().map(pattern).collect(),
+        };
+        let or = |alternatives: Vec<PatternKind>| {
+            PatternKind::Or(alternatives.into_iter().map(pattern).collect())
+        };
+        let some_circle = variant("O::S", vec![variant("S::C", vec![PatternKind::Int(0)])]);
+        let rect = variant(
+            "S::R",
+            vec![
+                or(vec![PatternKind::Int(1), PatternKind::Int(2)]),
+                PatternKind::Bind("h".to_string()),
+            ],
+        );
+        let mut expected = match_expr(
+            var("o"),
+            vec![
+                (or(vec![some_circle, variant("O::N", vec![])]), int(0)),
+                (rect, int(1)),
+                (PatternKind::Bind("m".to_string()), int(2)),
+            ],
+        );
+        if let ExprKind::Match { arms, .. } = &mut expected.kind {
+            arms[2].guard = Some(bin(Gt, var("m"), int(0)));
+        }
+        assert_eq!(
+            parse("match o { O::S(S::C(0)) | O::N => 0, S::R(1 | 2, h) => 1, m if m > 0 => 2 }"),
+            Ok(expected)
+        );
     }
 
     #[test]
@@ -3878,8 +3929,16 @@ mod tests {
             "1:18: expected ',' or '}', found '2'"
         );
         assert_eq!(
-            errors("match x { E::A(1) => 1 }")[0],
-            "1:16: expected name or '_', found '1'"
+            errors("match x { | A => 1 }")[0],
+            "1:11: expected pattern, found '|'"
+        );
+        assert_eq!(
+            errors("match x { A | => 1 }")[0],
+            "1:15: expected pattern, found '=>'"
+        );
+        assert_eq!(
+            errors("match x { m if m == P {} => 1 }")[0],
+            "1:23: expected '=>', found '{'"
         );
         assert_eq!(
             errors("match x { - y => 1 }")[0],

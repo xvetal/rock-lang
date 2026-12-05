@@ -147,6 +147,48 @@ struct Loop {
     breaks: Vec<usize>,
 }
 
+// One way for a value to match a pattern, with an alternative chosen for
+// each `|`: the parts of the value to test and the parts to bind to names,
+// each with the indexes of the fields that lead to it.
+#[derive(Clone, Default)]
+struct Way<'p> {
+    tests: Vec<(Vec<usize>, &'p Pattern)>,
+    binds: Vec<(Vec<usize>, &'p str, Pos)>,
+}
+
+// Adds to each of `ways` what `pattern` needs of the part of the value that
+// `path` leads to. Each alternative of `|` makes copies of the ways, so `|`
+// inside fields multiplies their number.
+fn ways<'p>(pattern: &'p Pattern, path: &[usize], mut ways: Vec<Way<'p>>) -> Vec<Way<'p>> {
+    match &pattern.kind {
+        PatternKind::Wildcard => ways,
+        PatternKind::Bind(name) => {
+            for way in &mut ways {
+                way.binds.push((path.to_vec(), name, pattern.pos));
+            }
+            ways
+        }
+        PatternKind::Or(alternatives) => (alternatives.iter())
+            .flat_map(|alternative| self::ways(alternative, path, ways.clone()))
+            .collect(),
+        PatternKind::Variant { fields, .. } => {
+            for way in &mut ways {
+                way.tests.push((path.to_vec(), pattern));
+            }
+            for (i, field) in fields.iter().enumerate() {
+                ways = self::ways(field, &[path, &[i]].concat(), ways);
+            }
+            ways
+        }
+        PatternKind::Int(_) | PatternKind::Bool(_) | PatternKind::Str(_) => {
+            for way in &mut ways {
+                way.tests.push((path.to_vec(), pattern));
+            }
+            ways
+        }
+    }
+}
+
 impl<'a> Compiler<'a> {
     fn new(
         functions: &'a [String],
@@ -426,20 +468,29 @@ impl<'a> Compiler<'a> {
         self.locals.push(String::new());
         let mut to_end = Vec::new();
         for (i, arm) in arms.iter().enumerate() {
-            let to_next = self.test(slot, &arm.pattern);
             let outer = self.locals.len();
-            self.bind(slot, &arm.pattern);
-            self.expr(&arm.body);
+            let to_next = self.pattern(slot, &arm.pattern);
             let count = self.locals.len() - outer;
+            let to_guard_failed = arm.guard.as_ref().map(|guard| {
+                self.expr(guard);
+                self.chunk.emit(Op::JumpIfFalse(0), guard.pos)
+            });
+            self.expr(&arm.body);
             if count > 0 {
                 self.chunk.emit(Op::DropLocals(count), pos);
-                self.locals.truncate(outer);
             }
-            if i + 1 < arms.len() {
+            if i + 1 < arms.len() || to_guard_failed.is_some() {
                 to_end.push(self.chunk.emit(Op::Jump(0), pos));
             }
-            if let Some(to_next) = to_next {
-                self.chunk.patch_jump(to_next);
+            if let Some(to_guard_failed) = to_guard_failed {
+                self.chunk.patch_jump(to_guard_failed);
+                if count > 0 {
+                    self.chunk.emit(Op::DropLocals(count), pos);
+                }
+            }
+            self.locals.truncate(outer);
+            for jump in to_next {
+                self.chunk.patch_jump(jump);
             }
         }
         for jump in to_end {
@@ -449,47 +500,70 @@ impl<'a> Compiler<'a> {
         self.locals.pop();
     }
 
-    // Jumps away unless the value in `slot` matches `pattern`, and gives
-    // the jump to patch, if any.
-    fn test(&mut self, slot: usize, pattern: &Pattern) -> Option<usize> {
-        let test = match &pattern.kind {
-            PatternKind::Wildcard | PatternKind::Bind(_) => return None,
-            PatternKind::Variant { name, .. } => {
-                let (_, variant) = self.variant(name).expect(RESOLVED);
-                vec![Op::IsVariant(variant)]
+    // Tries the ways to match `pattern` in turn on the value in `slot` and
+    // binds the names of the first one that fits. Gives the jumps to patch
+    // to where the next arm starts.
+    fn pattern(&mut self, slot: usize, pattern: &Pattern) -> Vec<usize> {
+        let ways = ways(pattern, &[], vec![Way::default()]);
+        // Every way binds the same names, and binds them in this order, so
+        // the variables take the same slots whichever way fits.
+        let mut names: Vec<&str> = Vec::new();
+        for (_, name, _) in &ways[0].binds {
+            if !names.contains(name) {
+                names.push(name);
             }
-            PatternKind::Int(n) => vec![Op::Int(*n), Op::Binary(BinaryOp::Eq)],
-            PatternKind::Bool(b) => vec![Op::Bool(*b), Op::Binary(BinaryOp::Eq)],
-            PatternKind::Str(s) => {
-                let s = Op::Str(Rc::from(s.as_str()));
-                vec![s, Op::Binary(BinaryOp::Eq)]
-            }
-        };
-        self.chunk.emit(Op::GetLocal(slot), pattern.pos);
-        for op in test {
-            self.chunk.emit(op, pattern.pos);
         }
-        Some(self.chunk.emit(Op::JumpIfFalse(0), pattern.pos))
+        let mut to_bound = Vec::new();
+        let mut to_next = Vec::new();
+        for (i, way) in ways.iter().enumerate() {
+            for jump in to_next.drain(..) {
+                self.chunk.patch_jump(jump);
+            }
+            for (path, test) in &way.tests {
+                let test_ops = match &test.kind {
+                    PatternKind::Variant { name, .. } => {
+                        let (_, variant) = self.variant(name).expect(RESOLVED);
+                        vec![Op::IsVariant(variant)]
+                    }
+                    PatternKind::Int(n) => vec![Op::Int(*n), Op::Binary(BinaryOp::Eq)],
+                    PatternKind::Bool(b) => vec![Op::Bool(*b), Op::Binary(BinaryOp::Eq)],
+                    PatternKind::Str(s) => {
+                        let s = Op::Str(Rc::from(s.as_str()));
+                        vec![s, Op::Binary(BinaryOp::Eq)]
+                    }
+                    _ => unreachable!("only variants and literals are tested"),
+                };
+                self.load(slot, path, test.pos);
+                for op in test_ops {
+                    self.chunk.emit(op, test.pos);
+                }
+                to_next.push(self.chunk.emit(Op::JumpIfFalse(0), test.pos));
+            }
+            for name in &names {
+                // Of two variables with the same name, only the later one
+                // can be used.
+                let (path, _, pos) = (way.binds.iter())
+                    .rfind(|(_, n, _)| n == name)
+                    .expect("the checker makes every alternative bind the same names");
+                self.load(slot, path, *pos);
+                self.chunk.emit(Op::DefineLocal, *pos);
+            }
+            if i + 1 < ways.len() {
+                to_bound.push(self.chunk.emit(Op::Jump(0), pattern.pos));
+            }
+        }
+        for jump in to_bound {
+            self.chunk.patch_jump(jump);
+        }
+        self.locals.extend(names.into_iter().map(String::from));
+        to_next
     }
 
-    fn bind(&mut self, slot: usize, pattern: &Pattern) {
-        match &pattern.kind {
-            PatternKind::Bind(name) => {
-                self.chunk.emit(Op::GetLocal(slot), pattern.pos);
-                self.chunk.emit(Op::DefineLocal, pattern.pos);
-                self.locals.push(name.clone());
-            }
-            PatternKind::Variant { fields, .. } => {
-                for (i, field) in fields.iter().enumerate() {
-                    if let PatternKind::Bind(name) = &field.kind {
-                        self.chunk.emit(Op::GetLocal(slot), field.pos);
-                        self.chunk.emit(Op::Field(i), field.pos);
-                        self.chunk.emit(Op::DefineLocal, field.pos);
-                        self.locals.push(name.clone());
-                    }
-                }
-            }
-            _ => {}
+    // Puts the part of the value in `slot` that `path` leads to on the stack.
+    fn load(&mut self, slot: usize, path: &[usize], pos: Pos) {
+        self.chunk.emit(Op::GetLocal(slot), pos);
+        for &field in path {
+            self.chunk.emit(Op::Field(field), pos);
         }
     }
 
@@ -1492,6 +1566,40 @@ mod tests {
                 Op::DefineLocal,
                 Op::GetLocal(1),
                 Op::DropLocals(1),
+                Op::DropLocals(1)
+            ]
+        );
+    }
+
+    #[test]
+    fn match_tries_alternatives_and_guards() {
+        assert_eq!(
+            code("match 1 { 2 | 3 => 4, n if n > 0 => n, _ => 0 }"),
+            [
+                Op::Int(1),
+                Op::DefineLocal,
+                Op::GetLocal(0),
+                Op::Int(2),
+                Op::Binary(BinaryOp::Eq),
+                Op::JumpIfFalse(7),
+                Op::Jump(11),
+                Op::GetLocal(0),
+                Op::Int(3),
+                Op::Binary(BinaryOp::Eq),
+                Op::JumpIfFalse(13),
+                Op::Int(4),
+                Op::Jump(24),
+                Op::GetLocal(0),
+                Op::DefineLocal,
+                Op::GetLocal(1),
+                Op::Int(0),
+                Op::Binary(BinaryOp::Gt),
+                Op::JumpIfFalse(22),
+                Op::GetLocal(1),
+                Op::DropLocals(1),
+                Op::Jump(24),
+                Op::DropLocals(1),
+                Op::Int(0),
                 Op::DropLocals(1)
             ]
         );

@@ -5,6 +5,7 @@ use crate::ast::{
     Access, Arm, BinaryOp, Block, Expr, ExprKind, FnDecl, Iterable, Pattern, PatternKind, Program,
     Stmt, Type, UnaryOp, qualified_name,
 };
+use crate::coverage::{Cases, Pat, Search, Witness};
 use crate::lexer::Pos;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -75,8 +76,9 @@ pub enum CheckErrorKind {
         expected: usize,
         found: usize,
     },
-    // The cases that no arm matches, or none if only `_` could match them.
+    // The values that no arm matches, or none if only `_` could show them.
     NotExhaustive(Vec<String>),
+    NotInEveryAlternative(String),
     NoMethods(Type),
     RefAsValue,
     BorrowValue,
@@ -170,11 +172,21 @@ impl fmt::Display for CheckErrorKind {
             CheckErrorKind::NotExhaustive(missing) => match missing.as_slice() {
                 [] => write!(f, "match is not exhaustive: add a _ arm"),
                 [case] => write!(f, "match is not exhaustive: {case} is not covered"),
+                [first, second, third, rest @ ..] if !rest.is_empty() => {
+                    let more = rest.len();
+                    write!(
+                        f,
+                        "match is not exhaustive: {first}, {second}, {third} and {more} more are not covered"
+                    )
+                }
                 _ => {
                     let cases = missing.join(", ");
                     write!(f, "match is not exhaustive: {cases} are not covered")
                 }
             },
+            CheckErrorKind::NotInEveryAlternative(name) => {
+                write!(f, "{name} is not bound in every alternative")
+            }
             CheckErrorKind::NoMethods(ty) => write!(f, "{ty} has no methods"),
             CheckErrorKind::RefAsValue => {
                 write!(
@@ -626,17 +638,6 @@ enum Use {
     Borrow { mutable: bool },
 }
 
-// What one arm of `match` matches.
-#[derive(Clone, Copy)]
-enum Cover<'p> {
-    All,
-    // A variant, or `false` and `true` as 0 and 1.
-    Case(usize),
-    Literal(&'p PatternKind),
-    // A pattern of another type, already reported as an error.
-    Nothing,
-}
-
 // The variable that a method is called on, with its position and the path
 // to the place in it, as in `a[0].f()`.
 type Receiver<'a> = (&'a str, Pos, &'a [(Pos, Access)]);
@@ -666,6 +667,26 @@ fn value_pos(expr: &Expr) -> Pos {
 
 fn block_value_pos(block: &Block, fallback: Pos) -> Pos {
     block.expr.as_deref().map_or(fallback, value_pos)
+}
+
+fn cases(types: &[TypeInfo], ty: &Type) -> Option<Cases> {
+    match ty {
+        Type::Bool => Some(vec![
+            ("false".to_string(), Vec::new()),
+            ("true".to_string(), Vec::new()),
+        ]),
+        Type::Named(name) => {
+            let info = types.iter().find(|info| &info.name == name)?;
+            let TypeKind::Enum(variants) = &info.kind else {
+                return None;
+            };
+            let cases = variants
+                .iter()
+                .map(|(variant, fields)| (qualified_name(name, variant), fields.clone()));
+            Some(cases.collect())
+        }
+        _ => None,
+    }
 }
 
 fn fits(found: &Type, expected: &Type) -> bool {
@@ -1142,106 +1163,84 @@ impl<'a> Checker<'a> {
 
     fn match_expr(&mut self, scrutinee: &Expr, arms: &[Arm], pos: Pos) -> Type {
         let ty = self.expr(scrutinee);
-        let cases = self.cases(&ty);
-        let mut covered = Vec::new();
-        let mut literals = Vec::new();
-        // An enum without variants has no values to match.
-        let mut all = cases.as_ref().is_some_and(Vec::is_empty);
+        let types = self.types;
+        let mut search = Search::new(|ty: &Type| cases(types, ty));
+        // A value or a pattern with an error leaves unknown which arms are
+        // needed.
+        let mut known = !matches!(ty, Type::Error | Type::Never);
+        // What the arms without a guard match.
+        let mut pats = Vec::new();
         let diverges = self.diverges;
         let mut arms_diverge = true;
         let mut result = Type::Never;
         for arm in arms {
             let outer = self.locals.len();
-            let cover = self.pattern(&arm.pattern, &ty);
-            let reachable = !all
-                && match cover {
-                    Cover::Case(case) => !covered.contains(&case),
-                    Cover::Literal(kind) => !literals.contains(&kind),
-                    Cover::All | Cover::Nothing => true,
-                };
-            if !reachable {
-                let warning = WarningKind::UnreachablePattern.at(arm.pattern.pos);
-                self.warnings.push(warning);
-            }
-            match cover {
-                Cover::All => all = true,
-                Cover::Case(case) if !covered.contains(&case) => {
-                    covered.push(case);
-                    all |= cases
-                        .as_ref()
-                        .is_some_and(|cases| covered.len() == cases.len());
+            let errors = self.errors.len();
+            let pat = self.pattern(&arm.pattern, &ty);
+            known &= self.errors.len() == errors;
+            if known {
+                for pos in search.unreachable(&pats, &pat, &ty, arm.pattern.pos) {
+                    self.warnings.push(WarningKind::UnreachablePattern.at(pos));
                 }
-                Cover::Literal(kind) => literals.push(kind),
-                Cover::Case(_) | Cover::Nothing => {}
             }
             self.diverges = diverges;
+            match &arm.guard {
+                Some(guard) => {
+                    let found = self.expr(guard);
+                    self.expect(&Type::Bool, &found, value_pos(guard));
+                }
+                None => pats.push(pat),
+            }
             let body = self.expr(&arm.body);
             arms_diverge &= self.diverges;
             self.end_scope(outer);
             result = self.join(result, body, value_pos(&arm.body));
         }
         self.diverges = diverges || arms_diverge;
-        if !all && !matches!(ty, Type::Error | Type::Never) {
-            let missing = cases
-                .iter()
-                .flatten()
-                .enumerate()
-                .filter(|(case, _)| !covered.contains(case))
-                .map(|(_, name)| name.clone())
-                .collect();
-            self.error(CheckErrorKind::NotExhaustive(missing), pos);
+        let missing = if known {
+            search.missing(&pats, &ty)
+        } else {
+            Vec::new()
+        };
+        if !missing.is_empty() {
+            let shown = match missing.as_slice() {
+                [Witness::Any] => Vec::new(),
+                _ => missing.iter().map(ToString::to_string).collect(),
+            };
+            self.error(CheckErrorKind::NotExhaustive(shown), pos);
         }
         result
     }
 
-    // The names of the values of `ty` when there are few of them: the
-    // variants of an enum, and `false` and `true`.
-    fn cases(&self, ty: &Type) -> Option<Vec<String>> {
-        match ty {
-            Type::Bool => Some(vec!["false".to_string(), "true".to_string()]),
-            Type::Named(name) => {
-                let info = self.types.iter().find(|s| &s.name == name)?;
-                let TypeKind::Enum(_) = info.kind else {
-                    return None;
-                };
-                Some(info.variants().into_iter().map(|(name, _)| name).collect())
-            }
-            _ => None,
-        }
-    }
-
-    // Checks `pattern` against the type of the value that `match` takes,
+    // Checks `pattern` against the type of the value that it matches,
     // declares the variables that it binds and tells what it matches.
-    fn pattern<'p>(&mut self, pattern: &'p Pattern, ty: &Type) -> Cover<'p> {
+    fn pattern(&mut self, pattern: &Pattern, ty: &Type) -> Pat {
         let pos = pattern.pos;
         let found = match &pattern.kind {
-            PatternKind::Wildcard => return Cover::All,
+            PatternKind::Wildcard => return Pat::Any,
             PatternKind::Bind(_) => {
                 self.bind(pattern, ty.clone());
-                return Cover::All;
+                return Pat::Any;
             }
             PatternKind::Variant { name, fields } => {
                 return self.variant_pattern(name, fields, ty, pos);
             }
+            PatternKind::Or(alternatives) => return self.alternatives(alternatives, ty),
             PatternKind::Int(_) => Type::Int,
             PatternKind::Bool(_) => Type::Bool,
             PatternKind::Str(_) => Type::Str,
         };
         self.expect(ty, &found, pos);
         match &pattern.kind {
-            _ if ty != &found => Cover::Nothing,
-            PatternKind::Bool(b) => Cover::Case(usize::from(*b)),
-            kind => Cover::Literal(kind),
+            _ if ty != &found => Pat::NOTHING,
+            PatternKind::Bool(b) => Pat::Case(usize::from(*b), Vec::new()),
+            PatternKind::Int(n) => Pat::Literal(n.to_string()),
+            PatternKind::Str(s) => Pat::Literal(format!("{s:?}")),
+            _ => unreachable!("only literals have a type of their own"),
         }
     }
 
-    fn variant_pattern<'p>(
-        &mut self,
-        name: &str,
-        fields: &[Pattern],
-        ty: &Type,
-        pos: Pos,
-    ) -> Cover<'p> {
+    fn variant_pattern(&mut self, name: &str, fields: &[Pattern], ty: &Type, pos: Pos) -> Pat {
         let (enum_name, variant) = name
             .split_once("::")
             .expect("a variant pattern has a qualified name");
@@ -1261,9 +1260,9 @@ impl<'a> Checker<'a> {
             Err(kind) => {
                 self.error(kind, pos);
                 for field in fields {
-                    self.bind(field, Type::Error);
+                    self.pattern(field, &Type::Error);
                 }
-                return Cover::Nothing;
+                return Pat::NOTHING;
             }
         };
         if fields.len() != declared.len() {
@@ -1274,16 +1273,51 @@ impl<'a> Checker<'a> {
             };
             self.error(kind, pos);
         }
-        for (i, field) in fields.iter().enumerate() {
-            self.bind(field, declared.get(i).cloned().unwrap_or(Type::Error));
-        }
+        let mut pats: Vec<Pat> = (fields.iter().enumerate())
+            .map(|(i, field)| self.pattern(field, declared.get(i).unwrap_or(&Type::Error)))
+            .collect();
+        // With the wrong number of fields, the variant is still matched as if
+        // the fields left out were `_`.
+        pats.resize(declared.len(), Pat::Any);
         let expected = Type::Named(enum_name.to_string());
         self.expect(ty, &expected, pos);
         if ty == &expected {
-            Cover::Case(index)
+            Pat::Case(index, pats)
         } else {
-            Cover::Nothing
+            Pat::NOTHING
         }
+    }
+
+    // Checks the alternatives of `|`, which have to bind the same names with
+    // the same types. Only the variables of the first one stay declared.
+    fn alternatives(&mut self, alternatives: &[Pattern], ty: &Type) -> Pat {
+        let (first, others) = alternatives.split_first().expect("`|` has alternatives");
+        let start = self.locals.len();
+        let mut pats = vec![(self.pattern(first, ty), first.pos)];
+        let end = self.locals.len();
+        for alternative in others {
+            pats.push((self.pattern(alternative, ty), alternative.pos));
+            let bound = self.locals.split_off(end);
+            let declared: Vec<(String, Type)> = (self.locals[start..].iter())
+                .map(|local| (local.name.clone(), local.ty.clone()))
+                .collect();
+            for (name, ty) in &declared {
+                match bound.iter().find(|local| &local.name == name) {
+                    Some(local) => self.expect(ty, &local.ty, local.pos),
+                    None => {
+                        let kind = CheckErrorKind::NotInEveryAlternative(name.clone());
+                        self.error(kind, alternative.pos);
+                    }
+                }
+            }
+            for local in &bound {
+                if !declared.iter().any(|(name, _)| name == &local.name) {
+                    let kind = CheckErrorKind::NotInEveryAlternative(local.name.clone());
+                    self.error(kind, first.pos);
+                }
+            }
+        }
+        Pat::Or(pats)
     }
 
     fn bind(&mut self, pattern: &Pattern, ty: Type) {
@@ -1951,6 +1985,16 @@ mod tests {
              fn k(e: E) -> int { let n = match e { E::A => return 0, _ => 1 }; n }
              let x = 5; match x { 5 => print(1), _ => {} }
              f(E::B(1, \"a\")) + h(3) + k(E::C(E2::D)) + g(true, \"a\").len()",
+            "enum E { A(int, str), B(str, int), C(bool) } enum O { S(E), N }
+             fn f(o: O) -> int {
+                 match o {
+                     O::S(E::A(n, s) | E::B(s, n)) if s.len() > n => n + s.len(),
+                     O::S(E::C(true | false)) | O::N => 0,
+                     O::S(E::A(n, \"a\") | E::B(_, n)) => n,
+                     O::S(_) => 1,
+                 }
+             }
+             let n = 2; match n { 0 | 1 => 1, m if m > n => m, _ => 0 } + f(O::N)",
         ] {
             assert_eq!(check_program(input).errors, [], "{input}");
         }
@@ -2088,6 +2132,23 @@ mod tests {
         assert_eq!(
             warnings("match 1 { n => n, m => 2 };"),
             ["1:19: unreachable pattern", "1:19: unused variable: m"]
+        );
+        // An arm with a guard may not match, so it leaves later arms needed.
+        assert_eq!(
+            warnings("match 1 { n if n > 0 => n, _ => 2 };"),
+            [] as [&str; 0]
+        );
+        assert_eq!(
+            warnings("match 1 { 0 | 1 | 0 => 1, 1 | 2 => 2, _ => 3 };"),
+            ["1:19: unreachable pattern", "1:27: unreachable pattern"]
+        );
+        // Only the whole arm is reported, not the alternatives inside it.
+        assert_eq!(
+            warnings(
+                "enum E { A(int), B } \
+                 match E::B { E::A(0 | 1) => 1, E::A(1 | 2) | E::B => 2, E::A(0 | 1) => 3, _ => 4 };"
+            ),
+            ["1:58: unreachable pattern", "1:78: unreachable pattern"]
         );
     }
 
@@ -3005,7 +3066,7 @@ mod tests {
         let e = "enum E { A, B(int), C } ";
         assert_eq!(
             error(&format!("{e}match E::A {{ E::A => 1 }}")),
-            "1:25: match is not exhaustive: E::B, E::C are not covered"
+            "1:25: match is not exhaustive: E::B(_), E::C are not covered"
         );
         assert_eq!(
             error(&format!("{e}match E::A {{ E::A => 1, E::B(_) => 2 }}")),
@@ -3052,6 +3113,57 @@ mod tests {
         assert_eq!(
             error("let a = 1; let r = &a; match r { _ => 1 }"),
             "1:30: a reference can only be passed as an argument or taken with & in a let"
+        );
+    }
+
+    #[test]
+    fn nested_match_errors() {
+        let e = "enum S { C(int), R(int, int), E } enum O { S(S), N } ";
+        assert_eq!(
+            error(&format!(
+                "{e}match O::N {{ O::S(S::R(_, _)) => 1, O::N => 2 }}"
+            )),
+            "1:54: match is not exhaustive: O::S(S::C(_)), O::S(S::E) are not covered"
+        );
+        assert_eq!(
+            error(&format!(
+                "{e}match O::N {{ O::S(S::C(1 | 2)) | O::N => 1 }}"
+            )),
+            "1:54: match is not exhaustive: O::S(S::C(_)), O::S(S::R(_, _)), O::S(S::E) are not covered"
+        );
+        assert_eq!(
+            error(&format!(
+                "{e}match O::N {{ O::S(s) if s == S::E => 1, O::N => 2 }}"
+            )),
+            "1:54: match is not exhaustive: O::S(_) is not covered"
+        );
+        assert_eq!(
+            error("enum E { A, B, C, D, E } match E::A { E::A => 1 }"),
+            "1:26: match is not exhaustive: E::B, E::C, E::D and 1 more are not covered"
+        );
+        assert_eq!(
+            error("match 1 { m if m > 0 => 1 }"),
+            "1:1: match is not exhaustive: add a _ arm"
+        );
+        assert_eq!(
+            error("match 1 { m if m => 1, _ => 2 }"),
+            "1:16: expected bool, found int"
+        );
+        assert_eq!(
+            error("enum E { A(int), B(int) } match E::A(1) { E::A(x) | E::B(_) => x }"),
+            "1:53: x is not bound in every alternative"
+        );
+        assert_eq!(
+            error("enum E { A(int), B(int) } match E::A(1) { E::A(_) | E::B(x) => 1 }"),
+            "1:43: x is not bound in every alternative"
+        );
+        assert_eq!(
+            error("enum E { A(int), B(str) } match E::A(1) { E::A(x) | E::B(x) => 1 }"),
+            "1:58: expected int, found str"
+        );
+        assert_eq!(
+            error("enum E { A(int) } match E::A(1) { E::A(\"a\" | 1) => 1, _ => 2 }"),
+            "1:40: expected int, found str"
         );
     }
 }

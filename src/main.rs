@@ -2,6 +2,7 @@ mod ast;
 mod checker;
 mod chunk;
 mod compiler;
+mod coverage;
 mod lexer;
 mod parser;
 mod runtime;

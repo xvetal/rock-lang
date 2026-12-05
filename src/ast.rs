@@ -161,7 +161,11 @@ impl Expr {
                 iter || body.mentions(name)
             }
             ExprKind::Match { scrutinee, arms } => {
-                scrutinee.mentions(name) || arms.iter().any(|arm| arm.body.mentions(name))
+                scrutinee.mentions(name)
+                    || arms.iter().any(|arm| {
+                        arm.guard.as_ref().is_some_and(|guard| guard.mentions(name))
+                            || arm.body.mentions(name)
+                    })
             }
         }
     }
@@ -170,6 +174,8 @@ impl Expr {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Arm {
     pub pattern: Pattern,
+    // The condition after `if`, which the arm needs besides the pattern.
+    pub guard: Option<Expr>,
     pub body: Expr,
 }
 
@@ -188,9 +194,10 @@ pub enum PatternKind {
     Int(i64),
     Bool(bool),
     Str(String),
-    // `Shape::Rect(w, _)`, with the qualified name of the variant. Each field
-    // is a `Bind` or a `Wildcard`.
+    // `Shape::Rect(w, _)`, with the qualified name of the variant.
     Variant { name: String, fields: Vec<Pattern> },
+    // `a | b`, which matches what any of the alternatives does.
+    Or(Vec<Pattern>),
 }
 
 // What stands after `in` in `for x in ...`.

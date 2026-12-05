@@ -44,6 +44,7 @@ pub enum Token {
     AndAnd,
     Amp,
     OrOr,
+    Pipe,
     Semicolon,
     Comma,
     Colon,
@@ -106,6 +107,7 @@ impl fmt::Display for Token {
             Token::AndAnd => write!(f, "&&"),
             Token::Amp => write!(f, "&"),
             Token::OrOr => write!(f, "||"),
+            Token::Pipe => write!(f, "|"),
             Token::Semicolon => write!(f, ";"),
             Token::Comma => write!(f, ","),
             Token::Colon => write!(f, ":"),
@@ -190,6 +192,7 @@ pub fn tokenize(input: &str) -> Result<Vec<Located>, String> {
             '&' if eat(&mut chars, &mut pos, '&') => Token::AndAnd,
             '&' => Token::Amp,
             '|' if eat(&mut chars, &mut pos, '|') => Token::OrOr,
+            '|' => Token::Pipe,
             '<' if eat(&mut chars, &mut pos, '=') => Token::LtEq,
             '<' => Token::Lt,
             '>' if eat(&mut chars, &mut pos, '=') => Token::GtEq,
@@ -829,8 +832,14 @@ mod tests {
     #[test]
     fn single_pipe() {
         assert_eq!(
-            tokens("a | b"),
-            Err("1:3: unexpected character: '|'".to_string())
+            tokens("a | |||"),
+            Ok(vec![
+                ident("a"),
+                Token::Pipe,
+                Token::OrOr,
+                Token::Pipe,
+                Token::Eof
+            ])
         );
     }
 

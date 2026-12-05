@@ -1391,8 +1391,52 @@ mod tests {
             [
                 Ok(Value::Unit),
                 Ok(Value::Unit),
-                Err("1:1: match is not exhaustive: E::B is not covered".to_string()),
+                Err("1:1: match is not exhaustive: E::B(_) is not covered".to_string()),
                 Ok(Value::Int(6))
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_patterns_and_guards() {
+        assert_eq!(
+            output(
+                r#"enum Shape { Circle(int), Rect(int, int), Empty }
+                 enum Opt { Some(Shape), None }
+                 fn describe(o: Opt) -> str {
+                     match o {
+                         Opt::Some(Shape::Circle(0)) | Opt::None => "nothing",
+                         Opt::Some(Shape::Rect(w, h)) if w == h => "square",
+                         Opt::Some(Shape::Rect(_, _)) => "rect",
+                         Opt::Some(Shape::Circle(_)) | Opt::Some(Shape::Empty) => "round",
+                     }
+                 }
+                 for o in [Opt::None, Opt::Some(Shape::Circle(0)), Opt::Some(Shape::Rect(2, 2)),
+                           Opt::Some(Shape::Rect(2, 3)), Opt::Some(Shape::Empty)] {
+                     print(describe(o));
+                 }
+                 enum Pair { P(int, int) }
+                 fn f(p: Pair) -> int {
+                     match p {
+                         Pair::P(x, 0) | Pair::P(0, x) => x,
+                         Pair::P(a, b) if a > b => a - b,
+                         Pair::P(_, b) => b * 10,
+                     }
+                 }
+                 print(f(Pair::P(7, 0)) + f(Pair::P(0, 5)) + f(Pair::P(9, 1)) + f(Pair::P(1, 3)));"#
+            ),
+            "nothing\nnothing\nsquare\nrect\nround\n50\n"
+        );
+        assert_eq!(
+            session(&[
+                "enum E { A(int), B }",
+                "match E::B { E::A(1 | 2) => 0 }",
+                "match E::A(3) { E::A(1 | 2) | E::B => 0, E::A(n) if n > 5 => n, _ => 7 }"
+            ]),
+            [
+                Ok(Value::Unit),
+                Err("1:1: match is not exhaustive: E::A(_), E::B are not covered".to_string()),
+                Ok(Value::Int(7))
             ]
         );
     }
