@@ -98,6 +98,13 @@ pub enum ExprKind {
         cond: Box<Expr>,
         body: Block,
     },
+    // `while let pattern = value { ... }`, which runs the body as long as
+    // the value matches the pattern.
+    WhileLet {
+        pattern: Pattern,
+        value: Box<Expr>,
+        body: Block,
+    },
     For {
         var: String,
         var_pos: Pos,
@@ -171,6 +178,7 @@ impl Expr {
                     || else_branch.as_ref().is_some_and(|e| e.mentions(name))
             }
             ExprKind::While { cond, body } => cond.mentions(name) || body.mentions(name),
+            ExprKind::WhileLet { value, body, .. } => value.mentions(name) || body.mentions(name),
             ExprKind::For { iter, body, .. } => {
                 let iter = match iter {
                     Iterable::Range { start, end } => start.mentions(name) || end.mentions(name),

@@ -7,6 +7,7 @@
 - `|` in patterns, as in `0 | 1 => "small"` and `E::A(1 | 2)`: the arm matches when any of the alternatives does, and every alternative binds the same names with the same types
 - Guards: `n if n > 0 => n` takes the arm only when the condition is true; arms with a guard do not count when `match` is checked to cover every value
 - `if let`: `if let Opt::Some(Shape::Circle(r)) = o { r } else { 0 }` runs the first branch when the value matches the pattern, with its names bound only there; `else if let` chains such tests
+- `while let`: `while let List::Cons(n, tail) = rest { ... }` runs the body as long as the value matches the pattern
 
 ### Changed
 - `match is not exhaustive` shows the values that no arm matches as patterns, such as `E::B(_)` or `Opt::Some(Shape::Empty)`, at most three of them

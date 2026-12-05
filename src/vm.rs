@@ -1470,6 +1470,36 @@ mod tests {
     }
 
     #[test]
+    fn while_let() {
+        assert_eq!(
+            output(
+                r#"enum List { Cons(int, [List]), Nil }
+                 fn sum(l: List) -> int {
+                     let mut total = 0;
+                     let mut rest = l;
+                     while let List::Cons(n, tail) = rest {
+                         total += n;
+                         rest = tail[0];
+                     }
+                     total
+                 }
+                 print(sum(List::Cons(1, [List::Cons(2, [List::Cons(3, [List::Nil])])])));
+                 let mut i = 0;
+                 let mut s = 0;
+                 while let 0 | 1 | 2 | 3 | 4 | 5 = i {
+                     i += 1;
+                     if i == 2 { continue; }
+                     if i == 5 { break; }
+                     s += match i { n if n > 2 => n * 10, n => n };
+                 }
+                 print(s);
+                 print(i);"#
+            ),
+            "6\n71\n5\n"
+        );
+    }
+
+    #[test]
     fn functions_shadow_print() {
         assert_eq!(output("fn print(x: int) -> int { x } print(1);"), "");
     }

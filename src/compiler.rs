@@ -435,6 +435,11 @@ impl<'a> Compiler<'a> {
                 }
                 self.chunk.emit(Op::Unit, pos);
             }
+            ExprKind::WhileLet {
+                pattern,
+                value,
+                body,
+            } => self.while_let(pattern, value, body, pos),
             ExprKind::For {
                 var, iter, body, ..
             } => self.for_loop(var, iter, body, pos),
@@ -499,6 +504,40 @@ impl<'a> Compiler<'a> {
         self.chunk.patch_jump(to_end);
         self.chunk.emit(Op::DropLocals(1), pos);
         self.locals.pop();
+    }
+
+    // Keeps the value in a local without a name on each pass, as `if let`
+    // does. `break` and `continue` drop it along with the names of the
+    // pattern, as the loop starts below it.
+    fn while_let(&mut self, pattern: &Pattern, value: &Expr, body: &Block, pos: Pos) {
+        let start = self.chunk.code.len();
+        let outer = self.locals.len();
+        self.expr(value);
+        self.chunk.emit(Op::DefineLocal, value.pos);
+        let slot = self.locals.len();
+        self.locals.push(String::new());
+        let to_exit = self.pattern(slot, pattern);
+        self.loops.push(Loop {
+            start,
+            temps: self.temps,
+            locals: outer,
+            breaks: Vec::new(),
+        });
+        self.block(body, pos);
+        self.chunk.emit(Op::Pop, pos);
+        self.chunk
+            .emit(Op::DropLocals(self.locals.len() - outer), pos);
+        self.chunk.emit(Op::Jump(start), pos);
+        let innermost = self.loops.pop().expect("pushed above");
+        self.locals.truncate(outer);
+        for jump in to_exit {
+            self.chunk.patch_jump(jump);
+        }
+        self.chunk.emit(Op::DropLocals(1), pos);
+        for jump in innermost.breaks {
+            self.chunk.patch_jump(jump);
+        }
+        self.chunk.emit(Op::Unit, pos);
     }
 
     // Keeps the value in a local without a name, then tries the arms in
@@ -1031,6 +1070,34 @@ mod tests {
                 Op::Pop,
                 Op::Unit,
                 Op::Jump(7),
+                Op::Unit
+            ]
+        );
+    }
+
+    #[test]
+    fn while_let_drops_the_value_on_each_pass() {
+        assert_eq!(
+            code("while let n = 1 { if n > 0 { break; } }"),
+            [
+                Op::Int(1),
+                Op::DefineLocal,
+                Op::GetLocal(0),
+                Op::DefineLocal,
+                Op::GetLocal(1),
+                Op::Int(0),
+                Op::Binary(BinaryOp::Gt),
+                Op::JumpIfFalse(13),
+                Op::DropLocals(2),
+                Op::Jump(18),
+                Op::Pop,
+                Op::Unit,
+                Op::Jump(14),
+                Op::Unit,
+                Op::Pop,
+                Op::DropLocals(2),
+                Op::Jump(0),
+                Op::DropLocals(1),
                 Op::Unit
             ]
         );

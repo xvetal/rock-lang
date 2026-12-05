@@ -185,6 +185,7 @@ impl Parser {
                                     | ExprKind::If { .. }
                                     | ExprKind::IfLet { .. }
                                     | ExprKind::While { .. }
+                                    | ExprKind::WhileLet { .. }
                                     | ExprKind::For { .. }
                                     | ExprKind::Match { .. }
                             ) =>
@@ -801,14 +802,7 @@ impl Parser {
     }
 
     fn if_expr(&mut self, pos: Pos) -> Result<Expr, ParseError> {
-        let pattern = if self.peek() == &Token::Let {
-            self.advance();
-            let pattern = self.pattern()?;
-            self.expect(Token::Eq, "'='")?;
-            Some(pattern)
-        } else {
-            None
-        };
+        let pattern = self.let_pattern()?;
         let cond = self.with_struct_literals(false, Self::expr)?;
         self.expect(Token::LBrace, "'{'")?;
         let then_branch = self.block()?;
@@ -847,13 +841,32 @@ impl Parser {
     }
 
     fn while_expr(&mut self, pos: Pos) -> Result<Expr, ParseError> {
+        let pattern = self.let_pattern()?;
         let cond = self.with_struct_literals(false, Self::expr)?;
         let body = self.loop_body()?;
-        Ok(ExprKind::While {
-            cond: Box::new(cond),
-            body,
+        let kind = match pattern {
+            Some(pattern) => ExprKind::WhileLet {
+                pattern,
+                value: Box::new(cond),
+                body,
+            },
+            None => ExprKind::While {
+                cond: Box::new(cond),
+                body,
+            },
+        };
+        Ok(kind.at(pos))
+    }
+
+    // `let pattern =` after `if` or `while`, if it is there.
+    fn let_pattern(&mut self) -> Result<Option<Pattern>, ParseError> {
+        if self.peek() != &Token::Let {
+            return Ok(None);
         }
-        .at(pos))
+        self.advance();
+        let pattern = self.pattern()?;
+        self.expect(Token::Eq, "'='")?;
+        Ok(Some(pattern))
     }
 
     fn for_expr(&mut self, pos: Pos) -> Result<Expr, ParseError> {
@@ -893,6 +906,7 @@ impl Parser {
                     | ExprKind::If { .. }
                     | ExprKind::IfLet { .. }
                     | ExprKind::While { .. }
+                    | ExprKind::WhileLet { .. }
                     | ExprKind::For { .. }
                     | ExprKind::Match { .. }
             );
@@ -1261,6 +1275,15 @@ mod tests {
             }
             ExprKind::While { cond, body } => {
                 strip(cond);
+                strip_block(body);
+            }
+            ExprKind::WhileLet {
+                pattern,
+                value,
+                body,
+            } => {
+                strip_pattern(pattern);
+                strip(value);
                 strip_block(body);
             }
             ExprKind::For {
@@ -2122,6 +2145,27 @@ mod tests {
             ))
         );
         assert_eq!(parse("if let S::C(r) = s { r } 1"), Ok(int(1)));
+    }
+
+    #[test]
+    fn while_let() {
+        assert_eq!(parse("while let 0 | 1 = n { break; } 1"), Ok(int(1)));
+        let ExprKind::Block(body) = block(vec![Stmt::Expr(brk())], None).kind else {
+            unreachable!();
+        };
+        let or = PatternKind::Or(vec![
+            pattern(PatternKind::Int(0)),
+            pattern(PatternKind::Int(1)),
+        ]);
+        assert_eq!(
+            parse("while let 0 | 1 = n { break; }"),
+            Ok(ExprKind::WhileLet {
+                pattern: pattern(or),
+                value: Box::new(var("n")),
+                body,
+            }
+            .at(NO_POS))
+        );
     }
 
     #[test]
@@ -4018,11 +4062,15 @@ mod tests {
     }
 
     #[test]
-    fn if_let_errors() {
+    fn let_pattern_errors() {
         assert_eq!(
             errors("if let = 1 {}")[0],
             "1:8: expected pattern, found '='"
         );
         assert_eq!(errors("if let 1 {}")[0], "1:10: expected '=', found '{'");
+        assert_eq!(
+            errors("while let x = P { a: 1 } {}")[0],
+            "1:20: expected '}', found ':'"
+        );
     }
 }

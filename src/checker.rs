@@ -1128,6 +1128,21 @@ impl<'a> Checker<'a> {
                 self.diverges = diverges;
                 Type::Unit
             }
+            ExprKind::WhileLet {
+                pattern,
+                value,
+                body,
+            } => {
+                let ty = self.expr(value);
+                let diverges = self.diverges;
+                let outer = self.locals.len();
+                self.pattern(pattern, &ty);
+                let body_ty = self.block(body);
+                self.expect(&Type::Unit, &body_ty, block_value_pos(body, pos));
+                self.end_scope(outer);
+                self.diverges = diverges;
+                Type::Unit
+            }
             ExprKind::For {
                 var,
                 var_pos,
@@ -2029,6 +2044,12 @@ mod tests {
                  n
              }
              f(E::B)",
+            "enum L { C(int, [L]), N } fn sum(l: L) -> int {
+                 let mut total = 0; let mut rest = l;
+                 while let L::C(n, tail) = rest { total += n; rest = tail[0]; }
+                 total
+             }
+             sum(L::N)",
         ] {
             assert_eq!(check_program(input).errors, [], "{input}");
         }
@@ -3202,7 +3223,7 @@ mod tests {
     }
 
     #[test]
-    fn if_let_errors() {
+    fn let_pattern_errors() {
         let e = "enum E { A(int), B } ";
         assert_eq!(error("if let 1 = \"a\" {}"), "1:8: expected str, found int");
         assert_eq!(
@@ -3217,6 +3238,14 @@ mod tests {
         assert_eq!(
             error(&format!("{e}if let E::A(x) | E::B = E::B {{ x; }}")),
             "1:39: x is not bound in every alternative"
+        );
+        assert_eq!(
+            error(&format!("{e}while let E::A(x) = E::B {{ x }}")),
+            "1:49: expected (), found int"
+        );
+        assert_eq!(
+            error(&format!("{e}while let E::A(x) = E::B {{ x; }} x")),
+            "1:54: undefined variable: x"
         );
     }
 }
