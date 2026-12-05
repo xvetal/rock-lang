@@ -1442,6 +1442,34 @@ mod tests {
     }
 
     #[test]
+    fn if_let() {
+        assert_eq!(
+            output(
+                r#"enum Shape { Circle(int), Rect(int, int), Empty }
+                 enum Opt { Some(Shape), None }
+                 fn area(o: Opt) -> int {
+                     if let Opt::Some(Shape::Rect(w, h)) = o {
+                         w * h
+                     } else if let Opt::Some(Shape::Circle(r) | Shape::Rect(r, _)) = o {
+                         3 * r * r
+                     } else {
+                         0
+                     }
+                 }
+                 print(area(Opt::Some(Shape::Rect(2, 3))));
+                 print(area(Opt::Some(Shape::Circle(1))) + area(Opt::None));
+                 let mut n = 0;
+                 for s in [Shape::Empty, Shape::Circle(4), Shape::Rect(1, 1), Shape::Circle(5)] {
+                     if let Shape::Empty | Shape::Rect(_, _) = s { continue; }
+                     if let Shape::Circle(r) = s { n += r; }
+                 }
+                 print(n);"#
+            ),
+            "6\n3\n9\n"
+        );
+    }
+
+    #[test]
     fn functions_shadow_print() {
         assert_eq!(output("fn print(x: int) -> int { x } print(1);"), "");
     }

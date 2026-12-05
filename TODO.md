@@ -23,7 +23,7 @@
 - [ ] Nested `fn` and `struct` declarations, visible in their whole block
 
 ## Enums
-- [ ] `if let`
+- [ ] `while let`, and a warning for an `if let` pattern that matches every value
 - [ ] Ranges in patterns, such as `1..=5`, and naming a matched value, as in `c @ Shape::Circle(_)`
 - [ ] Variants with named fields, such as `Rect { w: int, h: int }`
 - [ ] Generic `Option<T>` and `Result<T, E>`

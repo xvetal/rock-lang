@@ -86,6 +86,14 @@ pub enum ExprKind {
         then_branch: Block,
         else_branch: Option<Box<Expr>>,
     },
+    // `if let pattern = value { ... } else ...`, whose first branch runs
+    // when the value matches the pattern.
+    IfLet {
+        pattern: Pattern,
+        value: Box<Expr>,
+        then_branch: Block,
+        else_branch: Option<Box<Expr>>,
+    },
     While {
         cond: Box<Expr>,
         body: Block,
@@ -149,6 +157,16 @@ impl Expr {
                 else_branch,
             } => {
                 cond.mentions(name)
+                    || then_branch.mentions(name)
+                    || else_branch.as_ref().is_some_and(|e| e.mentions(name))
+            }
+            ExprKind::IfLet {
+                value,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                value.mentions(name)
                     || then_branch.mentions(name)
                     || else_branch.as_ref().is_some_and(|e| e.mentions(name))
             }

@@ -183,6 +183,7 @@ impl Parser {
                                 value.kind,
                                 ExprKind::Block(_)
                                     | ExprKind::If { .. }
+                                    | ExprKind::IfLet { .. }
                                     | ExprKind::While { .. }
                                     | ExprKind::For { .. }
                                     | ExprKind::Match { .. }
@@ -800,6 +801,14 @@ impl Parser {
     }
 
     fn if_expr(&mut self, pos: Pos) -> Result<Expr, ParseError> {
+        let pattern = if self.peek() == &Token::Let {
+            self.advance();
+            let pattern = self.pattern()?;
+            self.expect(Token::Eq, "'='")?;
+            Some(pattern)
+        } else {
+            None
+        };
         let cond = self.with_struct_literals(false, Self::expr)?;
         self.expect(Token::LBrace, "'{'")?;
         let then_branch = self.block()?;
@@ -821,12 +830,20 @@ impl Parser {
         } else {
             None
         };
-        Ok(ExprKind::If {
-            cond: Box::new(cond),
-            then_branch,
-            else_branch,
-        }
-        .at(pos))
+        let kind = match pattern {
+            Some(pattern) => ExprKind::IfLet {
+                pattern,
+                value: Box::new(cond),
+                then_branch,
+                else_branch,
+            },
+            None => ExprKind::If {
+                cond: Box::new(cond),
+                then_branch,
+                else_branch,
+            },
+        };
+        Ok(kind.at(pos))
     }
 
     fn while_expr(&mut self, pos: Pos) -> Result<Expr, ParseError> {
@@ -874,6 +891,7 @@ impl Parser {
                 body.kind,
                 ExprKind::Block(_)
                     | ExprKind::If { .. }
+                    | ExprKind::IfLet { .. }
                     | ExprKind::While { .. }
                     | ExprKind::For { .. }
                     | ExprKind::Match { .. }
@@ -1227,6 +1245,17 @@ mod tests {
                 else_branch,
             } => {
                 strip(cond);
+                strip_block(then_branch);
+                else_branch.iter_mut().for_each(|e| strip(e));
+            }
+            ExprKind::IfLet {
+                pattern,
+                value,
+                then_branch,
+                else_branch,
+            } => {
+                strip_pattern(pattern);
+                strip(value);
                 strip_block(then_branch);
                 else_branch.iter_mut().for_each(|e| strip(e));
             }
@@ -2063,6 +2092,36 @@ mod tests {
                 ))
             ))
         );
+    }
+
+    #[test]
+    fn if_let() {
+        let circle = PatternKind::Variant {
+            name: "S::C".to_string(),
+            fields: vec![pattern(PatternKind::Bind("r".to_string()))],
+        };
+        let ExprKind::Block(then_branch) = block(vec![], Some(var("r"))).kind else {
+            unreachable!();
+        };
+        let if_let = |else_branch| ExprKind::IfLet {
+            pattern: pattern(circle.clone()),
+            value: Box::new(var("s")),
+            then_branch: then_branch.clone(),
+            else_branch,
+        };
+        assert_eq!(
+            parse("if let S::C(r) = s { r }"),
+            Ok(if_let(None).at(NO_POS))
+        );
+        assert_eq!(
+            parse("if a { 1 } else if let S::C(r) = s { r } else { 0 }"),
+            Ok(if_expr(
+                var("a"),
+                block(vec![], Some(int(1))),
+                Some(if_let(Some(Box::new(block(vec![], Some(int(0)))))).at(NO_POS))
+            ))
+        );
+        assert_eq!(parse("if let S::C(r) = s { r } 1"), Ok(int(1)));
     }
 
     #[test]
@@ -3956,5 +4015,14 @@ mod tests {
             errors("match P { x: 1 } { _ => 1 }")[0],
             "1:12: expected '=>', found ':'"
         );
+    }
+
+    #[test]
+    fn if_let_errors() {
+        assert_eq!(
+            errors("if let = 1 {}")[0],
+            "1:8: expected pattern, found '='"
+        );
+        assert_eq!(errors("if let 1 {}")[0], "1:10: expected '=', found '{'");
     }
 }

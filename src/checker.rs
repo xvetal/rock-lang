@@ -1103,20 +1103,21 @@ impl<'a> Checker<'a> {
                 self.expect(&Type::Bool, &found, value_pos(cond));
                 let diverges = self.diverges;
                 let then_ty = self.block(then_branch);
-                match else_branch {
-                    Some(else_branch) => {
-                        let then_diverges = self.diverges;
-                        self.diverges = diverges;
-                        let else_ty = self.expr(else_branch);
-                        self.diverges = then_diverges && self.diverges;
-                        self.join(then_ty, else_ty, value_pos(else_branch))
-                    }
-                    None => {
-                        self.expect(&Type::Unit, &then_ty, block_value_pos(then_branch, pos));
-                        self.diverges = diverges;
-                        Type::Unit
-                    }
-                }
+                self.else_branch(then_branch, then_ty, else_branch.as_deref(), diverges, pos)
+            }
+            ExprKind::IfLet {
+                pattern,
+                value,
+                then_branch,
+                else_branch,
+            } => {
+                let ty = self.expr(value);
+                let diverges = self.diverges;
+                let outer = self.locals.len();
+                self.pattern(pattern, &ty);
+                let then_ty = self.block(then_branch);
+                self.end_scope(outer);
+                self.else_branch(then_branch, then_ty, else_branch.as_deref(), diverges, pos)
             }
             ExprKind::While { cond, body } => {
                 let found = self.expr(cond);
@@ -1157,6 +1158,33 @@ impl<'a> Checker<'a> {
             ExprKind::Break | ExprKind::Continue => {
                 self.diverges = true;
                 Type::Never
+            }
+        }
+    }
+
+    // Checks what follows the first branch of `if` or `if let`, given the
+    // type of that branch, and gives the type of the whole. `diverges` tells
+    // whether the code before the branches never finishes.
+    fn else_branch(
+        &mut self,
+        then_branch: &Block,
+        then_ty: Type,
+        else_branch: Option<&Expr>,
+        diverges: bool,
+        pos: Pos,
+    ) -> Type {
+        match else_branch {
+            Some(else_branch) => {
+                let then_diverges = self.diverges;
+                self.diverges = diverges;
+                let else_ty = self.expr(else_branch);
+                self.diverges = then_diverges && self.diverges;
+                self.join(then_ty, else_ty, value_pos(else_branch))
+            }
+            None => {
+                self.expect(&Type::Unit, &then_ty, block_value_pos(then_branch, pos));
+                self.diverges = diverges;
+                Type::Unit
             }
         }
     }
@@ -1995,6 +2023,12 @@ mod tests {
                  }
              }
              let n = 2; match n { 0 | 1 => 1, m if m > n => m, _ => 0 } + f(O::N)",
+            "enum E { A(int), B } fn f(e: E) -> int {
+                 let n = if let E::A(n) = e { n } else if let E::B = e { return 0 } else { 2 };
+                 if let E::A(1 | 2) | E::B = e { print(n); }
+                 n
+             }
+             f(E::B)",
         ] {
             assert_eq!(check_program(input).errors, [], "{input}");
         }
@@ -3164,6 +3198,25 @@ mod tests {
         assert_eq!(
             error("enum E { A(int) } match E::A(1) { E::A(\"a\" | 1) => 1, _ => 2 }"),
             "1:40: expected int, found str"
+        );
+    }
+
+    #[test]
+    fn if_let_errors() {
+        let e = "enum E { A(int), B } ";
+        assert_eq!(error("if let 1 = \"a\" {}"), "1:8: expected str, found int");
+        assert_eq!(
+            error(&format!("{e}if let E::A(x) = E::B {{ x }}")),
+            "1:46: expected (), found int"
+        );
+        // The names of the pattern are bound only in the first branch.
+        assert_eq!(
+            error(&format!("{e}if let E::A(x) = E::B {{ x; }} else {{ x; }}")),
+            "1:58: undefined variable: x"
+        );
+        assert_eq!(
+            error(&format!("{e}if let E::A(x) | E::B = E::B {{ x; }}")),
+            "1:39: x is not bound in every alternative"
         );
     }
 }

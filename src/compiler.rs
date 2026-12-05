@@ -406,14 +406,15 @@ impl<'a> Compiler<'a> {
                 self.block(then_branch, pos);
                 let to_end = self.chunk.emit(Op::Jump(0), pos);
                 self.chunk.patch_jump(to_else);
-                match else_branch {
-                    Some(else_branch) => self.expr(else_branch),
-                    None => {
-                        self.chunk.emit(Op::Unit, pos);
-                    }
-                }
+                self.else_branch(else_branch.as_deref(), pos);
                 self.chunk.patch_jump(to_end);
             }
+            ExprKind::IfLet {
+                pattern,
+                value,
+                then_branch,
+                else_branch,
+            } => self.if_let(pattern, value, then_branch, else_branch.as_deref(), pos),
             ExprKind::While { cond, body } => {
                 let start = self.chunk.code.len();
                 self.expr(cond);
@@ -457,6 +458,47 @@ impl<'a> Compiler<'a> {
                 self.chunk.emit(Op::Return, pos);
             }
         }
+    }
+
+    fn else_branch(&mut self, else_branch: Option<&Expr>, pos: Pos) {
+        match else_branch {
+            Some(else_branch) => self.expr(else_branch),
+            None => {
+                self.chunk.emit(Op::Unit, pos);
+            }
+        }
+    }
+
+    // Keeps the value in a local without a name, as `match` does, and runs
+    // the first branch with the names of the pattern bound if it matches.
+    fn if_let(
+        &mut self,
+        pattern: &Pattern,
+        value: &Expr,
+        then_branch: &Block,
+        else_branch: Option<&Expr>,
+        pos: Pos,
+    ) {
+        self.expr(value);
+        self.chunk.emit(Op::DefineLocal, value.pos);
+        let slot = self.locals.len();
+        self.locals.push(String::new());
+        let outer = self.locals.len();
+        let to_else = self.pattern(slot, pattern);
+        self.block(then_branch, pos);
+        let count = self.locals.len() - outer;
+        if count > 0 {
+            self.chunk.emit(Op::DropLocals(count), pos);
+        }
+        self.locals.truncate(outer);
+        let to_end = self.chunk.emit(Op::Jump(0), pos);
+        for jump in to_else {
+            self.chunk.patch_jump(jump);
+        }
+        self.else_branch(else_branch, pos);
+        self.chunk.patch_jump(to_end);
+        self.chunk.emit(Op::DropLocals(1), pos);
+        self.locals.pop();
     }
 
     // Keeps the value in a local without a name, then tries the arms in
@@ -990,6 +1032,46 @@ mod tests {
                 Op::Unit,
                 Op::Jump(7),
                 Op::Unit
+            ]
+        );
+    }
+
+    #[test]
+    fn if_let_binds_in_first_branch() {
+        assert_eq!(
+            code("if let 1 | 2 = 3 { 4 } else { 5 }"),
+            [
+                Op::Int(3),
+                Op::DefineLocal,
+                Op::GetLocal(0),
+                Op::Int(1),
+                Op::Binary(BinaryOp::Eq),
+                Op::JumpIfFalse(7),
+                Op::Jump(11),
+                Op::GetLocal(0),
+                Op::Int(2),
+                Op::Binary(BinaryOp::Eq),
+                Op::JumpIfFalse(13),
+                Op::Int(4),
+                Op::Jump(14),
+                Op::Int(5),
+                Op::DropLocals(1)
+            ]
+        );
+        assert_eq!(
+            code("if let n = 1 { n; }"),
+            [
+                Op::Int(1),
+                Op::DefineLocal,
+                Op::GetLocal(0),
+                Op::DefineLocal,
+                Op::GetLocal(1),
+                Op::Pop,
+                Op::Unit,
+                Op::DropLocals(1),
+                Op::Jump(10),
+                Op::Unit,
+                Op::DropLocals(1)
             ]
         );
     }
