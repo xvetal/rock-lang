@@ -180,7 +180,10 @@ fn ways<'p>(pattern: &'p Pattern, path: &[usize], mut ways: Vec<Way<'p>>) -> Vec
             }
             ways
         }
-        PatternKind::Int(_) | PatternKind::Bool(_) | PatternKind::Str(_) => {
+        PatternKind::Int(_)
+        | PatternKind::Range(..)
+        | PatternKind::Bool(_)
+        | PatternKind::Str(_) => {
             for way in &mut ways {
                 way.tests.push((path.to_vec(), pattern));
             }
@@ -601,24 +604,36 @@ impl<'a> Compiler<'a> {
                 self.chunk.patch_jump(jump);
             }
             for (path, test) in &way.tests {
-                let test_ops = match &test.kind {
+                let checks = match &test.kind {
                     PatternKind::Variant { name, .. } => {
                         let (_, variant) = self.variant(name).expect(RESOLVED);
-                        vec![Op::IsVariant(variant)]
+                        vec![vec![Op::IsVariant(variant)]]
                     }
-                    PatternKind::Int(n) => vec![Op::Int(*n), Op::Binary(BinaryOp::Eq)],
-                    PatternKind::Bool(b) => vec![Op::Bool(*b), Op::Binary(BinaryOp::Eq)],
+                    PatternKind::Int(n) => vec![vec![Op::Int(*n), Op::Binary(BinaryOp::Eq)]],
+                    PatternKind::Range(least, greatest) => {
+                        let mut checks = Vec::new();
+                        if *least > i64::MIN {
+                            checks.push(vec![Op::Int(*least), Op::Binary(BinaryOp::Ge)]);
+                        }
+                        if *greatest < i64::MAX {
+                            checks.push(vec![Op::Int(*greatest), Op::Binary(BinaryOp::Le)]);
+                        }
+                        checks
+                    }
+                    PatternKind::Bool(b) => vec![vec![Op::Bool(*b), Op::Binary(BinaryOp::Eq)]],
                     PatternKind::Str(s) => {
                         let s = Op::Str(Rc::from(s.as_str()));
-                        vec![s, Op::Binary(BinaryOp::Eq)]
+                        vec![vec![s, Op::Binary(BinaryOp::Eq)]]
                     }
                     _ => unreachable!("only variants and literals are tested"),
                 };
-                self.load(slot, path, test.pos);
-                for op in test_ops {
-                    self.chunk.emit(op, test.pos);
+                for ops in checks {
+                    self.load(slot, path, test.pos);
+                    for op in ops {
+                        self.chunk.emit(op, test.pos);
+                    }
+                    to_next.push(self.chunk.emit(Op::JumpIfFalse(0), test.pos));
                 }
-                to_next.push(self.chunk.emit(Op::JumpIfFalse(0), test.pos));
             }
             for name in &names {
                 // Of two variables with the same name, only the later one
@@ -655,16 +670,22 @@ impl<'a> Compiler<'a> {
     // These locals have no name, so no program can reach them. The increment
     // comes before the condition and is skipped on entry, so `continue` jumps
     // back to it, as in `while`. It runs only after `counter < end`, so it
-    // cannot overflow.
+    // cannot overflow. With `..=` the condition is `counter <= end`, so the
+    // increment also checks `counter < end` first, in case `end` is the
+    // greatest int.
     fn for_loop(&mut self, var: &str, iter: &Iterable, body: &Block, pos: Pos) {
         let outer = self.locals.len();
-        let array = match iter {
-            Iterable::Range { start, end } => {
+        let (array, inclusive) = match iter {
+            Iterable::Range {
+                start,
+                end,
+                inclusive,
+            } => {
                 self.expr(start);
                 self.define_hidden(start.pos);
                 self.expr(end);
                 self.define_hidden(end.pos);
-                None
+                (None, *inclusive)
             }
             Iterable::Array(array) => {
                 self.expr(array);
@@ -674,12 +695,18 @@ impl<'a> Compiler<'a> {
                 self.chunk.emit(Op::GetLocal(outer), pos);
                 self.chunk.emit(Op::Len, pos);
                 self.define_hidden(pos);
-                Some(outer)
+                (Some(outer), false)
             }
         };
         let counter = self.locals.len() - 2;
         let to_cond = self.chunk.emit(Op::Jump(0), pos);
         let next = self.chunk.code.len();
+        let to_last = inclusive.then(|| {
+            self.chunk.emit(Op::GetLocal(counter), pos);
+            self.chunk.emit(Op::GetLocal(counter + 1), pos);
+            self.chunk.emit(Op::Binary(BinaryOp::Lt), pos);
+            self.chunk.emit(Op::JumpIfFalse(0), pos)
+        });
         self.chunk.emit(Op::GetLocal(counter), pos);
         self.chunk.emit(Op::Int(1), pos);
         self.chunk.emit(Op::Binary(BinaryOp::Add), pos);
@@ -687,7 +714,12 @@ impl<'a> Compiler<'a> {
         self.chunk.patch_jump(to_cond);
         self.chunk.emit(Op::GetLocal(counter), pos);
         self.chunk.emit(Op::GetLocal(counter + 1), pos);
-        self.chunk.emit(Op::Binary(BinaryOp::Lt), pos);
+        let compare = if inclusive {
+            BinaryOp::Le
+        } else {
+            BinaryOp::Lt
+        };
+        self.chunk.emit(Op::Binary(compare), pos);
         let to_exit = self.chunk.emit(Op::JumpIfFalse(0), pos);
         self.loops.push(Loop {
             start: next,
@@ -714,6 +746,9 @@ impl<'a> Compiler<'a> {
         self.chunk.emit(Op::Jump(next), pos);
         let innermost = self.loops.pop().expect("pushed above");
         self.chunk.patch_jump(to_exit);
+        if let Some(jump) = to_last {
+            self.chunk.patch_jump(jump);
+        }
         for jump in innermost.breaks {
             self.chunk.patch_jump(jump);
         }
@@ -1333,6 +1368,40 @@ mod tests {
     }
 
     #[test]
+    fn inclusive_for_checks_end_before_increment() {
+        assert_eq!(
+            code("for _ in 0..=3 {}"),
+            [
+                Op::Int(0),
+                Op::DefineLocal,
+                Op::Int(3),
+                Op::DefineLocal,
+                Op::Jump(13),
+                Op::GetLocal(0),
+                Op::GetLocal(1),
+                Op::Binary(Lt),
+                Op::JumpIfFalse(23),
+                Op::GetLocal(0),
+                Op::Int(1),
+                Op::Binary(Add),
+                Op::SetLocal(0),
+                Op::GetLocal(0),
+                Op::GetLocal(1),
+                Op::Binary(BinaryOp::Le),
+                Op::JumpIfFalse(23),
+                Op::GetLocal(0),
+                Op::DefineLocal,
+                Op::Unit,
+                Op::Pop,
+                Op::DropLocals(1),
+                Op::Jump(5),
+                Op::DropLocals(2),
+                Op::Unit,
+            ]
+        );
+    }
+
+    #[test]
     fn continue_in_for_jumps_to_increment() {
         assert_eq!(
             code("for _ in 0..3 { continue; }"),
@@ -1749,6 +1818,35 @@ mod tests {
                 Op::Jump(24),
                 Op::DropLocals(1),
                 Op::Int(0),
+                Op::DropLocals(1)
+            ]
+        );
+    }
+
+    #[test]
+    fn range_pattern_checks_only_finite_bounds() {
+        assert_eq!(
+            code("match 1 { 1..=5 => 1, ..0 => 2, _ => 3 }"),
+            [
+                Op::Int(1),
+                Op::DefineLocal,
+                Op::GetLocal(0),
+                Op::Int(1),
+                Op::Binary(BinaryOp::Ge),
+                Op::JumpIfFalse(12),
+                Op::GetLocal(0),
+                Op::Int(5),
+                Op::Binary(BinaryOp::Le),
+                Op::JumpIfFalse(12),
+                Op::Int(1),
+                Op::Jump(19),
+                Op::GetLocal(0),
+                Op::Int(-1),
+                Op::Binary(BinaryOp::Le),
+                Op::JumpIfFalse(18),
+                Op::Int(2),
+                Op::Jump(19),
+                Op::Int(3),
                 Op::DropLocals(1)
             ]
         );

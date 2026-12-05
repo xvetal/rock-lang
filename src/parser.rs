@@ -24,6 +24,7 @@ pub enum ParseErrorKind {
     Expected { what: &'static str, found: Token },
     Unexpected(Token),
     IntegerTooLarge,
+    EmptyRange,
     NestedFn,
     NestedStruct,
     NestedEnum,
@@ -56,6 +57,7 @@ impl fmt::Display for ParseErrorKind {
             }
             ParseErrorKind::Unexpected(token) => write!(f, "unexpected '{token}'"),
             ParseErrorKind::IntegerTooLarge => write!(f, "integer literal is too large"),
+            ParseErrorKind::EmptyRange => write!(f, "range pattern matches no value"),
             ParseErrorKind::NestedFn => {
                 write!(f, "functions can only be declared at the top level")
             }
@@ -958,30 +960,11 @@ impl Parser {
     // A pattern with `|` only inside the fields of a variant.
     fn alternative(&mut self) -> Result<Pattern, ParseError> {
         let pos = self.peek_pos();
+        if let Token::Int(_) | Token::Minus | Token::DotDot | Token::DotDotEq = self.peek() {
+            let kind = self.int_pattern()?;
+            return Ok(Pattern { kind, pos });
+        }
         let kind = match self.advance() {
-            Token::Int(n) => {
-                let value =
-                    i64::try_from(n).map_err(|_| ParseErrorKind::IntegerTooLarge.at(pos))?;
-                PatternKind::Int(value)
-            }
-            Token::Minus => {
-                let int_pos = self.peek_pos();
-                match self.advance() {
-                    Token::Int(n) => {
-                        let value = 0i64
-                            .checked_sub_unsigned(n)
-                            .ok_or(ParseErrorKind::IntegerTooLarge.at(int_pos))?;
-                        PatternKind::Int(value)
-                    }
-                    other => {
-                        return Err(ParseErrorKind::Expected {
-                            what: "integer after '-'",
-                            found: other,
-                        }
-                        .at(int_pos));
-                    }
-                }
-            }
             Token::Str(s) => PatternKind::Str(s),
             Token::True => PatternKind::Bool(true),
             Token::False => PatternKind::Bool(false),
@@ -1011,11 +994,74 @@ impl Parser {
         Ok(Pattern { kind, pos })
     }
 
+    // An int, or a range of them: `a..=b`, `a..b`, `a..`, `..=b` or `..b`.
+    fn int_pattern(&mut self) -> Result<PatternKind, ParseError> {
+        let pos = self.peek_pos();
+        let start = match self.peek() {
+            Token::DotDot | Token::DotDotEq => None,
+            _ => Some(self.pattern_int()?),
+        };
+        let inclusive = match self.peek() {
+            Token::DotDot => false,
+            Token::DotDotEq => true,
+            _ => {
+                return Ok(PatternKind::Int(
+                    start.expect("a pattern without '..' has a start"),
+                ));
+            }
+        };
+        self.advance();
+        let end = match self.peek() {
+            Token::Int(_) | Token::Minus => Some(self.pattern_int()?),
+            _ if start.is_some() && !inclusive => None,
+            _ => {
+                let end_pos = self.peek_pos();
+                return Err(ParseErrorKind::Expected {
+                    what: "end of range",
+                    found: self.advance(),
+                }
+                .at(end_pos));
+            }
+        };
+        let least = start.unwrap_or(i64::MIN);
+        let greatest = match end {
+            Some(end) if inclusive => Some(end),
+            Some(end) => end.checked_sub(1),
+            None => Some(i64::MAX),
+        };
+        match greatest {
+            Some(greatest) if least <= greatest => Ok(PatternKind::Range(least, greatest)),
+            _ => Err(ParseErrorKind::EmptyRange.at(pos)),
+        }
+    }
+
+    // An int in a pattern, with an optional `-` before it.
+    fn pattern_int(&mut self) -> Result<i64, ParseError> {
+        let negative = self.peek() == &Token::Minus;
+        if negative {
+            self.advance();
+        }
+        let pos = self.peek_pos();
+        match self.advance() {
+            Token::Int(n) if negative => 0i64
+                .checked_sub_unsigned(n)
+                .ok_or(ParseErrorKind::IntegerTooLarge.at(pos)),
+            Token::Int(n) => i64::try_from(n).map_err(|_| ParseErrorKind::IntegerTooLarge.at(pos)),
+            other => Err(ParseErrorKind::Expected {
+                what: "integer after '-'",
+                found: other,
+            }
+            .at(pos)),
+        }
+    }
+
     fn iterable(&mut self) -> Result<Iterable, ParseError> {
         let start = self.expr()?;
-        if self.peek() != &Token::DotDot {
-            return Ok(Iterable::Array(Box::new(start)));
-        }
+        let inclusive = match self.peek() {
+            Token::DotDot => false,
+            Token::DotDotEq => true,
+            _ => return Ok(Iterable::Array(Box::new(start))),
+        };
         self.advance();
         // In `for i in 0.. {}` the body would otherwise be taken for the end.
         if self.peek() == &Token::LBrace {
@@ -1029,6 +1075,7 @@ impl Parser {
         Ok(Iterable::Range {
             start: Box::new(start),
             end: Box::new(end),
+            inclusive,
         })
     }
 
@@ -1294,7 +1341,7 @@ mod tests {
             } => {
                 *var_pos = NO_POS;
                 match iter {
-                    Iterable::Range { start, end } => {
+                    Iterable::Range { start, end, .. } => {
                         strip(start);
                         strip(end);
                     }
@@ -1575,6 +1622,7 @@ mod tests {
         let iter = Iterable::Range {
             start: Box::new(start),
             end: Box::new(end),
+            inclusive: false,
         };
         for_node(var, iter, body)
     }
@@ -2350,6 +2398,19 @@ mod tests {
     }
 
     #[test]
+    fn inclusive_for_loop() {
+        let mut expected = for_expr("i", int(0), var("n"), block(vec![], None));
+        if let ExprKind::For {
+            iter: Iterable::Range { inclusive, .. },
+            ..
+        } = &mut expected.kind
+        {
+            *inclusive = true;
+        }
+        assert_eq!(parse("for i in 0..=n {}"), Ok(expected));
+    }
+
+    #[test]
     fn for_bounds_are_expressions() {
         assert_eq!(
             parse("for i in a + 1..len(s) { continue; }"),
@@ -2712,6 +2773,33 @@ mod tests {
         assert_eq!(
             parse("match o { O::S(S::C(0)) | O::N => 0, S::R(1 | 2, h) => 1, m if m > 0 => 2 }"),
             Ok(expected)
+        );
+    }
+
+    #[test]
+    fn range_patterns() {
+        let arms = [
+            ("1..=5", PatternKind::Range(1, 5)),
+            ("1..5", PatternKind::Range(1, 4)),
+            ("-3..", PatternKind::Range(-3, i64::MAX)),
+            ("..=-1", PatternKind::Range(i64::MIN, -1)),
+            ("..0", PatternKind::Range(i64::MIN, -1)),
+            ("5..=5", PatternKind::Range(5, 5)),
+        ];
+        for (source, kind) in arms {
+            assert_eq!(
+                parse(&format!("match x {{ {source} => 1 }}")),
+                Ok(match_expr(var("x"), vec![(kind, int(1))])),
+                "{source}"
+            );
+        }
+        let or = PatternKind::Or(vec![
+            pattern(PatternKind::Range(0, 9)),
+            pattern(PatternKind::Range(100, i64::MAX)),
+        ]);
+        assert_eq!(
+            parse("match x { 0..10 | 100.. => 1 }"),
+            Ok(match_expr(var("x"), vec![(or, int(1))]))
         );
     }
 
@@ -4071,6 +4159,38 @@ mod tests {
         assert_eq!(
             errors("while let x = P { a: 1 } {}")[0],
             "1:20: expected '}', found ':'"
+        );
+    }
+
+    #[test]
+    fn range_pattern_errors() {
+        assert_eq!(
+            errors("match x { 5..=1 => 1 }")[0],
+            "1:11: range pattern matches no value"
+        );
+        assert_eq!(
+            errors("match x { 5..5 => 1 }")[0],
+            "1:11: range pattern matches no value"
+        );
+        assert_eq!(
+            errors("match x { .. => 1 }")[0],
+            "1:14: expected end of range, found '=>'"
+        );
+        assert_eq!(
+            errors("match x { 1..= => 1 }")[0],
+            "1:16: expected end of range, found '=>'"
+        );
+        assert_eq!(
+            errors("match x { 1..=n => 1 }")[0],
+            "1:15: expected end of range, found 'n'"
+        );
+        assert_eq!(
+            errors("match x { 1..-y => 1 }")[0],
+            "1:15: expected integer after '-', found 'y'"
+        );
+        assert_eq!(
+            errors("match x { 1..9223372036854775808 => 1 }")[0],
+            "1:14: integer literal is too large"
         );
     }
 }

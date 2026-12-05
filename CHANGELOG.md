@@ -8,9 +8,11 @@
 - Guards: `n if n > 0 => n` takes the arm only when the condition is true; arms with a guard do not count when `match` is checked to cover every value
 - `if let`: `if let Opt::Some(Shape::Circle(r)) = o { r } else { 0 }` runs the first branch when the value matches the pattern, with its names bound only there; `else if let` chains such tests
 - `while let`: `while let List::Cons(n, tail) = rest { ... }` runs the body as long as the value matches the pattern
+- Inclusive ranges in `for`: `for i in 1..=n` includes `n`, and `for i in 0..=9223372036854775807` stops without overflow
+- Range patterns `1..=5`, `1..5`, `10..`, `..=-1` and `..0`, as in `10..=99 => "two digits"`; a range that matches no value, such as `5..=1`, is an error
 
 ### Changed
-- `match is not exhaustive` shows the values that no arm matches as patterns, such as `E::B(_)` or `Opt::Some(Shape::Empty)`, at most three of them
+- `match is not exhaustive` shows the values that no arm matches as patterns, such as `E::B(_)` or `Opt::Some(Shape::Empty)`, at most three of them; for ints it shows the ranges that are left out, as in `..=0, 2..`
 
 ## [0.18.0] - 2026-12-05
 

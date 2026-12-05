@@ -1269,7 +1269,7 @@ impl<'a> Checker<'a> {
                 return self.variant_pattern(name, fields, ty, pos);
             }
             PatternKind::Or(alternatives) => return self.alternatives(alternatives, ty),
-            PatternKind::Int(_) => Type::Int,
+            PatternKind::Int(_) | PatternKind::Range(..) => Type::Int,
             PatternKind::Bool(_) => Type::Bool,
             PatternKind::Str(_) => Type::Str,
         };
@@ -1277,7 +1277,8 @@ impl<'a> Checker<'a> {
         match &pattern.kind {
             _ if ty != &found => Pat::NOTHING,
             PatternKind::Bool(b) => Pat::Case(usize::from(*b), Vec::new()),
-            PatternKind::Int(n) => Pat::Literal(n.to_string()),
+            PatternKind::Int(n) => Pat::Range(*n, *n),
+            PatternKind::Range(least, greatest) => Pat::Range(*least, *greatest),
             PatternKind::Str(s) => Pat::Literal(format!("{s:?}")),
             _ => unreachable!("only literals have a type of their own"),
         }
@@ -1844,7 +1845,7 @@ impl<'a> Checker<'a> {
     // The type of the loop variable.
     fn iterable(&mut self, iter: &Iterable) -> Type {
         let array = match iter {
-            Iterable::Range { start, end } => {
+            Iterable::Range { start, end, .. } => {
                 for bound in [start, end] {
                     let found = self.expr(bound);
                     self.expect(&Type::Int, &found, value_pos(bound));
@@ -2205,6 +2206,23 @@ mod tests {
             ),
             ["1:58: unreachable pattern", "1:78: unreachable pattern"]
         );
+    }
+
+    #[test]
+    fn range_match_warnings() {
+        assert_eq!(
+            warnings("match 1 { 0..=9 => 1, 5 => 2, _ => 3 };"),
+            ["1:23: unreachable pattern"]
+        );
+        assert_eq!(
+            warnings("match 1 { ..0 => 1, 0.. => 2, _ => 3 };"),
+            ["1:31: unreachable pattern"]
+        );
+        assert_eq!(
+            warnings("match 1 { 0..=5 | 2 | 6 => 1, _ => 2 };"),
+            ["1:19: unreachable pattern"]
+        );
+        assert!(warnings("match 1 { 0..=5 => 1, 3..=9 => 2, _ => 3 };").is_empty());
     }
 
     #[test]
@@ -3132,7 +3150,7 @@ mod tests {
             "1:1: match is not exhaustive: false is not covered"
         );
         assert_eq!(
-            error("match 1 { 1 => 1 }"),
+            error("match \"a\" { \"a\" => 1 }"),
             "1:1: match is not exhaustive: add a _ arm"
         );
         assert_eq!(
@@ -3184,7 +3202,7 @@ mod tests {
             error(&format!(
                 "{e}match O::N {{ O::S(S::C(1 | 2)) | O::N => 1 }}"
             )),
-            "1:54: match is not exhaustive: O::S(S::C(_)), O::S(S::R(_, _)), O::S(S::E) are not covered"
+            "1:54: match is not exhaustive: O::S(S::C(..=0)), O::S(S::C(3..)), O::S(S::R(_, _)) and 1 more are not covered"
         );
         assert_eq!(
             error(&format!(
@@ -3246,6 +3264,32 @@ mod tests {
         assert_eq!(
             error(&format!("{e}while let E::A(x) = E::B {{ x; }} x")),
             "1:54: undefined variable: x"
+        );
+    }
+
+    #[test]
+    fn range_match_errors() {
+        assert_eq!(
+            error("match \"a\" { 1..2 => 1, _ => 2 }"),
+            "1:13: expected str, found int"
+        );
+        assert_eq!(
+            error("match 1 { 1 => 1 }"),
+            "1:1: match is not exhaustive: ..=0, 2.. are not covered"
+        );
+        assert_eq!(
+            error("match 1 { 0..=5 => 1, 3..=10 => 2, 12 => 3 }"),
+            "1:1: match is not exhaustive: ..=-1, 11, 13.. are not covered"
+        );
+        assert_eq!(
+            error("match 1 { ..=0 => 1 }"),
+            "1:1: match is not exhaustive: 1.. is not covered"
+        );
+        assert_eq!(
+            error(
+                "enum E { P(int, bool) } match E::P(1, true) { E::P(0.., true) => 1, E::P(_, false) => 2 }"
+            ),
+            "1:25: match is not exhaustive: E::P(..=-1, true) is not covered"
         );
     }
 }

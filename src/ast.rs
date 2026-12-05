@@ -181,7 +181,9 @@ impl Expr {
             ExprKind::WhileLet { value, body, .. } => value.mentions(name) || body.mentions(name),
             ExprKind::For { iter, body, .. } => {
                 let iter = match iter {
-                    Iterable::Range { start, end } => start.mentions(name) || end.mentions(name),
+                    Iterable::Range { start, end, .. } => {
+                        start.mentions(name) || end.mentions(name)
+                    }
                     Iterable::Array(array) => array.mentions(name),
                 };
                 iter || body.mentions(name)
@@ -218,6 +220,9 @@ pub enum PatternKind {
     // A name, which matches anything and holds the value in a variable.
     Bind(String),
     Int(i64),
+    // `a..=b`, `a..b`, `a..`, `..=b` or `..b`, by the least and the greatest
+    // of the ints that it matches.
+    Range(i64, i64),
     Bool(bool),
     Str(String),
     // `Shape::Rect(w, _)`, with the qualified name of the variant.
@@ -229,7 +234,12 @@ pub enum PatternKind {
 // What stands after `in` in `for x in ...`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Iterable {
-    Range { start: Box<Expr>, end: Box<Expr> },
+    // `start..end`, or `start..=end` with `inclusive`.
+    Range {
+        start: Box<Expr>,
+        end: Box<Expr>,
+        inclusive: bool,
+    },
     Array(Box<Expr>),
 }
 

@@ -860,6 +860,14 @@ mod tests {
     }
 
     #[test]
+    fn inclusive_for_does_not_overflow_at_the_end() {
+        assert_eq!(
+            output("let max = 9223372036854775807; for i in max - 1..=max { print(i); }"),
+            "9223372036854775806\n9223372036854775807\n"
+        );
+    }
+
+    #[test]
     fn session_after_for() {
         assert_eq!(
             session(&[
@@ -1435,7 +1443,10 @@ mod tests {
             ]),
             [
                 Ok(Value::Unit),
-                Err("1:1: match is not exhaustive: E::A(_), E::B are not covered".to_string()),
+                Err(
+                    "1:1: match is not exhaustive: E::A(..=0), E::A(3..), E::B are not covered"
+                        .to_string()
+                ),
                 Ok(Value::Int(7))
             ]
         );
@@ -1496,6 +1507,33 @@ mod tests {
                  print(i);"#
             ),
             "6\n71\n5\n"
+        );
+    }
+
+    #[test]
+    fn ranges() {
+        assert_eq!(
+            output(
+                r#"fn size(n: int) -> str {
+                     match n {
+                         ..=-1 => "negative",
+                         0 => "zero",
+                         1..10 => "small",
+                         10..=99 | 1000.. => "big",
+                         _ => "hundreds",
+                     }
+                 }
+                 for n in [-5, 0, 9, 10, 500, 5000] { print(size(n)); }
+                 let mut s = 0;
+                 for i in 1..=10 {
+                     if i == 2 { continue; }
+                     if i == 5 { break; }
+                     s += i;
+                 }
+                 print(s);
+                 for i in 3..=2 { print(i); }"#
+            ),
+            "negative\nzero\nsmall\nbig\nhundreds\nbig\n8\n"
         );
     }
 

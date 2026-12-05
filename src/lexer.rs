@@ -59,6 +59,7 @@ pub enum Token {
     RBracket,
     Dot,
     DotDot,
+    DotDotEq,
     Eof,
 }
 
@@ -122,6 +123,7 @@ impl fmt::Display for Token {
             Token::RBracket => write!(f, "]"),
             Token::Dot => write!(f, "."),
             Token::DotDot => write!(f, ".."),
+            Token::DotDotEq => write!(f, "..="),
             Token::Eof => write!(f, "end of input"),
         }
     }
@@ -207,7 +209,13 @@ pub fn tokenize(input: &str) -> Result<Vec<Located>, String> {
             '}' => Token::RBrace,
             '[' => Token::LBracket,
             ']' => Token::RBracket,
-            '.' if eat(&mut chars, &mut pos, '.') => Token::DotDot,
+            '.' if eat(&mut chars, &mut pos, '.') => {
+                if eat(&mut chars, &mut pos, '=') {
+                    Token::DotDotEq
+                } else {
+                    Token::DotDot
+                }
+            }
             '.' => Token::Dot,
             '"' => Token::Str(string(&mut chars, &mut pos, start)?),
             '0'..='9' => {
@@ -701,6 +709,22 @@ mod tests {
                 Token::DotDot,
                 ident("n"),
                 Token::RBracket,
+                Token::Eof
+            ])
+        );
+    }
+
+    #[test]
+    fn dot_dot_eq() {
+        assert_eq!(
+            tokens("0..=n ..= ..=="),
+            Ok(vec![
+                Token::Int(0),
+                Token::DotDotEq,
+                ident("n"),
+                Token::DotDotEq,
+                Token::DotDotEq,
+                Token::Eq,
                 Token::Eof
             ])
         );

@@ -11,7 +11,9 @@ pub enum Pat {
     // A variant by its index, or `false` and `true` as 0 and 1, with what
     // its fields match.
     Case(usize, Vec<Pat>),
-    // An int or a str, by its text.
+    // Ints from the first to the second.
+    Range(i64, i64),
+    // A str, by its text.
     Literal(String),
     // The alternatives of `|` with their positions. With none, it matches
     // nothing.
@@ -128,6 +130,7 @@ impl<F: Fn(&Type) -> Option<Cases>> Search<F> {
                 let found = self.witnesses(&rows, &row, &[field_types, rest].concat(), false);
                 rebuild(found, name, fields.len())
             }
+            Pat::Range(least, greatest) => self.range(&rows, *least, *greatest, tail, types),
             Pat::Literal(text) => {
                 let rows = specialize(&rows, head, 0);
                 rebuild(self.witnesses(&rows, tail, rest, false), text, 0)
@@ -178,6 +181,9 @@ impl<F: Fn(&Type) -> Option<Cases>> Search<F> {
         top: bool,
     ) -> Vec<Vec<Witness>> {
         let (ty, rest) = types.split_first().expect("a type for each column");
+        if ty == &Type::Int {
+            return self.range(rows, i64::MIN, i64::MAX, tail, types);
+        }
         let mut found = Vec::new();
         let Some(cases) = (self.cases)(ty) else {
             let mut literals = Vec::new();
@@ -220,6 +226,53 @@ impl<F: Fn(&Type) -> Option<Cases>> Search<F> {
         }
         found
     }
+
+    // The values that ints from `least` to `greatest` followed by `tail`
+    // match and `rows` do not. The ints are split where the ranges of rows
+    // start and end, so each part is either inside a range or outside it,
+    // and the rows that cover a part are searched with it as a case.
+    fn range(
+        &mut self,
+        rows: &[Vec<Pat>],
+        least: i64,
+        greatest: i64,
+        tail: &[Pat],
+        types: &[Type],
+    ) -> Vec<Vec<Witness>> {
+        let mut starts = vec![least];
+        for row in rows {
+            if let Pat::Range(a, b) = row[0] {
+                starts.push(a);
+                starts.extend(b.checked_add(1));
+            }
+        }
+        starts.retain(|&start| least <= start && start <= greatest);
+        starts.sort_unstable();
+        starts.dedup();
+        let mut found = Vec::new();
+        for (i, &start) in starts.iter().enumerate() {
+            let end = starts.get(i + 1).map_or(greatest, |next| next - 1);
+            let part = Pat::Range(start, end);
+            let rows = specialize(rows, &part, 0);
+            let witnesses = self.witnesses(&rows, tail, &types[1..], false);
+            if (start, end) == (i64::MIN, i64::MAX) {
+                found.extend(prepend(&Witness::Any, witnesses));
+            } else {
+                found.extend(rebuild(witnesses, &range_text(start, end), 0));
+            }
+        }
+        found
+    }
+}
+
+// A range of ints as a pattern would write it.
+fn range_text(least: i64, greatest: i64) -> String {
+    match (least, greatest) {
+        _ if least == greatest => least.to_string(),
+        (i64::MIN, _) => format!("..={greatest}"),
+        (_, i64::MAX) => format!("{least}.."),
+        _ => format!("{least}..={greatest}"),
+    }
 }
 
 // Splits each row that starts with `|` into a row for each alternative.
@@ -247,6 +300,7 @@ fn specialize(rows: &[Vec<Pat>], head: &Pat, arity: usize) -> Vec<Vec<Pat>> {
         let fields = match (&row[0], head) {
             (Pat::Any, _) => vec![Pat::Any; arity],
             (Pat::Case(a, fields), Pat::Case(b, _)) if a == b => fields.clone(),
+            (Pat::Range(a, b), Pat::Range(c, d)) if a <= c && d <= b => Vec::new(),
             (Pat::Literal(a), Pat::Literal(b)) if a == b => Vec::new(),
             _ => return None,
         };

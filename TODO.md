@@ -9,7 +9,6 @@
 
 ## Ranges
 - [ ] Ranges as values, such as `let r = 0..n;`, with their own type, printing and slicing with `s[r]`
-- [ ] Inclusive ranges `a..=b`
 
 ## Strings
 - [ ] Iterating over the characters of a string, once there is a `char` type
@@ -24,7 +23,7 @@
 
 ## Enums
 - [ ] A warning for an `if let` or `while let` pattern that matches every value
-- [ ] Ranges in patterns, such as `1..=5`, and naming a matched value, as in `c @ Shape::Circle(_)`
+- [ ] Naming a matched value, as in `c @ Shape::Circle(_)`
 - [ ] Variants with named fields, such as `Rect { w: int, h: int }`
 - [ ] Generic `Option<T>` and `Result<T, E>`
 
