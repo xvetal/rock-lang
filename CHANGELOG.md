@@ -7,6 +7,7 @@
 - One call cannot pass a `&mut` reference to a place together with another reference to the same place or to a part of it: `swap(&mut a[0], &mut a[1])` and `f(&mut a, &a)` are errors, while `swap(&mut p.x, &mut p.y)` is not
 - References in variables: `let r = &mut a;` and `let r: &[int] = &a;`. While `r` is still used later in its block, nothing else uses `a` if `r` is a `&mut`, and nothing changes `a` if `r` is a `&`. A borrow from an earlier line of the REPL lasts until another variable takes its name
 - Enums: `enum Shape { Circle(int), Rect(int, int), Empty }` declares variants without fields or with fields in parentheses; `Shape::Circle(2)` and `Shape::Empty` make values, which `==` compares and `print` shows as `Circle(2)` and `Empty`; `impl Shape` adds methods; a variant with fields is also a function, as in `let f = Shape::Circle;`
+- `match`: `match s { Shape::Rect(w, h) => w * h, Shape::Circle(_) => 0, other => 1 }` tries the arms in order; a pattern is a variant whose fields are names or `_`, an integer, `true` or `false`, a string, a name that takes any value or `_`; a `match` that misses a variant, `true` or `false`, or a value of another type without `_` or a name is an error, and an arm that can never match is a warning
 
 ### Changed
 - The errors `duplicate struct` and `recursive struct` are now `duplicate type` and `recursive type`, as they also apply to enums

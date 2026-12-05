@@ -96,6 +96,10 @@ pub enum ExprKind {
         iter: Iterable,
         body: Block,
     },
+    Match {
+        scrutinee: Box<Expr>,
+        arms: Vec<Arm>,
+    },
     Return(Option<Box<Expr>>),
     Break,
     Continue,
@@ -156,8 +160,37 @@ impl Expr {
                 };
                 iter || body.mentions(name)
             }
+            ExprKind::Match { scrutinee, arms } => {
+                scrutinee.mentions(name) || arms.iter().any(|arm| arm.body.mentions(name))
+            }
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Arm {
+    pub pattern: Pattern,
+    pub body: Expr,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pattern {
+    pub kind: PatternKind,
+    pub pos: Pos,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PatternKind {
+    // `_`, which matches anything.
+    Wildcard,
+    // A name, which matches anything and holds the value in a variable.
+    Bind(String),
+    Int(i64),
+    Bool(bool),
+    Str(String),
+    // `Shape::Rect(w, _)`, with the qualified name of the variant. Each field
+    // is a `Bind` or a `Wildcard`.
+    Variant { name: String, fields: Vec<Pattern> },
 }
 
 // What stands after `in` in `for x in ...`.

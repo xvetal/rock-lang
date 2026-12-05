@@ -182,10 +182,18 @@ impl<W: Write> Vm<W> {
                     self.stack.push(item.clone());
                 }
                 Op::Field(place) => {
-                    let Value::Struct(value) = self.pop() else {
-                        panic!("the checker only lets structs have fields");
+                    let field = match self.pop() {
+                        Value::Struct(value) => value.fields[place].clone(),
+                        Value::Enum(value) => value.fields[place].clone(),
+                        _ => panic!("the checker only lets structs and variants have fields"),
                     };
-                    self.stack.push(value.fields[place].clone());
+                    self.stack.push(field);
+                }
+                Op::IsVariant(variant) => {
+                    let Value::Enum(value) = self.pop() else {
+                        panic!("the checker only lets enums be matched against variants");
+                    };
+                    self.stack.push(Value::Bool(value.variant == variant));
                 }
                 Op::Slice { start, end } => {
                     let end = end.then(|| self.pop().as_int());
@@ -1341,6 +1349,50 @@ mod tests {
                 Ok(Value::Unit),
                 Err("1:6: duplicate type: E".to_string()),
                 Ok(Value::Bool(true))
+            ]
+        );
+    }
+
+    #[test]
+    fn match_expressions() {
+        assert_eq!(
+            output(
+                r#"enum Shape { Circle(int), Rect(int, int), Empty }
+                 fn area(s: Shape) -> int {
+                     match s {
+                         Shape::Circle(r) => 3 * r * r,
+                         Shape::Rect(w, h) => w * h,
+                         Shape::Empty => 0,
+                     }
+                 }
+                 let mut total = 0;
+                 for s in [Shape::Circle(2), Shape::Rect(3, 4), Shape::Empty, Shape::Circle(1)] {
+                     total += match s { Shape::Empty => break, other => area(other) };
+                 }
+                 print(total);
+                 fn name(n: int) -> str {
+                     match n { 0 => "zero", -1 => "minus one", _ => "other" }
+                 }
+                 print(name(0) + " " + name(-1) + " " + name(7));
+                 let word = "hi";
+                 match word == "hi" { true => print("yes"), false => {} }
+                 match word { "hi" => { let n = word.len(); print(n); } w => print(w) }
+                 print(1 + match total { 24 => 10, _ => 0 } * 2);"#
+            ),
+            "24\nzero minus one other\nyes\n2\n21\n"
+        );
+        assert_eq!(
+            session(&[
+                "enum E { A, B(int) }",
+                "let e = E::B(3);",
+                "match e { E::A => 0 }",
+                "match e { E::B(n) => n * 2, E::A => 0 }"
+            ]),
+            [
+                Ok(Value::Unit),
+                Ok(Value::Unit),
+                Err("1:1: match is not exhaustive: E::B is not covered".to_string()),
+                Ok(Value::Int(6))
             ]
         );
     }

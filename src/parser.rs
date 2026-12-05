@@ -1,9 +1,9 @@
 use std::fmt;
 
 use crate::ast::{
-    Access, BinaryOp, Block, EnumDecl, Expr, ExprKind, Field, FnDecl, ImplDecl, Iterable,
-    LogicalOp, Param, Program, Stmt, StructDecl, Type, UnaryOp, Variant, has_method,
-    qualified_name,
+    Access, Arm, BinaryOp, Block, EnumDecl, Expr, ExprKind, Field, FnDecl, ImplDecl, Iterable,
+    LogicalOp, Param, Pattern, PatternKind, Program, Stmt, StructDecl, Type, UnaryOp, Variant,
+    has_method, qualified_name,
 };
 use crate::lexer::{Located, Pos, Token};
 
@@ -185,6 +185,7 @@ impl Parser {
                                     | ExprKind::If { .. }
                                     | ExprKind::While { .. }
                                     | ExprKind::For { .. }
+                                    | ExprKind::Match { .. }
                             ) =>
                             {
                                 Ok(Stmt::Expr(value))
@@ -769,6 +770,7 @@ impl Parser {
             Token::If => self.if_expr(pos),
             Token::While => self.while_expr(pos),
             Token::For => self.for_expr(pos),
+            Token::Match => self.match_expr(pos),
             Token::Return if self.in_fn => self.return_expr(pos),
             Token::Return => Err(ParseErrorKind::ReturnOutsideFn.at(pos)),
             Token::SelfValue if self.in_method => Ok(ExprKind::Var("self".to_string()).at(pos)),
@@ -850,6 +852,113 @@ impl Parser {
             body,
         }
         .at(pos))
+    }
+
+    fn match_expr(&mut self, pos: Pos) -> Result<Expr, ParseError> {
+        let scrutinee = self.with_struct_literals(false, Self::expr)?;
+        self.expect(Token::LBrace, "'{'")?;
+        let mut arms = Vec::new();
+        while self.peek() != &Token::RBrace {
+            let pattern = self.pattern()?;
+            self.expect(Token::FatArrow, "'=>'")?;
+            // An arm is not a condition, even in `if match x { ... } {}`.
+            let body = self.with_struct_literals(true, Self::expr)?;
+            // As in a block, an arm that ends with `}` needs no `,` after it.
+            let braced = matches!(
+                body.kind,
+                ExprKind::Block(_)
+                    | ExprKind::If { .. }
+                    | ExprKind::While { .. }
+                    | ExprKind::For { .. }
+                    | ExprKind::Match { .. }
+            );
+            arms.push(Arm { pattern, body });
+            match self.peek() {
+                Token::Comma => {
+                    self.advance();
+                }
+                Token::RBrace => {}
+                _ if braced => {}
+                other => {
+                    return Err(ParseErrorKind::Expected {
+                        what: "',' or '}'",
+                        found: other.clone(),
+                    }
+                    .at(self.peek_pos()));
+                }
+            }
+        }
+        self.advance();
+        Ok(ExprKind::Match {
+            scrutinee: Box::new(scrutinee),
+            arms,
+        }
+        .at(pos))
+    }
+
+    fn pattern(&mut self) -> Result<Pattern, ParseError> {
+        let pos = self.peek_pos();
+        let kind = match self.advance() {
+            Token::Int(n) => {
+                let value =
+                    i64::try_from(n).map_err(|_| ParseErrorKind::IntegerTooLarge.at(pos))?;
+                PatternKind::Int(value)
+            }
+            Token::Minus => {
+                let int_pos = self.peek_pos();
+                match self.advance() {
+                    Token::Int(n) => {
+                        let value = 0i64
+                            .checked_sub_unsigned(n)
+                            .ok_or(ParseErrorKind::IntegerTooLarge.at(int_pos))?;
+                        PatternKind::Int(value)
+                    }
+                    other => {
+                        return Err(ParseErrorKind::Expected {
+                            what: "integer after '-'",
+                            found: other,
+                        }
+                        .at(int_pos));
+                    }
+                }
+            }
+            Token::Str(s) => PatternKind::Str(s),
+            Token::True => PatternKind::Bool(true),
+            Token::False => PatternKind::Bool(false),
+            Token::Ident(name) if self.peek() == &Token::ColonColon => {
+                self.advance();
+                let variant = self.ident("variant name after '::'")?;
+                let fields = if self.peek() == &Token::LParen {
+                    self.advance();
+                    self.list(Token::RParen, Self::binding)?
+                } else {
+                    Vec::new()
+                };
+                PatternKind::Variant {
+                    name: qualified_name(&name, &variant),
+                    fields,
+                }
+            }
+            Token::Ident(name) => binding_kind(name),
+            other => {
+                return Err(ParseErrorKind::Expected {
+                    what: "pattern",
+                    found: other,
+                }
+                .at(pos));
+            }
+        };
+        Ok(Pattern { kind, pos })
+    }
+
+    // A field of a variant in a pattern, which is only a name or `_`.
+    fn binding(&mut self) -> Result<Pattern, ParseError> {
+        let pos = self.peek_pos();
+        let name = self.ident("name or '_'")?;
+        Ok(Pattern {
+            kind: binding_kind(name),
+            pos,
+        })
     }
 
     fn iterable(&mut self) -> Result<Iterable, ParseError> {
@@ -1010,6 +1119,14 @@ fn logical_node(left: Expr, rest: Vec<(LogicalOp, Pos, Expr)>) -> Expr {
     }
 }
 
+fn binding_kind(name: String) -> PatternKind {
+    if name == "_" {
+        PatternKind::Wildcard
+    } else {
+        PatternKind::Bind(name)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::thread;
@@ -1115,6 +1232,20 @@ mod tests {
                 }
                 strip_block(body);
             }
+            ExprKind::Match { scrutinee, arms } => {
+                strip(scrutinee);
+                for arm in arms {
+                    strip_pattern(&mut arm.pattern);
+                    strip(&mut arm.body);
+                }
+            }
+        }
+    }
+
+    fn strip_pattern(pattern: &mut Pattern) {
+        pattern.pos = NO_POS;
+        if let PatternKind::Variant { fields, .. } = &mut pattern.kind {
+            fields.iter_mut().for_each(strip_pattern);
         }
     }
 
@@ -1402,6 +1533,21 @@ mod tests {
 
     fn cont() -> Expr {
         ExprKind::Continue.at(NO_POS)
+    }
+
+    fn match_expr(scrutinee: Expr, arms: Vec<(PatternKind, Expr)>) -> Expr {
+        let arms = arms
+            .into_iter()
+            .map(|(kind, body)| Arm {
+                pattern: Pattern { kind, pos: NO_POS },
+                body,
+            })
+            .collect();
+        ExprKind::Match {
+            scrutinee: Box::new(scrutinee),
+            arms,
+        }
+        .at(NO_POS)
     }
 
     // Test threads have a 2 MB stack, too small for debug builds at the limit.
@@ -2357,6 +2503,62 @@ mod tests {
                 var("Shape::Empty")
             ))
         );
+    }
+
+    #[test]
+    fn match_expression() {
+        let bind = |name: &str| PatternKind::Bind(name.to_string());
+        let rect = PatternKind::Variant {
+            name: "Shape::Rect".to_string(),
+            fields: vec![
+                Pattern {
+                    kind: bind("w"),
+                    pos: NO_POS,
+                },
+                Pattern {
+                    kind: PatternKind::Wildcard,
+                    pos: NO_POS,
+                },
+            ],
+        };
+        let empty = PatternKind::Variant {
+            name: "Shape::Empty".to_string(),
+            fields: vec![],
+        };
+        assert_eq!(
+            parse("match s { Shape::Rect(w, _) => w, Shape::Empty => { 0 } x => 1 }"),
+            Ok(match_expr(
+                var("s"),
+                vec![
+                    (rect, var("w")),
+                    (empty, block(vec![], Some(int(0)))),
+                    (bind("x"), int(1)),
+                ]
+            ))
+        );
+        assert_eq!(
+            parse(r#"match n { -1 => "a", true => "b", "c" => P {}, _ => "d", }"#),
+            Ok(match_expr(
+                var("n"),
+                vec![
+                    (
+                        PatternKind::Int(-1),
+                        ExprKind::Str("a".to_string()).at(NO_POS)
+                    ),
+                    (
+                        PatternKind::Bool(true),
+                        ExprKind::Str("b".to_string()).at(NO_POS)
+                    ),
+                    (PatternKind::Str("c".to_string()), literal("P", vec![])),
+                    (
+                        PatternKind::Wildcard,
+                        ExprKind::Str("d".to_string()).at(NO_POS)
+                    ),
+                ]
+            ))
+        );
+        // Like `if`, `match` at the start of a statement needs no `;` after it.
+        assert_eq!(parse("match x { _ => {} } 1"), Ok(int(1)));
     }
 
     #[test]
@@ -3660,6 +3862,40 @@ mod tests {
         assert_eq!(
             parse_program("fn f() { enum E { A } }"),
             Err(at(ParseErrorKind::NestedEnum, 1, 10))
+        );
+    }
+
+    #[test]
+    fn match_errors() {
+        // Recovery skips to the next statement, so it also reports the `}`
+        // that closes `match`.
+        assert_eq!(
+            errors("match x { 1 + 1 => 2 }")[0],
+            "1:13: expected '=>', found '+'"
+        );
+        assert_eq!(
+            errors("match x { 1 => 1 2 => 2 }")[0],
+            "1:18: expected ',' or '}', found '2'"
+        );
+        assert_eq!(
+            errors("match x { E::A(1) => 1 }")[0],
+            "1:16: expected name or '_', found '1'"
+        );
+        assert_eq!(
+            errors("match x { - y => 1 }")[0],
+            "1:13: expected integer after '-', found 'y'"
+        );
+        assert_eq!(
+            errors("match x { 9223372036854775808 => 1 }")[0],
+            "1:11: integer literal is too large"
+        );
+        assert_eq!(
+            errors("match x { [] => 1 }")[0],
+            "1:11: expected pattern, found '['"
+        );
+        assert_eq!(
+            errors("match P { x: 1 } { _ => 1 }")[0],
+            "1:12: expected '=>', found ':'"
         );
     }
 }

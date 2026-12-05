@@ -39,8 +39,10 @@ pub enum Op {
         variant: usize,
     },
     Index,
-    // Takes the field at this place in the struct.
+    // Takes the field at this place in the struct or the variant.
     Field(usize),
+    // Takes an enum value and tells whether it is this variant.
+    IsVariant(usize),
     // Each flag tells whether that bound is on the stack.
     Slice {
         start: bool,

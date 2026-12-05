@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::fmt;
 
 use crate::ast::{
-    Access, BinaryOp, Block, Expr, ExprKind, FnDecl, Iterable, Program, Stmt, Type, UnaryOp,
-    qualified_name,
+    Access, Arm, BinaryOp, Block, Expr, ExprKind, FnDecl, Iterable, Pattern, PatternKind, Program,
+    Stmt, Type, UnaryOp, qualified_name,
 };
 use crate::lexer::Pos;
 
@@ -69,6 +69,14 @@ pub enum CheckErrorKind {
         name: String,
     },
     NotAStruct(String),
+    NotAVariant(String),
+    PatternFields {
+        name: String,
+        expected: usize,
+        found: usize,
+    },
+    // The cases that no arm matches, or none if only `_` could match them.
+    NotExhaustive(Vec<String>),
     NoMethods(Type),
     RefAsValue,
     BorrowValue,
@@ -147,6 +155,26 @@ impl fmt::Display for CheckErrorKind {
                 write!(f, "no variant or function {variant} on {name}")
             }
             CheckErrorKind::NotAStruct(name) => write!(f, "{name} is not a struct"),
+            CheckErrorKind::NotAVariant(name) => write!(f, "{name} is not a variant"),
+            CheckErrorKind::PatternFields {
+                name,
+                expected,
+                found,
+            } => {
+                let s = if *expected == 1 { "" } else { "s" };
+                write!(
+                    f,
+                    "{name} has {expected} field{s}, but the pattern has {found}"
+                )
+            }
+            CheckErrorKind::NotExhaustive(missing) => match missing.as_slice() {
+                [] => write!(f, "match is not exhaustive: add a _ arm"),
+                [case] => write!(f, "match is not exhaustive: {case} is not covered"),
+                _ => {
+                    let cases = missing.join(", ");
+                    write!(f, "match is not exhaustive: {cases} are not covered")
+                }
+            },
             CheckErrorKind::NoMethods(ty) => write!(f, "{ty} has no methods"),
             CheckErrorKind::RefAsValue => {
                 write!(
@@ -212,6 +240,7 @@ impl fmt::Display for Warning {
 pub enum WarningKind {
     UnusedVariable(String),
     UnusedMut(String),
+    UnreachablePattern,
 }
 
 impl WarningKind {
@@ -227,6 +256,7 @@ impl fmt::Display for WarningKind {
             WarningKind::UnusedMut(name) => {
                 write!(f, "variable does not need to be mutable: {name}")
             }
+            WarningKind::UnreachablePattern => write!(f, "unreachable pattern"),
         }
     }
 }
@@ -594,6 +624,17 @@ enum Use {
     Read,
     Write,
     Borrow { mutable: bool },
+}
+
+// What one arm of `match` matches.
+#[derive(Clone, Copy)]
+enum Cover<'p> {
+    All,
+    // A variant, or `false` and `true` as 0 and 1.
+    Case(usize),
+    Literal(&'p PatternKind),
+    // A pattern of another type, already reported as an error.
+    Nothing,
 }
 
 // The variable that a method is called on, with its position and the path
@@ -1091,10 +1132,163 @@ impl<'a> Checker<'a> {
                 self.diverges = true;
                 Type::Never
             }
+            ExprKind::Match { scrutinee, arms } => self.match_expr(scrutinee, arms, pos),
             ExprKind::Break | ExprKind::Continue => {
                 self.diverges = true;
                 Type::Never
             }
+        }
+    }
+
+    fn match_expr(&mut self, scrutinee: &Expr, arms: &[Arm], pos: Pos) -> Type {
+        let ty = self.expr(scrutinee);
+        let cases = self.cases(&ty);
+        let mut covered = Vec::new();
+        let mut literals = Vec::new();
+        // An enum without variants has no values to match.
+        let mut all = cases.as_ref().is_some_and(Vec::is_empty);
+        let diverges = self.diverges;
+        let mut arms_diverge = true;
+        let mut result = Type::Never;
+        for arm in arms {
+            let outer = self.locals.len();
+            let cover = self.pattern(&arm.pattern, &ty);
+            let reachable = !all
+                && match cover {
+                    Cover::Case(case) => !covered.contains(&case),
+                    Cover::Literal(kind) => !literals.contains(&kind),
+                    Cover::All | Cover::Nothing => true,
+                };
+            if !reachable {
+                let warning = WarningKind::UnreachablePattern.at(arm.pattern.pos);
+                self.warnings.push(warning);
+            }
+            match cover {
+                Cover::All => all = true,
+                Cover::Case(case) if !covered.contains(&case) => {
+                    covered.push(case);
+                    all |= cases
+                        .as_ref()
+                        .is_some_and(|cases| covered.len() == cases.len());
+                }
+                Cover::Literal(kind) => literals.push(kind),
+                Cover::Case(_) | Cover::Nothing => {}
+            }
+            self.diverges = diverges;
+            let body = self.expr(&arm.body);
+            arms_diverge &= self.diverges;
+            self.end_scope(outer);
+            result = self.join(result, body, value_pos(&arm.body));
+        }
+        self.diverges = diverges || arms_diverge;
+        if !all && !matches!(ty, Type::Error | Type::Never) {
+            let missing = cases
+                .iter()
+                .flatten()
+                .enumerate()
+                .filter(|(case, _)| !covered.contains(case))
+                .map(|(_, name)| name.clone())
+                .collect();
+            self.error(CheckErrorKind::NotExhaustive(missing), pos);
+        }
+        result
+    }
+
+    // The names of the values of `ty` when there are few of them: the
+    // variants of an enum, and `false` and `true`.
+    fn cases(&self, ty: &Type) -> Option<Vec<String>> {
+        match ty {
+            Type::Bool => Some(vec!["false".to_string(), "true".to_string()]),
+            Type::Named(name) => {
+                let info = self.types.iter().find(|s| &s.name == name)?;
+                let TypeKind::Enum(_) = info.kind else {
+                    return None;
+                };
+                Some(info.variants().into_iter().map(|(name, _)| name).collect())
+            }
+            _ => None,
+        }
+    }
+
+    // Checks `pattern` against the type of the value that `match` takes,
+    // declares the variables that it binds and tells what it matches.
+    fn pattern<'p>(&mut self, pattern: &'p Pattern, ty: &Type) -> Cover<'p> {
+        let pos = pattern.pos;
+        let found = match &pattern.kind {
+            PatternKind::Wildcard => return Cover::All,
+            PatternKind::Bind(_) => {
+                self.bind(pattern, ty.clone());
+                return Cover::All;
+            }
+            PatternKind::Variant { name, fields } => {
+                return self.variant_pattern(name, fields, ty, pos);
+            }
+            PatternKind::Int(_) => Type::Int,
+            PatternKind::Bool(_) => Type::Bool,
+            PatternKind::Str(_) => Type::Str,
+        };
+        self.expect(ty, &found, pos);
+        match &pattern.kind {
+            _ if ty != &found => Cover::Nothing,
+            PatternKind::Bool(b) => Cover::Case(usize::from(*b)),
+            kind => Cover::Literal(kind),
+        }
+    }
+
+    fn variant_pattern<'p>(
+        &mut self,
+        name: &str,
+        fields: &[Pattern],
+        ty: &Type,
+        pos: Pos,
+    ) -> Cover<'p> {
+        let (enum_name, variant) = name
+            .split_once("::")
+            .expect("a variant pattern has a qualified name");
+        let types = self.types;
+        let variants = match types.iter().find(|s| s.name == enum_name).map(|s| &s.kind) {
+            Some(TypeKind::Enum(variants)) => Ok(variants),
+            Some(TypeKind::Struct(_)) => Err(CheckErrorKind::NotAVariant(name.to_string())),
+            None => Err(CheckErrorKind::UnknownType(enum_name.to_string())),
+        };
+        let found = variants.and_then(|variants| {
+            let index = variants.iter().position(|(v, _)| v == variant);
+            let index = index.ok_or_else(|| CheckErrorKind::NotAVariant(name.to_string()))?;
+            Ok((index, &variants[index].1))
+        });
+        let (index, declared) = match found {
+            Ok(found) => found,
+            Err(kind) => {
+                self.error(kind, pos);
+                for field in fields {
+                    self.bind(field, Type::Error);
+                }
+                return Cover::Nothing;
+            }
+        };
+        if fields.len() != declared.len() {
+            let kind = CheckErrorKind::PatternFields {
+                name: name.to_string(),
+                expected: declared.len(),
+                found: fields.len(),
+            };
+            self.error(kind, pos);
+        }
+        for (i, field) in fields.iter().enumerate() {
+            self.bind(field, declared.get(i).cloned().unwrap_or(Type::Error));
+        }
+        let expected = Type::Named(enum_name.to_string());
+        self.expect(ty, &expected, pos);
+        if ty == &expected {
+            Cover::Case(index)
+        } else {
+            Cover::Nothing
+        }
+    }
+
+    fn bind(&mut self, pattern: &Pattern, ty: Type) {
+        if let PatternKind::Bind(name) = &pattern.kind {
+            self.locals.push(Local::new(name, ty, false, pattern.pos));
         }
     }
 
@@ -1749,6 +1943,14 @@ mod tests {
              let make: fn(int) -> Shape = Shape::Circle; let mut s = make(2); s = Shape::Empty;
              let t = Tree::Node([Tree::Leaf(1)]); let r = Shape::Rect(Size { n: 1 }, Size { n: 2 });
              area(&s) + Shape::unit().size() + r.size() + if t == Tree::Leaf(1) { 1 } else { 0 }",
+            "enum E { A, B(int, str), C(E2) } enum E2 { D } enum Never {}
+             fn f(e: E) -> int { match e { E::A => 0, E::B(n, _) => n, E::C(_) => return 1 } }
+             fn g(b: bool, s: str) -> str { match b { true => s, false => match s { \"a\" => \"b\", t => t } } }
+             fn h(n: int) -> int { match n { -1 => 1, 0 => { 2 } m => m } }
+             fn never(x: Never) -> int { match x {} }
+             fn k(e: E) -> int { let n = match e { E::A => return 0, _ => 1 }; n }
+             let x = 5; match x { 5 => print(1), _ => {} }
+             f(E::B(1, \"a\")) + h(3) + k(E::C(E2::D)) + g(true, \"a\").len()",
         ] {
             assert_eq!(check_program(input).errors, [], "{input}");
         }
@@ -1859,6 +2061,34 @@ mod tests {
             ["1:21: unused variable: x"]
         );
         assert_eq!(warnings("for x in [1] {}"), ["1:5: unused variable: x"]);
+    }
+
+    #[test]
+    fn match_warnings() {
+        assert_eq!(
+            warnings("match 1 { _ => 1, 2 => 2 };"),
+            ["1:19: unreachable pattern"]
+        );
+        assert_eq!(
+            warnings("match true { true => 1, false => 2, _ => 3 };"),
+            ["1:37: unreachable pattern"]
+        );
+        assert_eq!(
+            warnings("enum E { A, B } match E::A { E::A => 1, E::A => 2, E::B => 3 };"),
+            ["1:41: unreachable pattern"]
+        );
+        assert_eq!(
+            warnings("match \"a\" { \"a\" => 1, \"a\" => 2, _ => 3 };"),
+            ["1:23: unreachable pattern"]
+        );
+        assert_eq!(
+            warnings("enum E { A(int) } match E::A(1) { E::A(n) => 1 };"),
+            ["1:40: unused variable: n"]
+        );
+        assert_eq!(
+            warnings("match 1 { n => n, m => 2 };"),
+            ["1:19: unreachable pattern", "1:19: unused variable: m"]
+        );
     }
 
     #[test]
@@ -2767,6 +2997,61 @@ mod tests {
         assert_eq!(
             error("fn f() {} enum E { A(fn()) } E::A(f) == E::A(f)"),
             "1:38: cannot compare values of type E"
+        );
+    }
+
+    #[test]
+    fn match_errors() {
+        let e = "enum E { A, B(int), C } ";
+        assert_eq!(
+            error(&format!("{e}match E::A {{ E::A => 1 }}")),
+            "1:25: match is not exhaustive: E::B, E::C are not covered"
+        );
+        assert_eq!(
+            error(&format!("{e}match E::A {{ E::A => 1, E::B(_) => 2 }}")),
+            "1:25: match is not exhaustive: E::C is not covered"
+        );
+        assert_eq!(
+            error("match true { true => 1 }"),
+            "1:1: match is not exhaustive: false is not covered"
+        );
+        assert_eq!(
+            error("match 1 { 1 => 1 }"),
+            "1:1: match is not exhaustive: add a _ arm"
+        );
+        assert_eq!(
+            error(&format!("{e}match E::A {{ E::B(x, y) => x, _ => 0 }}")),
+            "1:38: E::B has 1 field, but the pattern has 2"
+        );
+        assert_eq!(
+            error(&format!("{e}match E::A {{ E::Z => 1, _ => 2 }}")),
+            "1:38: E::Z is not a variant"
+        );
+        assert_eq!(
+            error("struct P {} match 1 { P::new => 1, _ => 2 }"),
+            "1:23: P::new is not a variant"
+        );
+        assert_eq!(
+            error("match 1 { Q::A => 1, _ => 2 }"),
+            "1:11: unknown type: Q"
+        );
+        assert_eq!(
+            error(&format!(
+                "{e}enum F {{ D }} match E::A {{ F::D => 1, _ => 2 }}"
+            )),
+            "1:51: expected E, found F"
+        );
+        assert_eq!(
+            error("match 1 { \"a\" => 1, _ => 2 }"),
+            "1:11: expected int, found str"
+        );
+        assert_eq!(
+            error("match 1 { 1 => true, _ => 2 }"),
+            "1:27: expected bool, found int"
+        );
+        assert_eq!(
+            error("let a = 1; let r = &a; match r { _ => 1 }"),
+            "1:30: a reference can only be passed as an argument or taken with & in a let"
         );
     }
 }

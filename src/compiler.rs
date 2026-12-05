@@ -1,8 +1,8 @@
 use std::rc::Rc;
 
 use crate::ast::{
-    Access, BinaryOp, Block, Expr, ExprKind, FnDecl, Iterable, LogicalOp, Program, Stmt, Type,
-    qualified_name,
+    Access, Arm, BinaryOp, Block, Expr, ExprKind, FnDecl, Iterable, LogicalOp, Pattern,
+    PatternKind, Program, Stmt, Type, qualified_name,
 };
 use crate::checker::{Method, Resolved};
 use crate::chunk::{Bytecode, Chunk, Function, Op, Step, indexes};
@@ -246,13 +246,19 @@ impl<'a> Compiler<'a> {
             return Some(Op::Function(index));
         }
         // Only a variant without fields is not a function.
-        let (ty, name) = name.split_once("::")?;
-        let def = self.enums.iter().find(|def| def.name == ty)?;
-        let variant = def.variants.iter().position(|(v, _)| v == name)?;
+        let (def, variant) = self.variant(name)?;
         Some(Op::Enum {
             def: Rc::clone(def),
             variant,
         })
+    }
+
+    // The enum of a variant such as `Shape::Circle`, and its place there.
+    fn variant(&self, name: &str) -> Option<(&Rc<EnumDef>, usize)> {
+        let (ty, name) = name.split_once("::")?;
+        let def = self.enums.iter().find(|def| def.name == ty)?;
+        let variant = def.variants.iter().position(|(v, _)| v == name)?;
+        Some((def, variant))
     }
 
     fn expr(&mut self, expr: &Expr) {
@@ -346,6 +352,7 @@ impl<'a> Compiler<'a> {
                 self.chunk.emit(op, pos);
             }
             ExprKind::Access { target, path } => self.access(target, path),
+            ExprKind::Match { scrutinee, arms } => self.match_expr(scrutinee, arms, pos),
             ExprKind::Block(block) => self.block(block, pos),
             ExprKind::If {
                 cond,
@@ -407,6 +414,82 @@ impl<'a> Compiler<'a> {
                 }
                 self.chunk.emit(Op::Return, pos);
             }
+        }
+    }
+
+    // Keeps the value in a local without a name, then tries the arms in
+    // order. The checker makes sure that one of them matches.
+    fn match_expr(&mut self, scrutinee: &Expr, arms: &[Arm], pos: Pos) {
+        self.expr(scrutinee);
+        self.chunk.emit(Op::DefineLocal, scrutinee.pos);
+        let slot = self.locals.len();
+        self.locals.push(String::new());
+        let mut to_end = Vec::new();
+        for (i, arm) in arms.iter().enumerate() {
+            let to_next = self.test(slot, &arm.pattern);
+            let outer = self.locals.len();
+            self.bind(slot, &arm.pattern);
+            self.expr(&arm.body);
+            let count = self.locals.len() - outer;
+            if count > 0 {
+                self.chunk.emit(Op::DropLocals(count), pos);
+                self.locals.truncate(outer);
+            }
+            if i + 1 < arms.len() {
+                to_end.push(self.chunk.emit(Op::Jump(0), pos));
+            }
+            if let Some(to_next) = to_next {
+                self.chunk.patch_jump(to_next);
+            }
+        }
+        for jump in to_end {
+            self.chunk.patch_jump(jump);
+        }
+        self.chunk.emit(Op::DropLocals(1), pos);
+        self.locals.pop();
+    }
+
+    // Jumps away unless the value in `slot` matches `pattern`, and gives
+    // the jump to patch, if any.
+    fn test(&mut self, slot: usize, pattern: &Pattern) -> Option<usize> {
+        let test = match &pattern.kind {
+            PatternKind::Wildcard | PatternKind::Bind(_) => return None,
+            PatternKind::Variant { name, .. } => {
+                let (_, variant) = self.variant(name).expect(RESOLVED);
+                vec![Op::IsVariant(variant)]
+            }
+            PatternKind::Int(n) => vec![Op::Int(*n), Op::Binary(BinaryOp::Eq)],
+            PatternKind::Bool(b) => vec![Op::Bool(*b), Op::Binary(BinaryOp::Eq)],
+            PatternKind::Str(s) => {
+                let s = Op::Str(Rc::from(s.as_str()));
+                vec![s, Op::Binary(BinaryOp::Eq)]
+            }
+        };
+        self.chunk.emit(Op::GetLocal(slot), pattern.pos);
+        for op in test {
+            self.chunk.emit(op, pattern.pos);
+        }
+        Some(self.chunk.emit(Op::JumpIfFalse(0), pattern.pos))
+    }
+
+    fn bind(&mut self, slot: usize, pattern: &Pattern) {
+        match &pattern.kind {
+            PatternKind::Bind(name) => {
+                self.chunk.emit(Op::GetLocal(slot), pattern.pos);
+                self.chunk.emit(Op::DefineLocal, pattern.pos);
+                self.locals.push(name.clone());
+            }
+            PatternKind::Variant { fields, .. } => {
+                for (i, field) in fields.iter().enumerate() {
+                    if let PatternKind::Bind(name) = &field.kind {
+                        self.chunk.emit(Op::GetLocal(slot), field.pos);
+                        self.chunk.emit(Op::Field(i), field.pos);
+                        self.chunk.emit(Op::DefineLocal, field.pos);
+                        self.locals.push(name.clone());
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1388,6 +1471,28 @@ mod tests {
                 Op::Load,
                 Op::Binary(BinaryOp::Add),
                 Op::Return
+            ]
+        );
+    }
+
+    #[test]
+    fn match_tests_arms_in_order() {
+        assert_eq!(
+            code("match 1 { 2 => 3, n => n }"),
+            [
+                Op::Int(1),
+                Op::DefineLocal,
+                Op::GetLocal(0),
+                Op::Int(2),
+                Op::Binary(BinaryOp::Eq),
+                Op::JumpIfFalse(8),
+                Op::Int(3),
+                Op::Jump(12),
+                Op::GetLocal(0),
+                Op::DefineLocal,
+                Op::GetLocal(1),
+                Op::DropLocals(1),
+                Op::DropLocals(1)
             ]
         );
     }

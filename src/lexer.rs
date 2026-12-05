@@ -18,6 +18,7 @@ pub enum Token {
     Struct,
     Enum,
     Impl,
+    Match,
     SelfValue,
     Return,
     Break,
@@ -48,6 +49,7 @@ pub enum Token {
     Colon,
     ColonColon,
     Arrow,
+    FatArrow,
     LParen,
     RParen,
     LBrace,
@@ -78,6 +80,7 @@ impl fmt::Display for Token {
             Token::Struct => write!(f, "struct"),
             Token::Enum => write!(f, "enum"),
             Token::Impl => write!(f, "impl"),
+            Token::Match => write!(f, "match"),
             Token::SelfValue => write!(f, "self"),
             Token::Return => write!(f, "return"),
             Token::Break => write!(f, "break"),
@@ -108,6 +111,7 @@ impl fmt::Display for Token {
             Token::Colon => write!(f, ":"),
             Token::ColonColon => write!(f, "::"),
             Token::Arrow => write!(f, "->"),
+            Token::FatArrow => write!(f, "=>"),
             Token::LParen => write!(f, "("),
             Token::RParen => write!(f, ")"),
             Token::LBrace => write!(f, "{{"),
@@ -179,6 +183,7 @@ pub fn tokenize(input: &str) -> Result<Vec<Located>, String> {
             '%' if eat(&mut chars, &mut pos, '=') => Token::PercentEq,
             '%' => Token::Percent,
             '=' if eat(&mut chars, &mut pos, '=') => Token::EqEq,
+            '=' if eat(&mut chars, &mut pos, '>') => Token::FatArrow,
             '=' => Token::Eq,
             '!' if eat(&mut chars, &mut pos, '=') => Token::NotEq,
             '!' => Token::Bang,
@@ -239,6 +244,7 @@ pub fn tokenize(input: &str) -> Result<Vec<Located>, String> {
                     "struct" => Token::Struct,
                     "enum" => Token::Enum,
                     "impl" => Token::Impl,
+                    "match" => Token::Match,
                     "self" => Token::SelfValue,
                     "return" => Token::Return,
                     "break" => Token::Break,
@@ -475,6 +481,23 @@ mod tests {
         assert_eq!(
             tokens("enum enumerate"),
             Ok(vec![Token::Enum, ident("enumerate"), Token::Eof])
+        );
+    }
+
+    #[test]
+    fn match_keyword_and_fat_arrow() {
+        assert_eq!(
+            tokens("match matches => = > ==>"),
+            Ok(vec![
+                Token::Match,
+                ident("matches"),
+                Token::FatArrow,
+                Token::Eq,
+                Token::Gt,
+                Token::EqEq,
+                Token::Gt,
+                Token::Eof
+            ])
         );
     }
 
