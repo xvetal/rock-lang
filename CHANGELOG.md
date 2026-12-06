@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-07
+
 ### Added
 - Nested patterns: a field of a variant in a pattern can be any pattern, as in `Opt::Some(Shape::Circle(0)) => 0`
 - `|` in patterns, as in `0 | 1 => "small"` and `E::A(1 | 2)`: the arm matches when any of the alternatives does, and every alternative binds the same names with the same types
