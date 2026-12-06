@@ -304,14 +304,18 @@ pub enum Type {
     Str,
     Unit,
     // The type of `return`, `break` and `continue`; programs cannot write it.
+    // It also stands for a part of a type that is not known yet, as the
+    // element of `[]` or `T` in `Option::None`, and fits any type there.
     Never,
     // The type of an expression that failed to check. It fits any type,
     // so one mistake is reported once.
     Error,
     Array(Box<Type>),
     Fn { params: Vec<Type>, ret: Box<Type> },
-    // A struct or an enum.
-    Named(String),
+    // A struct or an enum, with its type arguments, as in `Pair<int, str>`.
+    Named(String, Vec<Type>),
+    // A type parameter, such as `T` in `fn first<T>(a: [T]) -> T`.
+    Param(String),
     // `&T` or `&mut T`, which only a parameter can have.
     Ref { target: Box<Type>, mutable: bool },
 }
@@ -323,7 +327,7 @@ impl fmt::Display for Type {
             Type::Bool => write!(f, "bool"),
             Type::Str => write!(f, "str"),
             Type::Unit => write!(f, "()"),
-            Type::Never => write!(f, "!"),
+            Type::Never => write!(f, "_"),
             Type::Error => write!(f, "{{error}}"),
             Type::Array(element) => write!(f, "[{element}]"),
             Type::Ref {
@@ -345,7 +349,12 @@ impl fmt::Display for Type {
                 }
                 Ok(())
             }
-            Type::Named(name) => write!(f, "{name}"),
+            Type::Named(name, args) if args.is_empty() => write!(f, "{name}"),
+            Type::Named(name, args) => {
+                let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+                write!(f, "{name}<{}>", args.join(", "))
+            }
+            Type::Param(name) => write!(f, "{name}"),
         }
     }
 }
@@ -392,6 +401,7 @@ pub struct Field {
 pub struct StructDecl {
     pub name: String,
     pub pos: Pos,
+    pub type_params: Vec<String>,
     pub fields: Vec<Field>,
 }
 
@@ -399,6 +409,7 @@ pub struct StructDecl {
 pub struct EnumDecl {
     pub name: String,
     pub pos: Pos,
+    pub type_params: Vec<String>,
     pub variants: Vec<Variant>,
 }
 
@@ -478,9 +489,10 @@ impl Stmt {
 pub struct Program {
     pub stmts: Vec<Stmt>,
     pub expr: Option<Expr>,
-    // Each struct name written in a type, such as `Point` in `[Point]`, so
-    // that the checker can report an unknown one where it is written.
-    pub type_names: Vec<(String, Pos)>,
+    // Each struct name written in a type, such as `Point` in `[Point]`, with
+    // the number of its type arguments, so that the checker can report an
+    // unknown one, or one with the wrong number of them, where it is written.
+    pub type_names: Vec<(String, usize, Pos)>,
 }
 
 impl Program {

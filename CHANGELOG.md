@@ -10,9 +10,11 @@
 - `while let`: `while let List::Cons(n, tail) = rest { ... }` runs the body as long as the value matches the pattern
 - Inclusive ranges in `for`: `for i in 1..=n` includes `n`, and `for i in 0..=9223372036854775807` stops without overflow
 - Range patterns `1..=5`, `1..5`, `10..`, `..=-1` and `..0`, as in `10..=99 => "two digits"`; a range that matches no value, such as `5..=1`, is an error
+- Generic structs, enums and functions: `enum Option<T> { Some(T), None }`, `struct Pair<A, B> { a: A, b: B }` and `fn or<T>(o: Option<T>, d: T) -> T`. Types are written with their arguments, as `Option<int>`, which come from the values in expressions: `Option::Some(1)` is an `Option<int>`, and `Option::None` fits any `Option`. Methods go in `impl<T> Stack<T>`, or in `impl Pair<int, int>` for only some of the types. Values of a type parameter cannot be compared, and a reference cannot stand for one
 
 ### Changed
 - `match is not exhaustive` shows the values that no arm matches as patterns, such as `E::B(_)` or `Opt::Some(Shape::Empty)`, at most three of them; for ints it shows the ranges that are left out, as in `..=0, 2..`
+- `let a = [];` reports `type annotations needed for [_]`, as does any value whose type has unknown parts, such as `Option::None`
 
 ## [0.18.0] - 2026-12-05
 

@@ -1538,6 +1538,38 @@ mod tests {
     }
 
     #[test]
+    fn generics() {
+        assert_eq!(
+            output(
+                r#"enum Option<T> { Some(T), None }
+                 enum Result<T, E> { Ok(T), Err(E) }
+                 struct Stack<T> { items: [T] }
+                 impl<T> Stack<T> {
+                     fn push(&mut self, x: T) { self.items.push(x); }
+                     fn top(&self) -> Option<T> {
+                         let n = self.items.len();
+                         if n == 0 { Option::None } else { Option::Some(self.items[n - 1]) }
+                     }
+                 }
+                 fn or<T>(o: Option<T>, d: T) -> T {
+                     match o { Option::Some(x) => x, Option::None => d }
+                 }
+                 fn div(a: int, b: int) -> Result<int, str> {
+                     if b == 0 { Result::Err("division by zero") } else { Result::Ok(a / b) }
+                 }
+                 let mut s: Stack<str> = Stack { items: [] };
+                 print(s.top());
+                 s.push("a");
+                 s.push("b");
+                 print(or(s.top(), "none"));
+                 print(div(7, 2));
+                 print(div(7, 0));"#
+            ),
+            "None\nb\nOk(3)\nErr(\"division by zero\")\n"
+        );
+    }
+
+    #[test]
     fn functions_shadow_print() {
         assert_eq!(output("fn print(x: int) -> int { x } print(1);"), "");
     }

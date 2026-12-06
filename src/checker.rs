@@ -37,12 +37,18 @@ pub enum CheckErrorKind {
         found: usize,
     },
     CannotCompare(Type),
-    EmptyArray,
+    // A type with parts that are not known, such as `[_]` for `[]`.
+    CannotInfer(Type),
     NotIndexable(Type),
     NotSliceable(Type),
     AssignToSlice,
     NotIterable(Type),
     UnknownType(String),
+    TypeArgumentCount {
+        name: String,
+        expected: usize,
+        found: usize,
+    },
     BuiltinType(String),
     DuplicateType(String),
     DuplicateField(String),
@@ -81,6 +87,7 @@ pub enum CheckErrorKind {
     NotInEveryAlternative(String),
     NoMethods(Type),
     RefAsValue,
+    RefForTypeParam,
     BorrowValue,
     BorrowImmutable(String),
     NotARef(Type),
@@ -124,8 +131,16 @@ impl fmt::Display for CheckErrorKind {
                 let s = if *expected == 1 { "" } else { "s" };
                 write!(f, "{name} expects {expected} argument{s}, got {found}")
             }
+            CheckErrorKind::TypeArgumentCount {
+                name,
+                expected,
+                found,
+            } => {
+                let s = if *expected == 1 { "" } else { "s" };
+                write!(f, "{name} expects {expected} type argument{s}, got {found}")
+            }
             CheckErrorKind::CannotCompare(ty) => write!(f, "cannot compare values of type {ty}"),
-            CheckErrorKind::EmptyArray => write!(f, "cannot infer the type of an empty array"),
+            CheckErrorKind::CannotInfer(ty) => write!(f, "type annotations needed for {ty}"),
             CheckErrorKind::NotIndexable(ty) => write!(f, "cannot index a value of type {ty}"),
             CheckErrorKind::NotSliceable(ty) => write!(f, "cannot slice a value of type {ty}"),
             CheckErrorKind::AssignToSlice => write!(f, "cannot assign to a slice"),
@@ -188,6 +203,9 @@ impl fmt::Display for CheckErrorKind {
                 write!(f, "{name} is not bound in every alternative")
             }
             CheckErrorKind::NoMethods(ty) => write!(f, "{ty} has no methods"),
+            CheckErrorKind::RefForTypeParam => {
+                write!(f, "a type parameter cannot stand for a reference")
+            }
             CheckErrorKind::RefAsValue => {
                 write!(
                     f,
@@ -286,6 +304,7 @@ pub struct Env {
 #[derive(Debug, Clone)]
 struct TypeInfo {
     name: String,
+    params: Vec<String>,
     kind: TypeKind,
     pos: Pos,
 }
@@ -298,7 +317,20 @@ enum TypeKind {
 }
 
 impl TypeInfo {
-    // The types of the values that a value of this type holds.
+    // The type of a part of a value of this type with `args` for its type
+    // parameters.
+    fn part(&self, part: &Type, args: &[Type]) -> Type {
+        let bindings: Vec<(String, Type)> = self
+            .params
+            .iter()
+            .cloned()
+            .zip(args.iter().cloned())
+            .collect();
+        substitute(part, &bindings)
+    }
+
+    // The types of the values that a value of this type holds, with its own
+    // type parameters in them.
     fn parts(&self) -> Vec<&Type> {
         match &self.kind {
             TypeKind::Struct(fields) => fields.iter().map(|(_, ty)| ty).collect(),
@@ -333,7 +365,8 @@ impl TypeInfo {
         let TypeKind::Enum(variants) = &self.kind else {
             return Vec::new();
         };
-        let ty = Type::Named(self.name.clone());
+        let args = self.params.iter().cloned().map(Type::Param).collect();
+        let ty = Type::Named(self.name.clone(), args);
         variants
             .iter()
             .map(|(variant, fields)| {
@@ -495,7 +528,7 @@ fn declare_types(program: &Program, env: &Env) -> (Vec<TypeInfo>, Vec<CheckError
     let mut types = env.types.clone();
     let mut errors = Vec::new();
     for stmt in &program.stmts {
-        let (name, pos, kind) = match stmt {
+        let (name, pos, params, kind) = match stmt {
             Stmt::Struct(decl) => {
                 for (i, field) in decl.fields.iter().enumerate() {
                     if decl.fields[..i].iter().any(|f| f.name == field.name) {
@@ -508,7 +541,12 @@ fn declare_types(program: &Program, env: &Env) -> (Vec<TypeInfo>, Vec<CheckError
                     .iter()
                     .map(|field| (field.name.clone(), field.ty.clone()))
                     .collect();
-                (&decl.name, decl.pos, TypeKind::Struct(fields))
+                (
+                    &decl.name,
+                    decl.pos,
+                    &decl.type_params,
+                    TypeKind::Struct(fields),
+                )
             }
             Stmt::Enum(decl) => {
                 for (i, variant) in decl.variants.iter().enumerate() {
@@ -522,7 +560,12 @@ fn declare_types(program: &Program, env: &Env) -> (Vec<TypeInfo>, Vec<CheckError
                     .iter()
                     .map(|variant| (variant.name.clone(), variant.fields.clone()))
                     .collect();
-                (&decl.name, decl.pos, TypeKind::Enum(variants))
+                (
+                    &decl.name,
+                    decl.pos,
+                    &decl.type_params,
+                    TypeKind::Enum(variants),
+                )
             }
             _ => continue,
         };
@@ -532,13 +575,25 @@ fn declare_types(program: &Program, env: &Env) -> (Vec<TypeInfo>, Vec<CheckError
         } else if types.iter().any(|s| s.name == name) {
             errors.push(CheckErrorKind::DuplicateType(name).at(pos));
         } else {
-            types.push(TypeInfo { name, kind, pos });
+            types.push(TypeInfo {
+                name,
+                params: params.clone(),
+                kind,
+                pos,
+            });
         }
     }
-    for (name, pos) in &program.type_names {
-        if !types.iter().any(|s| &s.name == name) {
-            errors.push(CheckErrorKind::UnknownType(name.clone()).at(*pos));
-        }
+    for (name, count, pos) in &program.type_names {
+        let kind = match types.iter().find(|s| &s.name == name) {
+            None => CheckErrorKind::UnknownType(name.clone()),
+            Some(info) if info.params.len() != *count => CheckErrorKind::TypeArgumentCount {
+                name: name.clone(),
+                expected: info.params.len(),
+                found: *count,
+            },
+            Some(_) => continue,
+        };
+        errors.push(kind.at(*pos));
     }
     let new = env.types.len();
     for i in new..types.len() {
@@ -557,11 +612,18 @@ fn declare_types(program: &Program, env: &Env) -> (Vec<TypeInfo>, Vec<CheckError
     (types, errors)
 }
 
-// An unknown type name is reported where it is written, so here it
-// becomes `Error`, which fits any type.
+// An unknown type name, or one with the wrong number of type arguments, is
+// reported where it is written, so here it becomes `Error`, which fits any
+// type.
 fn resolve(ty: &Type, types: &[TypeInfo]) -> Type {
     match ty {
-        Type::Named(name) if !types.iter().any(|s| &s.name == name) => Type::Error,
+        Type::Named(name, args) => match types.iter().find(|s| &s.name == name) {
+            Some(info) if info.params.len() == args.len() => {
+                let args = args.iter().map(|arg| resolve(arg, types)).collect();
+                Type::Named(name.clone(), args)
+            }
+            _ => Type::Error,
+        },
         Type::Array(element) => Type::Array(Box::new(resolve(element, types))),
         Type::Ref { target, mutable } => Type::Ref {
             target: Box::new(resolve(target, types)),
@@ -577,23 +639,102 @@ fn resolve(ty: &Type, types: &[TypeInfo]) -> Type {
 
 // Whether a value of type `ty` contains a `target` value other than through
 // an array. Such a value could never be built. `seen` keeps a cycle that
-// does not pass through `target` from repeating forever.
+// does not pass through `target` from repeating forever: a type met again
+// is taken to hold its type arguments.
 fn holds(ty: &Type, target: &str, types: &[TypeInfo], seen: &mut Vec<String>) -> bool {
-    let Type::Named(name) = ty else {
+    let Type::Named(name, args) = ty else {
         return false;
     };
     if name == target {
         return true;
     }
     if seen.contains(name) {
-        return false;
+        return args.iter().any(|arg| holds(arg, target, types, seen));
     }
     seen.push(name.clone());
     types.iter().find(|s| &s.name == name).is_some_and(|info| {
         info.parts()
             .into_iter()
-            .any(|ty| holds(ty, target, types, seen))
+            .any(|part| holds(&info.part(part, args), target, types, seen))
     })
+}
+
+// `ty` with the types in `bindings` in place of its type parameters, and
+// `_` in place of those that `bindings` leave out.
+fn substitute(ty: &Type, bindings: &[(String, Type)]) -> Type {
+    match ty {
+        Type::Param(name) => (bindings.iter())
+            .find(|(param, _)| param == name)
+            .map_or(Type::Never, |(_, ty)| ty.clone()),
+        Type::Array(element) => Type::Array(Box::new(substitute(element, bindings))),
+        Type::Named(name, args) => {
+            let args = args.iter().map(|arg| substitute(arg, bindings)).collect();
+            Type::Named(name.clone(), args)
+        }
+        Type::Fn { params, ret } => Type::Fn {
+            params: params.iter().map(|p| substitute(p, bindings)).collect(),
+            ret: Box::new(substitute(ret, bindings)),
+        },
+        Type::Ref { target, mutable } => Type::Ref {
+            target: Box::new(substitute(target, bindings)),
+            mutable: *mutable,
+        },
+        ty => ty.clone(),
+    }
+}
+
+// Adds to `bindings` the types that the type parameters in `param` stand
+// for, given that a value of type `found` is passed for it. A parameter
+// met again takes the type that fits both, as `T` is `[int]` for `[]` and
+// `[1]`. Parts that do not match are left to the check of the argument.
+fn bind(param: &Type, found: &Type, bindings: &mut Vec<(String, Type)>) {
+    match (param, found) {
+        (Type::Param(name), _) => match bindings.iter_mut().find(|(n, _)| n == name) {
+            Some((_, bound)) => {
+                if let Some(both) = unify(bound, found) {
+                    *bound = both;
+                }
+            }
+            None => bindings.push((name.clone(), found.clone())),
+        },
+        (Type::Array(param), Type::Array(found)) => bind(param, found, bindings),
+        (Type::Named(name, params), Type::Named(other, found)) if name == other => {
+            for (param, found) in params.iter().zip(found) {
+                bind(param, found, bindings);
+            }
+        }
+        (
+            Type::Fn { params, ret },
+            Type::Fn {
+                params: found,
+                ret: found_ret,
+            },
+        ) => {
+            for (param, found) in params.iter().zip(found) {
+                bind(param, found, bindings);
+            }
+            bind(ret, found_ret, bindings);
+        }
+        (Type::Ref { target, .. }, Type::Ref { target: found, .. }) => {
+            bind(target, found, bindings);
+        }
+        _ => {}
+    }
+}
+
+// The type that both `a` and `b` fit, if there is one, where the parts that
+// one of them leaves unknown come from the other one.
+fn unify(a: &Type, b: &Type) -> Option<Type> {
+    match (a, b) {
+        (Type::Never | Type::Error, _) => Some(b.clone()),
+        (_, Type::Never | Type::Error) => Some(a.clone()),
+        (Type::Array(a), Type::Array(b)) => Some(Type::Array(Box::new(unify(a, b)?))),
+        (Type::Named(name, a), Type::Named(other, b)) if name == other => {
+            let args = a.iter().zip(b).map(|(a, b)| unify(a, b));
+            Some(Type::Named(name.clone(), args.collect::<Option<_>>()?))
+        }
+        _ => (a == b).then(|| a.clone()),
+    }
 }
 
 // Warnings for top-level variables, once no more code can use them.
@@ -675,14 +816,15 @@ fn cases(types: &[TypeInfo], ty: &Type) -> Option<Cases> {
             ("false".to_string(), Vec::new()),
             ("true".to_string(), Vec::new()),
         ]),
-        Type::Named(name) => {
+        Type::Named(name, args) => {
             let info = types.iter().find(|info| &info.name == name)?;
             let TypeKind::Enum(variants) = &info.kind else {
                 return None;
             };
-            let cases = variants
-                .iter()
-                .map(|(variant, fields)| (qualified_name(name, variant), fields.clone()));
+            let cases = variants.iter().map(|(variant, fields)| {
+                let fields = fields.iter().map(|ty| info.part(ty, args)).collect();
+                (qualified_name(name, variant), fields)
+            });
             Some(cases.collect())
         }
         _ => None,
@@ -692,6 +834,10 @@ fn cases(types: &[TypeInfo], ty: &Type) -> Option<Cases> {
 fn fits(found: &Type, expected: &Type) -> bool {
     match (found, expected) {
         (Type::Array(found), Type::Array(expected)) => fits(found, expected),
+        (Type::Named(name, found), Type::Named(other, expected)) if name == other => found
+            .iter()
+            .zip(expected)
+            .all(|(found, expected)| fits(found, expected)),
         // `&mut T` can be passed where `&T` is expected, not the other way.
         (
             Type::Ref {
@@ -708,27 +854,40 @@ fn fits(found: &Type, expected: &Type) -> bool {
     }
 }
 
-// `[]` has the type `[!]`, which fits any array type, as `!` fits any type.
-// A variable needs the element type, so it cannot take `[!]` from its value.
-fn has_empty_array(ty: &Type) -> bool {
+// `[]` has the type `[_]`, which fits any array type, as `_` fits any type,
+// and `Option::None` has `Option<_>`. A variable needs the whole type, so it
+// cannot take such a type from its value.
+fn has_unknown(ty: &Type) -> bool {
+    let unknown = |ty: &Type| *ty == Type::Never || has_unknown(ty);
     match ty {
-        Type::Array(element) => **element == Type::Never || has_empty_array(element),
+        Type::Array(element) => unknown(element),
+        Type::Named(_, args) => args.iter().any(unknown),
+        Type::Fn { params, ret } => params.iter().any(unknown) || unknown(ret),
+        Type::Ref { target, .. } => unknown(target),
         _ => false,
     }
 }
 
 // `seen` holds the types already being checked, as a type can contain
-// itself through an array.
+// itself through an array. Their parts are the same whatever the type
+// arguments are, so only the arguments are checked again. Nothing tells
+// that the values of a type parameter can be compared.
 fn comparable(ty: &Type, types: &[TypeInfo], seen: &mut Vec<String>) -> bool {
     match ty {
-        Type::Fn { .. } => false,
+        Type::Fn { .. } | Type::Param(_) => false,
         Type::Array(element) => comparable(element, types, seen),
-        Type::Named(name) if !seen.contains(name) => {
+        Type::Named(name, args) => {
+            if !args.iter().all(|arg| comparable(arg, types, seen)) {
+                return false;
+            }
+            if seen.contains(name) {
+                return true;
+            }
             seen.push(name.clone());
             types.iter().find(|s| &s.name == name).is_none_or(|info| {
                 info.parts()
                     .into_iter()
-                    .all(|ty| comparable(ty, types, seen))
+                    .all(|part| comparable(&info.part(part, args), types, seen))
             })
         }
         _ => true,
@@ -788,9 +947,8 @@ impl<'a> Checker<'a> {
     }
 
     fn join(&mut self, first: Type, second: Type, pos: Pos) -> Type {
-        let arrays = matches!((&first, &second), (Type::Array(_), Type::Array(_)));
-        if matches!(first, Type::Never | Type::Error) || arrays && fits(&first, &second) {
-            return second;
+        if let Some(both) = unify(&first, &second) {
+            return both;
         }
         self.expect(&first, &second, pos);
         first
@@ -839,8 +997,8 @@ impl<'a> Checker<'a> {
                             self.expect(&ty, &found, value_pos(value));
                             ty
                         }
-                        None if has_empty_array(&found) => {
-                            self.error(CheckErrorKind::EmptyArray, value_pos(value))
+                        None if has_unknown(&found) => {
+                            self.error(CheckErrorKind::CannotInfer(found), value_pos(value))
                         }
                         None => found,
                     };
@@ -991,13 +1149,14 @@ impl<'a> Checker<'a> {
         self.locals.iter_mut().rfind(|local| local.name == name)
     }
 
-    fn lookup(&mut self, name: &str) -> Option<Type> {
+    // The type of a variable, or of a declared function together with `true`.
+    fn lookup(&mut self, name: &str) -> Option<(Type, bool)> {
         if let Some(local) = self.local(name) {
             local.used = true;
-            return Some(local.ty.clone());
+            return Some((local.ty.clone(), false));
         }
         let (_, ty) = self.functions.iter().rfind(|(n, _)| n == name)?;
-        Some(ty.clone())
+        Some((ty.clone(), true))
     }
 
     // A reference can only be passed as an argument, taken by `let`, or read
@@ -1018,18 +1177,19 @@ impl<'a> Checker<'a> {
             ExprKind::Str(_) => Type::Str,
             ExprKind::Var(name) => self.variable(name, &[], pos),
             ExprKind::Call { name, args } => {
-                let callee = match self.lookup(name) {
-                    Some(ty) => {
+                let (callee, declared) = match self.lookup(name) {
+                    Some(found) => {
                         self.use_place(name, &[], Use::Read, pos);
-                        ty
+                        found
                     }
                     None if name == PRINT => return self.print(args, pos),
                     None => {
                         let kind = CheckErrorKind::UndefinedFunction(name.clone());
-                        self.undefined(name, kind, pos)
+                        (self.undefined(name, kind, pos), false)
                     }
                 };
-                let ty = self.call(name, callee, args, pos);
+                let bindings = declared.then(Vec::new);
+                let ty = self.call(name, callee, args, pos, bindings);
                 let loans = self.loans(args);
                 self.exclusive(loans);
                 ty
@@ -1289,7 +1449,8 @@ impl<'a> Checker<'a> {
             .split_once("::")
             .expect("a variant pattern has a qualified name");
         let types = self.types;
-        let variants = match types.iter().find(|s| s.name == enum_name).map(|s| &s.kind) {
+        let info = types.iter().find(|s| s.name == enum_name);
+        let variants = match info.map(|s| &s.kind) {
             Some(TypeKind::Enum(variants)) => Ok(variants),
             Some(TypeKind::Struct(_)) => Err(CheckErrorKind::NotAVariant(name.to_string())),
             None => Err(CheckErrorKind::UnknownType(enum_name.to_string())),
@@ -1309,6 +1470,14 @@ impl<'a> Checker<'a> {
                 return Pat::NOTHING;
             }
         };
+        let info = info.expect("the enum of a variant is declared");
+        // The fields of a value of another type are not known, and its
+        // error is reported once.
+        let (is_enum, args) = match ty {
+            Type::Named(name, args) if name == enum_name => (true, args.clone()),
+            _ => (false, vec![Type::Error; info.params.len()]),
+        };
+        let declared: Vec<Type> = declared.iter().map(|ty| info.part(ty, &args)).collect();
         if fields.len() != declared.len() {
             let kind = CheckErrorKind::PatternFields {
                 name: name.to_string(),
@@ -1323,11 +1492,11 @@ impl<'a> Checker<'a> {
         // With the wrong number of fields, the variant is still matched as if
         // the fields left out were `_`.
         pats.resize(declared.len(), Pat::Any);
-        let expected = Type::Named(enum_name.to_string());
-        self.expect(ty, &expected, pos);
-        if ty == &expected {
+        if is_enum {
             Pat::Case(index, pats)
         } else {
+            let expected = Type::Named(enum_name.to_string(), vec![Type::Never; args.len()]);
+            self.expect(ty, &expected, pos);
             Pat::NOTHING
         }
     }
@@ -1371,7 +1540,8 @@ impl<'a> Checker<'a> {
     }
 
     fn struct_literal(&mut self, name: &str, fields: &[(String, Pos, Expr)], pos: Pos) -> Type {
-        let info = self.types.iter().find(|s| s.name == name);
+        let types = self.types;
+        let info = types.iter().find(|s| s.name == name);
         let Some(TypeKind::Struct(declared)) = info.map(|info| &info.kind) else {
             let kind = match info {
                 Some(_) => CheckErrorKind::NotAStruct(name.to_string()),
@@ -1383,12 +1553,22 @@ impl<'a> Checker<'a> {
             }
             return Type::Error;
         };
+        let info = info.expect("a struct is declared");
+        let found: Vec<Type> = fields
+            .iter()
+            .map(|(_, _, value)| self.expr(value))
+            .collect();
+        let mut bindings = Vec::new();
+        for ((field, _, _), found) in fields.iter().zip(&found) {
+            if let Some((_, ty)) = declared.iter().find(|(n, _)| n == field) {
+                bind(ty, found, &mut bindings);
+            }
+        }
         for (i, (field, field_pos, value)) in fields.iter().enumerate() {
-            let found = self.expr(value);
             if fields[..i].iter().any(|(other, _, _)| other == field) {
                 self.error(CheckErrorKind::DuplicateField(field.clone()), *field_pos);
             } else if let Some((_, ty)) = declared.iter().find(|(n, _)| n == field) {
-                self.expect(ty, &found, value_pos(value));
+                self.expect(&substitute(ty, &bindings), &found[i], value_pos(value));
             } else {
                 let kind = CheckErrorKind::UnknownField {
                     field: field.clone(),
@@ -1406,10 +1586,25 @@ impl<'a> Checker<'a> {
                 self.error(kind, pos);
             }
         }
-        Type::Named(name.to_string())
+        let args = info
+            .params
+            .iter()
+            .map(|param| substitute(&Type::Param(param.clone()), &bindings));
+        Type::Named(name.to_string(), args.collect())
     }
 
-    fn call(&mut self, name: &str, callee: Type, args: &[Expr], pos: Pos) -> Type {
+    // `bindings` are the types known for the type parameters of a declared
+    // function, which the arguments add to. A function in a variable has
+    // none, as the type parameters in its type belong to the function that
+    // declares the variable.
+    fn call(
+        &mut self,
+        name: &str,
+        callee: Type,
+        args: &[Expr],
+        pos: Pos,
+        bindings: Option<Vec<(String, Type)>>,
+    ) -> Type {
         let Type::Fn { params, ret } = callee else {
             if callee != Type::Error {
                 self.error(CheckErrorKind::NotAFunction(callee), pos);
@@ -1425,13 +1620,30 @@ impl<'a> Checker<'a> {
             };
             self.error(kind, pos);
             self.args(args);
+            return match bindings {
+                Some(bindings) => substitute(&ret, &bindings),
+                None => *ret,
+            };
+        }
+        let mut found: Vec<Type> = args.iter().map(|arg| self.expr_or_ref(arg)).collect();
+        let Some(mut bindings) = bindings else {
+            for ((arg, param), found) in args.iter().zip(&params).zip(&found) {
+                self.expect(param, found, value_pos(arg));
+            }
             return *ret;
+        };
+        // A type parameter stands for the type of a value, so a reference
+        // passed for it could outlive what it borrows.
+        for ((arg, param), found) in args.iter().zip(&params).zip(&mut found) {
+            if let (Type::Param(_), Type::Ref { .. }) = (param, &found) {
+                *found = self.error(CheckErrorKind::RefForTypeParam, value_pos(arg));
+            }
+            bind(param, found, &mut bindings);
         }
-        for (arg, param) in args.iter().zip(&params) {
-            let found = self.expr_or_ref(arg);
-            self.expect(param, &found, value_pos(arg));
+        for ((arg, param), found) in args.iter().zip(&params).zip(&found) {
+            self.expect(&substitute(param, &bindings), found, value_pos(arg));
         }
-        *ret
+        substitute(&ret, &bindings)
     }
 
     fn args(&mut self, args: &[Expr]) {
@@ -1540,9 +1752,11 @@ impl<'a> Checker<'a> {
             ty = match (ty, step) {
                 (Type::Array(element), Access::Index(_)) => *element,
                 (ty @ (Type::Str | Type::Array(_)), Access::Slice { .. }) => ty,
-                (Type::Named(name), Access::Field(field)) => self.field(&name, field, *step_pos),
-                (Type::Named(name), Access::Method { name: method, args }) => {
-                    self.method(&name, method, args, receiver, *step_pos)
+                (Type::Named(name, type_args), Access::Field(field)) => {
+                    self.field(&name, &type_args, field, *step_pos)
+                }
+                (ty @ Type::Named(..), Access::Method { name: method, args }) => {
+                    self.method(ty, method, args, receiver, *step_pos)
                 }
                 (ty @ (Type::Str | Type::Array(_)), Access::Method { name: method, args }) => {
                     self.builtin_method(ty, method, args, receiver, *step_pos)
@@ -1567,11 +1781,13 @@ impl<'a> Checker<'a> {
         ty
     }
 
-    fn field(&mut self, name: &str, field: &str, pos: Pos) -> Type {
-        let info = self.types.iter().find(|s| s.name == name);
+    fn field(&mut self, name: &str, args: &[Type], field: &str, pos: Pos) -> Type {
+        let types = self.types;
+        let info = types.iter().find(|s| s.name == name);
         let info = info.expect("a named type is declared");
         let TypeKind::Struct(fields) = &info.kind else {
-            return self.error(CheckErrorKind::NoFields(Type::Named(name.to_string())), pos);
+            let ty = Type::Named(name.to_string(), args.to_vec());
+            return self.error(CheckErrorKind::NoFields(ty), pos);
         };
         let Some(place) = fields.iter().position(|(n, _)| n == field) else {
             let kind = CheckErrorKind::UnknownField {
@@ -1581,7 +1797,7 @@ impl<'a> Checker<'a> {
             return self.error(kind, pos);
         };
         self.resolved.fields.insert(pos, place);
-        fields[place].1.clone()
+        info.part(&fields[place].1, args)
     }
 
     // `a.push(v)` and `c.inc()`, where `inc` takes `&mut self`, borrow `a` and
@@ -1605,8 +1821,10 @@ impl<'a> Checker<'a> {
 
     // A variable read on its own or at the start of `a[i].x`. A method called
     // right on the place in it uses the place as its receiver instead.
+    // A generic function as a value leaves its type parameters unknown, as
+    // in `fn(_) -> _`.
     fn variable(&mut self, name: &str, path: &[(Pos, Access)], pos: Pos) -> Type {
-        let Some(ty) = self.lookup(name) else {
+        let Some((ty, declared)) = self.lookup(name) else {
             return self.undefined(
                 name,
                 CheckErrorKind::UndefinedVariable(name.to_string()),
@@ -1620,7 +1838,7 @@ impl<'a> Checker<'a> {
         if !matches!(path.get(end), Some((_, Access::Method { .. }))) {
             self.use_place(name, &path[..end], Use::Read, pos);
         }
-        ty
+        if declared { substitute(&ty, &[]) } else { ty }
     }
 
     // A name that is not declared. `kind` is the error for a name without
@@ -1646,16 +1864,19 @@ impl<'a> Checker<'a> {
 
     fn method(
         &mut self,
-        name: &str,
+        ty: Type,
         method: &str,
         args: &[Expr],
         receiver: Option<Receiver>,
         pos: Pos,
     ) -> Type {
+        let Type::Named(name, _) = &ty else {
+            unreachable!("only structs and enums have methods");
+        };
         let full = qualified_name(name, method);
         let is_method = self.methods.contains(&full);
-        let ty = self.functions.iter().rev().find(|(f, _)| *f == full);
-        let Some((_, ty)) = ty.filter(|_| is_method) else {
+        let found = self.functions.iter().rev().find(|(f, _)| *f == full);
+        let Some((_, callee)) = found.filter(|_| is_method) else {
             self.args(args);
             let kind = CheckErrorKind::UnknownMethod {
                 method: method.to_string(),
@@ -1663,7 +1884,7 @@ impl<'a> Checker<'a> {
             };
             return self.error(kind, pos);
         };
-        let Type::Fn { params, ret } = ty.clone() else {
+        let Type::Fn { params, ret } = callee.clone() else {
             panic!("a method is a function");
         };
         let mut loans = Vec::new();
@@ -1683,11 +1904,17 @@ impl<'a> Checker<'a> {
         self.resolved
             .methods
             .insert(pos, Method::User { name: full, borrow });
+        // The method may be declared for some of the types that the type
+        // arguments make, as in `impl Pair<int>`.
+        let receiver_ty = auto_deref(params[0].clone());
+        let mut bindings = Vec::new();
+        bind(&receiver_ty, &ty, &mut bindings);
+        self.expect(&substitute(&receiver_ty, &bindings), &ty, pos);
         let callee = Type::Fn {
             params: params[1..].to_vec(),
             ret,
         };
-        let ty = self.call(method, callee, args, pos);
+        let ty = self.call(method, callee, args, pos, Some(bindings));
         loans.extend(self.loans(args));
         self.exclusive(loans);
         ty
@@ -1730,7 +1957,7 @@ impl<'a> Checker<'a> {
             params,
             ret: Box::new(ret),
         };
-        self.call(method, callee, args, pos)
+        self.call(method, callee, args, pos, None)
     }
 
     // The type of a variable, possibly followed by indexes and fields, that is
@@ -1821,7 +2048,7 @@ impl<'a> Checker<'a> {
                     }
                     ty
                 } else {
-                    let ty = self.lookup(name).expect("only a local is borrowed");
+                    let (ty, _) = self.lookup(name).expect("only a local is borrowed");
                     let ty = if path.is_empty() { ty } else { auto_deref(ty) };
                     self.access(ty, target.pos, path, None)
                 }
@@ -1856,8 +2083,8 @@ impl<'a> Checker<'a> {
         };
         let ty = self.expr(array);
         let pos = value_pos(array);
-        if has_empty_array(&ty) {
-            return self.error(CheckErrorKind::EmptyArray, pos);
+        if has_unknown(&ty) {
+            return self.error(CheckErrorKind::CannotInfer(ty), pos);
         }
         match ty {
             Type::Array(element) => *element,
@@ -2051,6 +2278,43 @@ mod tests {
                  total
              }
              sum(L::N)",
+            "enum O<T> { S(T), N }
+             fn or<T>(o: O<T>, d: T) -> T { match o { O::S(x) => x, O::N => d } }
+             let a: [int] = [];
+             or(O::S(1), 2) + or(O::N, 3);
+             let n: O<[int]> = O::N;
+             or(n, [1]).len() + or(O::S(a), []).len();
+             let o = if true { O::N } else { O::S(\"a\") };
+             o == O::N",
+            "struct P<A, B> { a: A, b: B }
+             impl<A, B> P<A, B> {
+                 fn swap(self) -> P<B, A> { P { a: self.b, b: self.a } }
+                 fn set<C>(self, c: C) -> P<C, B> { P { a: c, b: self.b } }
+             }
+             impl P<int, int> { fn sum(&self) -> int { self.a + self.b } }
+             let p = P { a: 1, b: \"x\" }.swap();
+             let s: str = p.a;
+             let mut q = p.set(2).swap().set(3);
+             q.b = 4;
+             q.sum()",
+            "struct S<T> { items: [T] }
+             impl<T> S<T> {
+                 fn new() -> S<T> { S { items: [] } }
+                 fn push(&mut self, x: T) { self.items.push(x); }
+             }
+             fn map<T, U>(a: [T], f: fn(T) -> U) -> [U] {
+                 let mut out: [U] = [];
+                 for x in a { out.push(f(x)); }
+                 out
+             }
+             fn neg(x: int) -> bool { x < 0 }
+             let mut s: S<bool> = S::new();
+             for b in map([1, -1], neg) { s.push(b); }
+             s.items",
+            "enum L<T> { C(T, [L<T>]), N } enum O<T> { S(T), N }
+             struct W { o: O<[W]> }
+             fn len<T>(l: L<T>) -> int { match l { L::C(_, r) => 1 + len(r[0]), L::N => 0 } }
+             len(L::C(true, [L::N]))",
         ] {
             assert_eq!(check_program(input).errors, [], "{input}");
         }
@@ -2488,13 +2752,10 @@ mod tests {
     #[test]
     fn array_errors() {
         assert_eq!(error("[1, true]"), "1:5: expected int, found bool");
-        assert_eq!(
-            error("let a = [];"),
-            "1:9: cannot infer the type of an empty array"
-        );
+        assert_eq!(error("let a = [];"), "1:9: type annotations needed for [_]");
         assert_eq!(
             error("let mut a = [[]]; a[0] = [1];"),
-            "1:13: cannot infer the type of an empty array"
+            "1:13: type annotations needed for [[_]]"
         );
         assert_eq!(error("1[0]"), "1:1: cannot index a value of type int");
         assert_eq!(error("[1][0][0]"), "1:4: cannot index a value of type int");
@@ -2665,11 +2926,11 @@ mod tests {
         );
         assert_eq!(
             error("for x in [] {}"),
-            "1:10: cannot infer the type of an empty array"
+            "1:10: type annotations needed for [_]"
         );
         assert_eq!(
             error("for x in [[]] {}"),
-            "1:10: cannot infer the type of an empty array"
+            "1:10: type annotations needed for [[_]]"
         );
         assert_eq!(
             error("for x in [1] { x = 2; }"),
@@ -3264,6 +3525,83 @@ mod tests {
         assert_eq!(
             error(&format!("{e}while let E::A(x) = E::B {{ x; }} x")),
             "1:54: undefined variable: x"
+        );
+    }
+
+    #[test]
+    fn generic_errors() {
+        let o = "enum O<T> { S(T), N } ";
+        assert_eq!(
+            error(&format!("{o}let x = O::N;")),
+            "1:31: type annotations needed for O<_>"
+        );
+        assert_eq!(
+            error(&format!("{o}let f = O::S;")),
+            "1:31: type annotations needed for fn(_) -> O<_>"
+        );
+        assert_eq!(
+            error(&format!("{o}let x: O = O::N;")),
+            "1:30: O expects 1 type argument, got 0"
+        );
+        assert_eq!(
+            error(&format!("{o}fn f(x: O<int, int>) {{}}")),
+            "1:31: O expects 1 type argument, got 2"
+        );
+        assert_eq!(
+            error(&format!("{o}let x: O<int> = O::S(\"a\");")),
+            "1:39: expected O<int>, found O<str>"
+        );
+        assert_eq!(
+            error(&format!("{o}match 1 {{ O::S(_) => 1, _ => 2 }}")),
+            "1:33: expected int, found O<_>"
+        );
+        assert_eq!(
+            error(&format!("{o}let a: [O<fn()>] = []; a == a;")),
+            "1:48: cannot compare values of type [O<fn()>]"
+        );
+        assert_eq!(
+            error(&format!("{o}struct S {{ o: O<S> }}")),
+            "1:30: recursive type: S"
+        );
+    }
+
+    #[test]
+    fn generic_function_errors() {
+        assert_eq!(
+            error("fn f<T>(a: T, b: T) -> T { a } f(1, \"a\");"),
+            "1:37: expected int, found str"
+        );
+        assert_eq!(
+            error("fn f<T>(a: T, b: T) -> bool { a == b }"),
+            "1:33: cannot compare values of type T"
+        );
+        assert_eq!(
+            error("fn f<T>(a: T) -> int { a + 1 }"),
+            "1:24: expected int, found T"
+        );
+        assert_eq!(
+            error("fn f<T>(_a: T) -> T { 1 }"),
+            "1:23: expected T, found int"
+        );
+        assert_eq!(
+            error("fn id<T>(x: T) -> T { x } let g: fn(int) -> int = id;"),
+            "1:51: expected fn(int) -> int, found fn(_) -> _"
+        );
+        assert_eq!(
+            error("fn n<T>() -> [T] { [] } let a: [int] = n(); let b = n();"),
+            "1:53: type annotations needed for [_]"
+        );
+        assert_eq!(
+            error("fn id<T>(x: T) -> T { x } fn g(_r: &int) {} let a = 1; g(id(&a));"),
+            "1:61: a type parameter cannot stand for a reference"
+        );
+        assert_eq!(
+            error("struct P<T> { x: T } impl P {}"),
+            "1:27: P expects 1 type argument, got 0"
+        );
+        assert_eq!(
+            error("struct P<T> { x: T } impl P<int> { fn f(self) {} } P { x: \"a\" }.f();"),
+            "1:65: expected P<int>, found P<str>"
         );
     }
 

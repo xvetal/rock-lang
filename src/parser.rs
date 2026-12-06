@@ -25,6 +25,7 @@ pub enum ParseErrorKind {
     Unexpected(Token),
     IntegerTooLarge,
     EmptyRange,
+    DuplicateTypeParam(String),
     NestedFn,
     NestedStruct,
     NestedEnum,
@@ -58,6 +59,9 @@ impl fmt::Display for ParseErrorKind {
             ParseErrorKind::Unexpected(token) => write!(f, "unexpected '{token}'"),
             ParseErrorKind::IntegerTooLarge => write!(f, "integer literal is too large"),
             ParseErrorKind::EmptyRange => write!(f, "range pattern matches no value"),
+            ParseErrorKind::DuplicateTypeParam(name) => {
+                write!(f, "type parameter {name} is declared twice")
+            }
             ParseErrorKind::NestedFn => {
                 write!(f, "functions can only be declared at the top level")
             }
@@ -99,7 +103,9 @@ pub struct Parser {
     // False in the condition of `if` and `while` and after `in`, where
     // `x {` starts the body, not a struct literal.
     struct_literals: bool,
-    type_names: Vec<(String, Pos)>,
+    type_names: Vec<(String, usize, Pos)>,
+    // The type parameters of the declaration being parsed.
+    type_params: Vec<String>,
     errors: Vec<ParseError>,
     depth: usize,
 }
@@ -114,6 +120,7 @@ impl Parser {
             in_loop: false,
             struct_literals: true,
             type_names: Vec::new(),
+            type_params: Vec::new(),
             errors: Vec::new(),
             depth: 0,
         }
@@ -282,11 +289,25 @@ impl Parser {
         Ok(Stmt::Fn(self.function(None)?))
     }
 
-    // `receiver` is the struct of the `impl` block that declares the function.
-    fn function(&mut self, receiver: Option<&str>) -> Result<FnDecl, ParseError> {
+    // `receiver` is the type of the `impl` block that declares the function.
+    fn function(&mut self, receiver: Option<&Type>) -> Result<FnDecl, ParseError> {
         self.advance();
         let pos = self.peek_pos();
         let name = self.ident("function name after 'fn'")?;
+        let outer = self.type_params.len();
+        let result = self
+            .type_params()
+            .and_then(|_| self.signature_and_body(name, pos, receiver));
+        self.type_params.truncate(outer);
+        result
+    }
+
+    fn signature_and_body(
+        &mut self,
+        name: String,
+        pos: Pos,
+        receiver: Option<&Type>,
+    ) -> Result<FnDecl, ParseError> {
         self.expect(Token::LParen, "'('")?;
         let mut receiver = receiver.filter(|_| self.takes_self());
         let method = receiver.is_some();
@@ -325,7 +346,7 @@ impl Parser {
             .is_some_and(|t| t.token == Token::SelfValue)
     }
 
-    fn self_param(&mut self, ty: &str) -> Result<Param, ParseError> {
+    fn self_param(&mut self, ty: &Type) -> Result<Param, ParseError> {
         let borrowed = self.peek() == &Token::Amp;
         if borrowed {
             self.advance();
@@ -333,7 +354,7 @@ impl Parser {
         let mutable = self.mutable();
         let pos = self.peek_pos();
         self.expect(Token::SelfValue, "'self'")?;
-        let mut ty = Type::Named(ty.to_string());
+        let mut ty = ty.clone();
         if borrowed {
             ty = Type::Ref {
                 target: Box::new(ty),
@@ -352,9 +373,15 @@ impl Parser {
     // statement would be, so the methods after it are still parsed.
     fn impl_decl(&mut self) -> Result<Stmt, ParseError> {
         self.advance();
+        let result = self.type_params().and_then(|_| self.impl_body());
+        self.type_params.clear();
+        result
+    }
+
+    fn impl_body(&mut self) -> Result<Stmt, ParseError> {
         let pos = self.peek_pos();
         let name = self.ident("type name after 'impl'")?;
-        self.type_names.push((name.clone(), pos));
+        let ty = self.named_type(name.clone(), pos)?;
         self.expect(Token::LBrace, "'{'")?;
         let mut methods = Vec::new();
         loop {
@@ -364,7 +391,7 @@ impl Parser {
                     self.advance();
                     return Ok(Stmt::Impl(ImplDecl { name, pos, methods }));
                 }
-                Token::Fn => match self.function(Some(&name)) {
+                Token::Fn => match self.function(Some(&ty)) {
                     Ok(method) => methods.push(method),
                     Err(error) => self.recover(error, start),
                 },
@@ -388,22 +415,56 @@ impl Parser {
         self.advance();
         let pos = self.peek_pos();
         let name = self.ident("struct name after 'struct'")?;
-        self.expect(Token::LBrace, "'{'")?;
-        let fields = self.list(Token::RBrace, Self::field)?;
-        Ok(Stmt::Struct(StructDecl { name, pos, fields }))
+        let result = self.type_params().and_then(|type_params| {
+            self.expect(Token::LBrace, "'{'")?;
+            let fields = self.list(Token::RBrace, Self::field)?;
+            Ok(Stmt::Struct(StructDecl {
+                name,
+                pos,
+                type_params,
+                fields,
+            }))
+        });
+        self.type_params.clear();
+        result
     }
 
     fn enum_decl(&mut self) -> Result<Stmt, ParseError> {
         self.advance();
         let pos = self.peek_pos();
         let name = self.ident("enum name after 'enum'")?;
-        self.expect(Token::LBrace, "'{'")?;
-        let variants = self.list(Token::RBrace, Self::variant)?;
-        Ok(Stmt::Enum(EnumDecl {
-            name,
-            pos,
-            variants,
-        }))
+        let result = self.type_params().and_then(|type_params| {
+            self.expect(Token::LBrace, "'{'")?;
+            let variants = self.list(Token::RBrace, Self::variant)?;
+            Ok(Stmt::Enum(EnumDecl {
+                name,
+                pos,
+                type_params,
+                variants,
+            }))
+        });
+        self.type_params.clear();
+        result
+    }
+
+    // `<A, B>` after the name of a declaration, which makes `A` and `B` types
+    // until its end. A method cannot reuse a type parameter of its `impl`,
+    // which its parameters may already have.
+    fn type_params(&mut self) -> Result<Vec<String>, ParseError> {
+        if self.peek() != &Token::Lt {
+            return Ok(Vec::new());
+        }
+        self.advance();
+        let params = self.list(Token::Gt, |p| {
+            let pos = p.peek_pos();
+            let name = p.ident("type parameter name")?;
+            if p.type_params.contains(&name) {
+                return Err(ParseErrorKind::DuplicateTypeParam(name).at(pos));
+            }
+            p.type_params.push(name.clone());
+            Ok(name)
+        })?;
+        Ok(params)
     }
 
     fn variant(&mut self) -> Result<Variant, ParseError> {
@@ -464,10 +525,8 @@ impl Parser {
                 "int" => Ok(Type::Int),
                 "bool" => Ok(Type::Bool),
                 "str" => Ok(Type::Str),
-                _ => {
-                    self.type_names.push((name.clone(), pos));
-                    Ok(Type::Named(name))
-                }
+                _ if self.type_params.contains(&name) => Ok(Type::Param(name)),
+                _ => self.named_type(name, pos),
             },
             Token::LParen => {
                 self.expect(Token::RParen, "')'")?;
@@ -482,6 +541,18 @@ impl Parser {
             }
             .at(pos)),
         }
+    }
+
+    // A struct or an enum, with type arguments if `<` follows its name.
+    fn named_type(&mut self, name: String, pos: Pos) -> Result<Type, ParseError> {
+        let args = if self.peek() == &Token::Lt {
+            self.advance();
+            self.nested(|p| p.list(Token::Gt, Self::ty))?
+        } else {
+            Vec::new()
+        };
+        self.type_names.push((name.clone(), args.len(), pos));
+        Ok(Type::Named(name, args))
     }
 
     // The type of a parameter or a variable, the only types that can be
@@ -1118,6 +1189,7 @@ impl Parser {
                     let what = match close {
                         Token::RBracket => "',' or ']'",
                         Token::RBrace => "',' or '}'",
+                        Token::Gt => "',' or '>'",
                         _ => "',' or ')'",
                     };
                     return Err(ParseErrorKind::Expected { what, found: other }.at(pos));
@@ -1249,7 +1321,7 @@ mod tests {
         program
             .type_names
             .iter_mut()
-            .for_each(|(_, pos)| *pos = NO_POS);
+            .for_each(|(_, _, pos)| *pos = NO_POS);
         Ok(program)
     }
 
@@ -1601,6 +1673,11 @@ mod tests {
             ret,
             body,
         })
+    }
+
+    // A struct or an enum without type arguments.
+    fn named(name: &str) -> Type {
+        Type::Named(name.to_string(), Vec::new())
     }
 
     fn parse_type(input: &str) -> Result<Type, ParseError> {
@@ -2577,10 +2654,12 @@ mod tests {
             "fn(int, fn(int) -> bool) -> fn() -> int",
             "[[str]]",
             "fn([int]) -> [bool]",
+            "Pair<int, [Option<str>]>",
+            "Option<Option<int>>",
         ] {
             assert_eq!(parse_type(source).unwrap().to_string(), source);
         }
-        assert_eq!(Type::Never.to_string(), "!");
+        assert_eq!(Type::Never.to_string(), "_");
     }
 
     #[test]
@@ -2644,19 +2723,21 @@ mod tests {
                     Stmt::Struct(StructDecl {
                         name: "P".to_string(),
                         pos: NO_POS,
+                        type_params: vec![],
                         fields: vec![
                             field("x", Type::Int),
-                            field("kids", Type::Array(Box::new(Type::Named("P".to_string())))),
+                            field("kids", Type::Array(Box::new(named("P")))),
                         ],
                     }),
                     Stmt::Struct(StructDecl {
                         name: "E".to_string(),
                         pos: NO_POS,
+                        type_params: vec![],
                         fields: vec![],
                     }),
                 ],
                 expr: None,
-                type_names: vec![("P".to_string(), NO_POS)]
+                type_names: vec![("P".to_string(), 0, NO_POS)]
             })
         );
     }
@@ -2668,13 +2749,14 @@ mod tests {
             pos: NO_POS,
             fields,
         };
-        let shape = Type::Named("Shape".to_string());
+        let shape = named("Shape");
         assert_eq!(
             parse_program("enum Shape { Circle(int), Pair(Shape, [Shape]), Empty }"),
             Ok(Program {
                 stmts: vec![Stmt::Enum(EnumDecl {
                     name: "Shape".to_string(),
                     pos: NO_POS,
+                    type_params: vec![],
                     variants: vec![
                         variant("Circle", vec![Type::Int]),
                         variant("Pair", vec![shape.clone(), Type::Array(Box::new(shape))]),
@@ -2682,7 +2764,10 @@ mod tests {
                     ],
                 })],
                 expr: None,
-                type_names: vec![("Shape".to_string(), NO_POS), ("Shape".to_string(), NO_POS)]
+                type_names: vec![
+                    ("Shape".to_string(), 0, NO_POS),
+                    ("Shape".to_string(), 0, NO_POS)
+                ]
             })
         );
         assert_eq!(
@@ -2891,7 +2976,7 @@ mod tests {
     fn impl_declaration() {
         let Stmt::Fn(len) = fn_decl(
             "len",
-            &[("self", Type::Named("P".to_string()))],
+            &[("self", named("P"))],
             Type::Int,
             block(vec![], Some(accessed(var("self"), vec![field("x")]))),
         ) else {
@@ -2899,7 +2984,7 @@ mod tests {
         };
         let Stmt::Fn(mut add) = fn_decl(
             "add",
-            &[("self", Type::Named("P".to_string())), ("n", Type::Int)],
+            &[("self", named("P")), ("n", Type::Int)],
             Type::Unit,
             block(vec![], None),
         ) else {
@@ -2909,13 +2994,13 @@ mod tests {
         let Stmt::Fn(new) = fn_decl(
             "new",
             &[("x", Type::Int)],
-            Type::Named("P".to_string()),
+            named("P"),
             block(vec![], Some(literal("P", vec![("x", var("x"))]))),
         ) else {
             panic!("fn_decl makes a function");
         };
         let ref_self = |mutable| Type::Ref {
-            target: Box::new(Type::Named("P".to_string())),
+            target: Box::new(named("P")),
             mutable,
         };
         let Stmt::Fn(inc) = fn_decl(
@@ -2946,8 +3031,61 @@ mod tests {
                     methods: vec![len, add, new, inc, get],
                 })],
                 expr: None,
-                type_names: vec![("P".to_string(), NO_POS), ("P".to_string(), NO_POS)]
+                type_names: vec![("P".to_string(), 0, NO_POS), ("P".to_string(), 0, NO_POS)]
             })
+        );
+    }
+
+    #[test]
+    fn generic_declarations() {
+        let program = parse_program(
+            "enum O<T> { S(T), N } struct P<A, B> { a: A, b: O<B> }
+             fn f<T>(x: T) -> [T] { [] } impl<T> P<T, int> { fn get(self) -> T { self.a } }
+             let t: T = 1;",
+        )
+        .unwrap();
+        let param = |name: &str| Type::Param(name.to_string());
+        let [
+            Stmt::Enum(o),
+            Stmt::Struct(p),
+            Stmt::Fn(f),
+            Stmt::Impl(methods),
+            Stmt::Let { ty, .. },
+        ] = &program.stmts[..]
+        else {
+            panic!("expected four declarations and a let");
+        };
+        assert_eq!(o.type_params, ["T"]);
+        assert_eq!(o.variants[0].fields, [param("T")]);
+        assert_eq!(p.type_params, ["A", "B"]);
+        assert_eq!(
+            p.fields[1].ty,
+            Type::Named("O".to_string(), vec![param("B")])
+        );
+        assert_eq!(
+            f.ty(),
+            Type::Fn {
+                params: vec![param("T")],
+                ret: Box::new(Type::Array(Box::new(param("T")))),
+            }
+        );
+        let self_ty = Type::Named("P".to_string(), vec![param("T"), Type::Int]);
+        assert_eq!(
+            methods.methods[0].ty(),
+            Type::Fn {
+                params: vec![self_ty],
+                ret: Box::new(param("T")),
+            }
+        );
+        // A type parameter is a type only inside its declaration.
+        assert_eq!(ty, &Some(named("T")));
+        assert_eq!(
+            program.type_names,
+            [
+                ("O".to_string(), 1, NO_POS),
+                ("P".to_string(), 2, NO_POS),
+                ("T".to_string(), 0, NO_POS)
+            ]
         );
     }
 
@@ -3136,8 +3274,8 @@ mod tests {
         assert_eq!(
             program.type_names,
             [
-                ("Q".to_string(), Pos { line: 2, col: 7 }),
-                ("R".to_string(), Pos { line: 3, col: 11 })
+                ("Q".to_string(), 0, Pos { line: 2, col: 7 }),
+                ("R".to_string(), 0, Pos { line: 3, col: 11 })
             ]
         );
         let [Stmt::Struct(decl), Stmt::Let { value, .. }] = &program.stmts[..] else {
@@ -4078,6 +4216,34 @@ mod tests {
         assert_eq!(
             parse_program("*r.x = 1;"),
             Err(at(ParseErrorKind::Unexpected(Token::Eq), 1, 6))
+        );
+    }
+
+    #[test]
+    fn generic_declaration_errors() {
+        assert_eq!(
+            errors("enum E<T, T> { A }")[0],
+            "1:11: type parameter T is declared twice"
+        );
+        assert_eq!(
+            errors("impl<T> P<T> { fn f<U, T>() {} }")[0],
+            "1:24: type parameter T is declared twice"
+        );
+        assert_eq!(
+            errors("fn f<1>() {}")[0],
+            "1:6: expected type parameter name, found '1'"
+        );
+        assert_eq!(
+            errors("struct S<T { x: T }")[0],
+            "1:12: expected ',' or '>', found '{'"
+        );
+        assert_eq!(
+            errors("fn f() -> O<int { 1 }")[0],
+            "1:17: expected ',' or '>', found '{'"
+        );
+        assert_eq!(
+            errors("impl<T> {}")[0],
+            "1:9: expected type name after 'impl', found '{'"
         );
     }
 
