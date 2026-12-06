@@ -150,9 +150,17 @@ fn checked(result: Option<i64>) -> Result<Value, RuntimeErrorKind> {
         .ok_or(RuntimeErrorKind::IntegerOverflow)
 }
 
+// `false` comes before `true`, and a shorter array before a longer one
+// that starts with the same elements.
 fn order(l: &Value, r: &Value) -> Ordering {
     match (l, r) {
         (Value::Str(l), Value::Str(r)) => l.cmp(r),
+        (Value::Bool(l), Value::Bool(r)) => l.cmp(r),
+        (Value::Array(l), Value::Array(r)) | (Value::Tuple(l), Value::Tuple(r)) => (l.iter())
+            .zip(r.iter())
+            .map(|(l, r)| order(l, r))
+            .find(|ordering| ordering.is_ne())
+            .unwrap_or_else(|| l.len().cmp(&r.len())),
         _ => l.as_int().cmp(&r.as_int()),
     }
 }

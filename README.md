@@ -8,7 +8,7 @@ Version 0.19.0: programs are statically typed and type-checked before they run, 
 
 - Integer, boolean and string literals, `+ - * / %`, unary minus, parentheses
 - Strings with the escapes `\n`, `\t`, `\\` and `\"`, concatenation with `+`, and comparison by character codes
-- Comparisons `== != < <= > >=` and logical `! && ||` with short-circuit
+- Comparisons `== != < <= > >=` and logical `! && ||` with short-circuit; `<` orders numbers, strings, `false` before `true`, and arrays and tuples by their first elements that differ
 - Operator precedence and left associativity
 - Variables with `let`, immutable unless declared with `let mut`, with an optional type such as `let a: [int] = [];`, including shadowing, assignment `x = value` and compound assignment `x += v`, which are expressions of type `()`, as in `Ok(n) => total += n,` (also `-=`, `*=`, `/=`, `%=`)
 - Line comments `// ...`

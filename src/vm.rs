@@ -1721,6 +1721,27 @@ mod tests {
     }
 
     #[test]
+    fn ordering() {
+        assert_eq!(
+            output(
+                r#"print(false < true);
+                 print([1, 2] < [1, 2, 0]);
+                 print([2] > [1, 9]);
+                 print((1, "b") <= (1, "a"));
+                 let e: [int] = [];
+                 print(e < [0]);
+                 fn max<T: Ord>(a: [T]) -> T {
+                     let mut best = a[0];
+                     for x in a { if x > best { best = x; } }
+                     best
+                 }
+                 print(max([(1, [true]), (2, []), (2, [false])]));"#
+            ),
+            "true\ntrue\ntrue\nfalse\ntrue\n(2, [false])\n"
+        );
+    }
+
+    #[test]
     fn functions_shadow_print() {
         assert_eq!(output("fn print(x: int) -> int { x } print(1);"), "");
     }

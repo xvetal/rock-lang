@@ -971,19 +971,16 @@ fn comparable(ty: &Type, types: &[TypeInfo], seen: &mut Vec<String>) -> bool {
     }
 }
 
-// The types whose values `<` can compare, and those not known yet.
+// The types whose values `<` can compare, and those not known yet. Arrays
+// and tuples are ordered by their first elements that differ.
 fn ordered(ty: &Type) -> bool {
-    matches!(
-        ty,
-        Type::Int
-            | Type::Str
-            | Type::Never
-            | Type::Error
-            | Type::Param {
-                bound: Some(Bound::Ord),
-                ..
-            }
-    )
+    match ty {
+        Type::Int | Type::Str | Type::Bool | Type::Never | Type::Error => true,
+        Type::Param { bound, .. } => *bound == Some(Bound::Ord),
+        Type::Array(element) => ordered(element),
+        Type::Tuple(parts) => parts.iter().all(ordered),
+        _ => false,
+    }
 }
 
 // `print` takes an argument of any type, which a function type cannot
@@ -1870,25 +1867,17 @@ impl<'a> Checker<'a> {
             }
             return Type::Bool;
         }
-        let order = matches!(
+        if matches!(
             op,
             BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
-        );
-        // Only `T: Ord` gives an order to the values of a type parameter.
-        let param = [&left_ty, &right_ty]
-            .into_iter()
-            .find(|ty| matches!(ty, Type::Param { .. }))
-            .cloned();
-        if order && let Some(param) = param {
-            if ordered(&param) {
-                self.join(left_ty, right_ty, value_pos(right));
-            } else {
-                self.error(CheckErrorKind::CannotOrder(param), pos);
+        ) {
+            let ty = self.join(left_ty, right_ty, value_pos(right));
+            if !ordered(&ty) {
+                self.error(CheckErrorKind::CannotOrder(ty), pos);
             }
             return Type::Bool;
         }
-        let strings =
-            (order || *op == BinaryOp::Add) && (left_ty == Type::Str || right_ty == Type::Str);
+        let strings = *op == BinaryOp::Add && (left_ty == Type::Str || right_ty == Type::Str);
         let operand = if strings { Type::Str } else { Type::Int };
         self.expect(&operand, &left_ty, left_pos);
         self.expect(&operand, &right_ty, value_pos(right));
@@ -2533,6 +2522,9 @@ mod tests {
             "fn max<T: Ord>(a: T, b: T) -> T { if a >= b { a } else { b } }
              fn min<U: Ord>(a: U, b: U) -> U { if max(a, b) == a { b } else { a } }
              min(1, 2) < max(3, 4) && min(\"a\", \"b\") <= \"a\"",
+            "fn max<T: Ord>(a: T, b: T) -> T { if a >= b { a } else { b } }
+             let e: [int] = [];
+             false < true && [(1, [true])] < [(2, [])] && e < [] && max(e, [1]) > []",
         ] {
             assert_eq!(check_program(input).errors, [], "{input}");
         }
@@ -2774,7 +2766,7 @@ mod tests {
         assert_eq!(error("1 +\n  true"), "2:3: expected int, found bool");
         assert_eq!(error("-false"), "1:2: expected int, found bool");
         assert_eq!(error("!1"), "1:2: expected bool, found int");
-        assert_eq!(error("false < 1"), "1:1: expected int, found bool");
+        assert_eq!(error("false < 1"), "1:9: expected bool, found int");
         assert_eq!(error("true && 1"), "1:9: expected bool, found int");
         assert_eq!(error("1 || true"), "1:1: expected bool, found int");
         assert_eq!(error("print(1) + 1"), "1:1: expected int, found ()");
@@ -2884,7 +2876,7 @@ mod tests {
     #[test]
     fn several_errors() {
         assert_eq!(
-            errors("false < true"),
+            errors("false - true"),
             [
                 "1:1: expected int, found bool",
                 "1:9: expected int, found bool"
@@ -3261,8 +3253,12 @@ mod tests {
             "1:43: cannot compare values of type P"
         );
         assert_eq!(
-            errors("struct P {} P {} < P {}"),
-            ["1:13: expected int, found P", "1:20: expected int, found P"]
+            error("struct P {} P {} < P {}"),
+            "1:18: cannot order values of type P"
+        );
+        assert_eq!(
+            error("fn f() {} (1, [f]) < (1, [f])"),
+            "1:20: cannot order values of type (int, [fn()])"
         );
     }
 
@@ -3837,8 +3833,8 @@ mod tests {
             "2:50: T: Eq is not satisfied, cannot compare values of type fn()"
         );
         assert_eq!(
-            error("fn lt<T: Ord>(a: T, b: T) -> bool { a < b } lt((1, 2), (1, 3));"),
-            "1:45: T: Ord is not satisfied, cannot order values of type (int, int)"
+            error("fn lt<T: Ord>(a: T, b: T) -> bool { a < b } lt([Option::Some(1)], []);"),
+            "1:45: T: Ord is not satisfied, cannot order values of type [Option<int>]"
         );
         assert_eq!(
             error(
