@@ -9,6 +9,7 @@ pub enum Value {
     Bool(bool),
     Str(Rc<str>),
     Array(Rc<Vec<Value>>),
+    Tuple(Rc<Vec<Value>>),
     Struct(Rc<Struct>),
     Enum(Rc<Enum>),
     Unit,
@@ -75,6 +76,16 @@ impl fmt::Display for Value {
                     write_inner(f, item)?;
                 }
                 write!(f, "]")
+            }
+            Value::Tuple(items) => {
+                write!(f, "(")?;
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write_inner(f, item)?;
+                }
+                write!(f, ")")
             }
             Value::Struct(value) => {
                 write!(f, "{} {{", value.def.name)?;

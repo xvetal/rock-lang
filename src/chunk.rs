@@ -27,6 +27,7 @@ pub enum Op {
     Len,
     Bytes,
     Array(usize),
+    Tuple(usize),
     // Takes the field values in the order of the literal; `fields` gives
     // the place of each one in the struct.
     Struct {

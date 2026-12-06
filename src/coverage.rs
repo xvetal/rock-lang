@@ -39,6 +39,7 @@ impl fmt::Display for Witness {
         match self {
             Witness::Any => write!(f, "_"),
             Witness::Case(name, fields) if fields.is_empty() => write!(f, "{name}"),
+            // A tuple, whose case has no name.
             Witness::Case(name, fields) => {
                 let fields: Vec<String> = fields.iter().map(ToString::to_string).collect();
                 write!(f, "{name}({})", fields.join(", "))

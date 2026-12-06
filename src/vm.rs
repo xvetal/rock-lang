@@ -143,6 +143,10 @@ impl<W: Write> Vm<W> {
                     let items = self.stack.split_off(self.stack.len() - count);
                     self.stack.push(Value::Array(Rc::new(items)));
                 }
+                Op::Tuple(count) => {
+                    let items = self.stack.split_off(self.stack.len() - count);
+                    self.stack.push(Value::Tuple(Rc::new(items)));
+                }
                 Op::Struct { def, fields } => {
                     let values = self.stack.split_off(self.stack.len() - fields.len());
                     let mut ordered = vec![Value::Unit; fields.len()];
@@ -185,7 +189,10 @@ impl<W: Write> Vm<W> {
                     let field = match self.pop() {
                         Value::Struct(value) => value.fields[place].clone(),
                         Value::Enum(value) => value.fields[place].clone(),
-                        _ => panic!("the checker only lets structs and variants have fields"),
+                        Value::Tuple(items) => items[place].clone(),
+                        _ => {
+                            panic!("the checker only lets structs, variants and tuples have fields")
+                        }
                     };
                     self.stack.push(field);
                 }
@@ -287,12 +294,11 @@ impl<W: Write> Vm<W> {
                         .and_then(|i| items.get_mut(i))
                         .ok_or(RuntimeErrorKind::IndexOutOfBounds { index, len })?
                 }
-                Key::Field(field) => {
-                    let Value::Struct(value) = value else {
-                        panic!("the checker only lets structs have fields");
-                    };
-                    &mut Rc::make_mut(value).fields[field]
-                }
+                Key::Field(field) => match value {
+                    Value::Struct(value) => &mut Rc::make_mut(value).fields[field],
+                    Value::Tuple(items) => &mut Rc::make_mut(items)[field],
+                    _ => panic!("the checker only lets structs and tuples have fields"),
+                },
             };
         }
         Ok(value)
@@ -1651,6 +1657,37 @@ mod tests {
                  print(a);"
             ),
             "15\n1\n()\n[[1, 6]]\n"
+        );
+    }
+
+    #[test]
+    fn tuples() {
+        assert_eq!(
+            output(
+                r#"let mut p = (1, (true, [2, 3]));
+                 p.1.1[0] = 9;
+                 p.0 += 5;
+                 print(p);
+                 print(p == (6, (true, [9, 3])));
+                 let (a, (b, _)) = p;
+                 print(a);
+                 print(b);
+                 fn swap<A, B>(t: (A, B)) -> (B, A) { (t.1, t.0) }
+                 print(swap((1, "a")));
+                 fn sign(t: (int, bool)) -> str {
+                     match t {
+                         (0, _) => "zero",
+                         (n, true) if n > 0 => "plus",
+                         (_, true) => "minus",
+                         (_, false) => "off",
+                     }
+                 }
+                 for (i, t) in enumerate([(0, true), (5, true), (-5, true), (5, false)]) {
+                     print(i);
+                     print(sign(t));
+                 }"#
+            ),
+            "(6, (true, [9, 3]))\ntrue\n6\ntrue\n(\"a\", 1)\n0\nzero\n1\nplus\n2\nminus\n3\noff\n"
         );
     }
 

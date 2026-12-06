@@ -61,6 +61,8 @@ pub enum ExprKind {
         rest: Vec<(LogicalOp, Pos, Expr)>,
     },
     Array(Vec<Expr>),
+    // `(a, b)`, with at least two items.
+    Tuple(Vec<Expr>),
     // `&a[i]` or `&mut a[i]`. Only a variable, its fields and elements can be
     // borrowed.
     Ref {
@@ -163,7 +165,7 @@ impl Expr {
             }
             | ExprKind::Deref(operand)
             | ExprKind::Return(Some(operand)) => operand.mentions(name),
-            ExprKind::Array(items) => any(items),
+            ExprKind::Array(items) | ExprKind::Tuple(items) => any(items),
             ExprKind::Struct { fields, .. } => fields.iter().any(|(_, _, e)| e.mentions(name)),
             ExprKind::Access { target, path } => {
                 target.mentions(name) || path.iter().any(|(_, step)| step.mentions(name))
@@ -248,6 +250,8 @@ pub enum PatternKind {
     Str(String),
     // `Shape::Rect(w, _)`, with the qualified name of the variant.
     Variant { name: String, fields: Vec<Pattern> },
+    // `(a, _)`, with at least two items.
+    Tuple(Vec<Pattern>),
     // `a | b`, which matches what any of the alternatives does.
     Or(Vec<Pattern>),
 }
@@ -332,6 +336,8 @@ pub enum Type {
     // so one mistake is reported once.
     Error,
     Array(Box<Type>),
+    // `(int, str)`, with at least two parts.
+    Tuple(Vec<Type>),
     Fn { params: Vec<Type>, ret: Box<Type> },
     // A struct or an enum, with its type arguments, as in `Pair<int, str>`.
     Named(String, Vec<Type>),
@@ -351,6 +357,10 @@ impl fmt::Display for Type {
             Type::Never => write!(f, "_"),
             Type::Error => write!(f, "{{error}}"),
             Type::Array(element) => write!(f, "[{element}]"),
+            Type::Tuple(parts) => {
+                let parts: Vec<String> = parts.iter().map(ToString::to_string).collect();
+                write!(f, "({})", parts.join(", "))
+            }
             Type::Ref {
                 target,
                 mutable: true,
@@ -467,6 +477,13 @@ pub enum Stmt {
         value: Expr,
         pos: Pos,
     },
+    // `let (a, (b, _)) = t;`. The pattern holds only names, `_` and tuples,
+    // so it matches any value of its type.
+    LetTuple {
+        pattern: Pattern,
+        ty: Option<Type>,
+        value: Expr,
+    },
     Fn(FnDecl),
     Struct(StructDecl),
     Enum(EnumDecl),
@@ -479,7 +496,7 @@ impl Stmt {
     // mention them.
     pub fn mentions(&self, name: &str) -> bool {
         match self {
-            Stmt::Let { value, .. } => value.mentions(name),
+            Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } => value.mentions(name),
             Stmt::Expr(expr) => expr.mentions(name),
             Stmt::Fn(_) | Stmt::Struct(_) | Stmt::Enum(_) | Stmt::Impl(_) => false,
         }

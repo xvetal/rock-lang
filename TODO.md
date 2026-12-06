@@ -13,9 +13,6 @@
 ## Strings
 - [ ] Iterating over the characters of a string, once there is a `char` type
 
-## Arrays
-- [ ] The index together with the element, as in `for (i, x) in enumerate(a)`, once there are tuples
-
 ## Structs
 - [ ] Field shorthand `Point { x, y }` and update syntax `Point { x: 1, ..p }`
 - [ ] Nested `fn` and `struct` declarations, visible in their whole block
@@ -23,6 +20,8 @@
 ## Enums
 - [ ] A warning for an `if let` or `while let` pattern that matches every value
 - [ ] Naming a matched value, as in `c @ Shape::Circle(_)`
+- [ ] `mut` in the patterns of `let` and `for`, as in `let (mut a, b) = t;`, and other patterns that match any value in them, such as the variant of an enum that has only one
+- [ ] Tuples of one item, `(x,)`
 - [ ] Variants with named fields, such as `Rect { w: int, h: int }`
 
 ## Generics

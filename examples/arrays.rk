@@ -26,3 +26,6 @@ let mut words: [str] = [];
 words.push("rock");
 words.push("lang");
 print(words);
+for (i, word) in enumerate(words) {
+    print(word + " is word " + ["one", "two"][i]);
+}

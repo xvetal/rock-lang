@@ -5,6 +5,8 @@
 ### Added
 - `match`, `if let` and `while let` read through a reference, so a method with `&self` can `match self` without `*`
 - Assignment is an expression of type `()`, so a `match` arm can be `Ok(n) => total += n,` and a block can end with one: `if c { x = 1 } else { x = 2 }`. `a = b = 1` is a type error, as `b = 1` is `()`
+- Tuples: `(1, "a")` has the type `(int, str)`, `t.0` and `t.1` read and assign its items, `==` compares tuples and `print` shows them as `(1, "a")`. Patterns take them apart, as in `(0, _) => "zero"`, and so does `let (a, (b, _)) = t;`, whose pattern can only hold names, `_` and tuples
+- `for (i, x) in enumerate(a)`: `for` takes a tuple apart the way `let` does, and the built-in `enumerate` gives each element of an array with its index
 
 ## [0.19.0] - 2026-12-07
 

@@ -14,6 +14,14 @@ pub const OPTION: &str = "Option";
 const SOURCE: &str = "
 enum Option<T> { Some(T), None }
 enum Result<T, E> { Ok(T), Err(E) }
+
+fn enumerate<T>(a: [T]) -> [(int, T)] {
+    let mut pairs: [(int, T)] = [];
+    for i in 0..a.len() {
+        pairs.push((i, a[i]));
+    }
+    pairs
+}
 ";
 
 // Runs the prelude in `vm` and gives the environment and the scope that a

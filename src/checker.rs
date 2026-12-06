@@ -627,6 +627,7 @@ fn resolve(ty: &Type, types: &[TypeInfo]) -> Type {
             _ => Type::Error,
         },
         Type::Array(element) => Type::Array(Box::new(resolve(element, types))),
+        Type::Tuple(parts) => Type::Tuple(parts.iter().map(|p| resolve(p, types)).collect()),
         Type::Ref { target, mutable } => Type::Ref {
             target: Box::new(resolve(target, types)),
             mutable: *mutable,
@@ -644,6 +645,9 @@ fn resolve(ty: &Type, types: &[TypeInfo]) -> Type {
 // does not pass through `target` from repeating forever: a type met again
 // is taken to hold its type arguments.
 fn holds(ty: &Type, target: &str, types: &[TypeInfo], seen: &mut Vec<String>) -> bool {
+    if let Type::Tuple(parts) = ty {
+        return parts.iter().any(|part| holds(part, target, types, seen));
+    }
     let Type::Named(name, args) = ty else {
         return false;
     };
@@ -669,6 +673,7 @@ fn substitute(ty: &Type, bindings: &[(String, Type)]) -> Type {
             .find(|(param, _)| param == name)
             .map_or(Type::Never, |(_, ty)| ty.clone()),
         Type::Array(element) => Type::Array(Box::new(substitute(element, bindings))),
+        Type::Tuple(parts) => Type::Tuple(parts.iter().map(|p| substitute(p, bindings)).collect()),
         Type::Named(name, args) => {
             let args = args.iter().map(|arg| substitute(arg, bindings)).collect();
             Type::Named(name.clone(), args)
@@ -700,6 +705,11 @@ fn bind(param: &Type, found: &Type, bindings: &mut Vec<(String, Type)>) {
             None => bindings.push((name.clone(), found.clone())),
         },
         (Type::Array(param), Type::Array(found)) => bind(param, found, bindings),
+        (Type::Tuple(params), Type::Tuple(found)) => {
+            for (param, found) in params.iter().zip(found) {
+                bind(param, found, bindings);
+            }
+        }
         (Type::Named(name, params), Type::Named(other, found)) if name == other => {
             for (param, found) in params.iter().zip(found) {
                 bind(param, found, bindings);
@@ -731,6 +741,10 @@ fn unify(a: &Type, b: &Type) -> Option<Type> {
         (Type::Never | Type::Error, _) => Some(b.clone()),
         (_, Type::Never | Type::Error) => Some(a.clone()),
         (Type::Array(a), Type::Array(b)) => Some(Type::Array(Box::new(unify(a, b)?))),
+        (Type::Tuple(a), Type::Tuple(b)) if a.len() == b.len() => {
+            let parts = a.iter().zip(b).map(|(a, b)| unify(a, b));
+            Some(Type::Tuple(parts.collect::<Option<_>>()?))
+        }
         (Type::Named(name, a), Type::Named(other, b)) if name == other => {
             let args = a.iter().zip(b).map(|(a, b)| unify(a, b));
             Some(Type::Named(name.clone(), args.collect::<Option<_>>()?))
@@ -818,6 +832,9 @@ fn cases(types: &[TypeInfo], ty: &Type) -> Option<Cases> {
             ("false".to_string(), Vec::new()),
             ("true".to_string(), Vec::new()),
         ]),
+        // The name of the only case is left out when it is shown, as in
+        // `(true, _)`.
+        Type::Tuple(parts) => Some(vec![(String::new(), parts.clone())]),
         Type::Named(name, args) => {
             let info = types.iter().find(|info| &info.name == name)?;
             let TypeKind::Enum(variants) = &info.kind else {
@@ -836,6 +853,13 @@ fn cases(types: &[TypeInfo], ty: &Type) -> Option<Cases> {
 fn fits(found: &Type, expected: &Type) -> bool {
     match (found, expected) {
         (Type::Array(found), Type::Array(expected)) => fits(found, expected),
+        (Type::Tuple(found), Type::Tuple(expected)) => {
+            found.len() == expected.len()
+                && found
+                    .iter()
+                    .zip(expected)
+                    .all(|(found, expected)| fits(found, expected))
+        }
         (Type::Named(name, found), Type::Named(other, expected)) if name == other => found
             .iter()
             .zip(expected)
@@ -863,7 +887,7 @@ fn has_unknown(ty: &Type) -> bool {
     let unknown = |ty: &Type| *ty == Type::Never || has_unknown(ty);
     match ty {
         Type::Array(element) => unknown(element),
-        Type::Named(_, args) => args.iter().any(unknown),
+        Type::Named(_, args) | Type::Tuple(args) => args.iter().any(unknown),
         Type::Fn { params, ret } => params.iter().any(unknown) || unknown(ret),
         Type::Ref { target, .. } => unknown(target),
         _ => false,
@@ -878,6 +902,7 @@ fn comparable(ty: &Type, types: &[TypeInfo], seen: &mut Vec<String>) -> bool {
     match ty {
         Type::Fn { .. } | Type::Param(_) => false,
         Type::Array(element) => comparable(element, types, seen),
+        Type::Tuple(parts) => parts.iter().all(|part| comparable(part, types, seen)),
         Type::Named(name, args) => {
             if !args.iter().all(|arg| comparable(arg, types, seen)) {
                 return false;
@@ -993,17 +1018,7 @@ impl<'a> Checker<'a> {
                     pos,
                 } => {
                     let found = self.value(value);
-                    let ty = match ty {
-                        Some(ty) => {
-                            let ty = resolve(ty, self.types);
-                            self.expect(&ty, &found, value_pos(value));
-                            ty
-                        }
-                        None if has_unknown(&found) => {
-                            self.error(CheckErrorKind::CannotInfer(found), value_pos(value))
-                        }
-                        None => found,
-                    };
+                    let ty = self.let_type(ty.as_ref(), found, value);
                     let mut local = Local::new(name, ty, *mutable, *pos);
                     if matches!(local.ty, Type::Ref { .. })
                         && let ExprKind::Ref { target, mutable } = &value.kind
@@ -1017,14 +1032,21 @@ impl<'a> Checker<'a> {
                             None => i,
                         });
                     }
-                    // Nothing can mention a variable once another one in its block
-                    // takes its name.
-                    for local in &mut self.locals[outer..] {
-                        if local.name == *name {
-                            local.until = None;
-                        }
-                    }
+                    self.shadow(outer, self.locals.len(), name);
                     self.locals.push(local);
+                }
+                Stmt::LetTuple { pattern, ty, value } => {
+                    let found = self.expr(value);
+                    let ty = self.let_type(ty.as_ref(), found, value);
+                    let start = self.locals.len();
+                    self.pattern(pattern, &ty);
+                    let names: Vec<String> = self.locals[start..]
+                        .iter()
+                        .map(|l| l.name.clone())
+                        .collect();
+                    for name in &names {
+                        self.shadow(outer, start, name);
+                    }
                 }
                 Stmt::Expr(expr) => {
                     self.expr(expr);
@@ -1035,6 +1057,33 @@ impl<'a> Checker<'a> {
                 if local.until == Some(i) {
                     local.until = None;
                 }
+            }
+        }
+    }
+
+    // The type that `let` gives its variables: the declared one, or else the
+    // type of the value, which has to be known in full.
+    fn let_type(&mut self, declared: Option<&Type>, found: Type, value: &Expr) -> Type {
+        match declared {
+            Some(ty) => {
+                let ty = resolve(ty, self.types);
+                self.expect(&ty, &found, value_pos(value));
+                ty
+            }
+            None if has_unknown(&found) => {
+                self.error(CheckErrorKind::CannotInfer(found), value_pos(value))
+            }
+            None => found,
+        }
+    }
+
+    // Nothing can mention a variable once another one in its block takes its
+    // name, so a reference it holds is no longer in use. `outer..end` are
+    // the locals of the block declared before the new one.
+    fn shadow(&mut self, outer: usize, end: usize, name: &str) {
+        for local in &mut self.locals[outer..end] {
+            if local.name == name {
+                local.until = None;
             }
         }
     }
@@ -1212,6 +1261,9 @@ impl<'a> Checker<'a> {
                     ty = self.join(ty, found, value_pos(item));
                 }
                 Type::Array(Box::new(ty))
+            }
+            ExprKind::Tuple(items) => {
+                Type::Tuple(items.iter().map(|item| self.expr(item)).collect())
             }
             ExprKind::Struct { name, fields } => self.struct_literal(name, fields, pos),
             ExprKind::Ref { target, mutable } => self.borrow(target, *mutable, pos),
@@ -1437,6 +1489,7 @@ impl<'a> Checker<'a> {
                 return self.variant_pattern(name, fields, ty, pos);
             }
             PatternKind::Or(alternatives) => return self.alternatives(alternatives, ty),
+            PatternKind::Tuple(items) => return self.tuple_pattern(items, ty, pos),
             PatternKind::Int(_) | PatternKind::Range(..) => Type::Int,
             PatternKind::Bool(_) => Type::Bool,
             PatternKind::Str(_) => Type::Str,
@@ -1506,6 +1559,25 @@ impl<'a> Checker<'a> {
             let expected = Type::Named(enum_name.to_string(), vec![Type::Never; args.len()]);
             self.expect(ty, &expected, pos);
             Pat::NOTHING
+        }
+    }
+
+    // A tuple has one case, with the items as its fields.
+    fn tuple_pattern(&mut self, items: &[Pattern], ty: &Type, pos: Pos) -> Pat {
+        match ty {
+            Type::Tuple(parts) if parts.len() == items.len() => {
+                let pats = (items.iter().zip(parts))
+                    .map(|(item, part)| self.pattern(item, part))
+                    .collect();
+                Pat::Case(0, pats)
+            }
+            _ => {
+                for item in items {
+                    self.pattern(item, &Type::Error);
+                }
+                self.expect(ty, &Type::Tuple(vec![Type::Never; items.len()]), pos);
+                Pat::NOTHING
+            }
         }
     }
 
@@ -1763,6 +1835,9 @@ impl<'a> Checker<'a> {
                 (Type::Named(name, type_args), Access::Field(field)) => {
                     self.field(&name, &type_args, field, *step_pos)
                 }
+                (Type::Tuple(parts), Access::Field(field)) => {
+                    self.tuple_field(parts, field, *step_pos)
+                }
                 (ty @ Type::Named(..), Access::Method { name: method, args }) => {
                     self.method(ty, method, args, receiver, *step_pos)
                 }
@@ -1806,6 +1881,23 @@ impl<'a> Checker<'a> {
         };
         self.resolved.fields.insert(pos, place);
         info.part(&fields[place].1, args)
+    }
+
+    // `t.0`, the first item of the tuple `t`.
+    fn tuple_field(&mut self, parts: Vec<Type>, field: &str, pos: Pos) -> Type {
+        match field.parse::<usize>().ok().filter(|&i| i < parts.len()) {
+            Some(place) => {
+                self.resolved.fields.insert(pos, place);
+                parts[place].clone()
+            }
+            None => {
+                let kind = CheckErrorKind::UnknownField {
+                    field: field.to_string(),
+                    name: Type::Tuple(parts).to_string(),
+                };
+                self.error(kind, pos)
+            }
+        }
     }
 
     // `a.push(v)` and `c.inc()`, where `inc` takes `&mut self`, borrow `a` and
@@ -3686,6 +3778,44 @@ mod tests {
         assert_eq!(
             error("let mut x = 1; let y: int = x += 1; x + y"),
             "1:29: expected int, found ()"
+        );
+    }
+
+    #[test]
+    fn tuple_errors() {
+        assert_eq!(
+            error("let t = (1, 2); t.2"),
+            "1:19: unknown field 2 in (int, int)"
+        );
+        assert_eq!(error("let t = (1, 2); t.0.0"), "1:21: int has no fields");
+        assert_eq!(
+            error("let x: (int, str) = (1, 2); x"),
+            "1:21: expected (int, str), found (int, int)"
+        );
+        assert_eq!(
+            error("let x = (1, []); x"),
+            "1:9: type annotations needed for (int, [_])"
+        );
+        assert_eq!(
+            errors("let (a, b, c) = (1, 2);")[0],
+            "1:5: expected (int, int), found (_, _, _)"
+        );
+        assert_eq!(
+            errors("for (a, b) in [1, 2] {}")[0],
+            "1:5: expected int, found (_, _)"
+        );
+        assert_eq!(
+            error("match (true, false) { (true, _) => 1, (false, true) => 2 }"),
+            "1:1: match is not exhaustive: (false, false) is not covered"
+        );
+        assert_eq!(
+            error("let t = (1, 2); t.0 = 5; t"),
+            "1:17: cannot assign to immutable variable: t"
+        );
+        assert_eq!(error("struct S { t: (S, int) }"), "1:8: recursive type: S");
+        assert_eq!(
+            error("fn f(t: (fn(int) -> int, int)) -> bool { t == t }"),
+            "1:44: cannot compare values of type (fn(int) -> int, int)"
         );
     }
 }

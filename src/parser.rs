@@ -258,6 +258,9 @@ impl Parser {
 
     fn let_stmt(&mut self) -> Result<Stmt, ParseError> {
         self.advance();
+        if self.peek() == &Token::LParen {
+            return self.let_tuple();
+        }
         let mutable = self.mutable();
         let pos = self.peek_pos();
         let name = self.ident("variable name after 'let'")?;
@@ -277,6 +280,45 @@ impl Parser {
             value,
             pos,
         })
+    }
+
+    fn let_tuple(&mut self) -> Result<Stmt, ParseError> {
+        let pattern = self.tuple_binding()?;
+        let ty = if self.peek() == &Token::Colon {
+            self.advance();
+            Some(self.ty()?)
+        } else {
+            None
+        };
+        self.expect(Token::Eq, "'='")?;
+        let value = self.expr()?;
+        self.expect(Token::Semicolon, "';'")?;
+        Ok(Stmt::LetTuple { pattern, ty, value })
+    }
+
+    // A pattern that matches any value of its type: a name, `_`, or a tuple
+    // of such patterns, as in `(a, (b, _))`.
+    fn tuple_binding(&mut self) -> Result<Pattern, ParseError> {
+        let pos = self.peek_pos();
+        let kind = match self.advance() {
+            Token::Ident(name) => binding_kind(name),
+            Token::LParen => {
+                let first = self.nested(Self::tuple_binding)?;
+                let items = self.tuple_items(first, |p| p.nested(Self::tuple_binding))?;
+                return Ok(tuple_or_item(items, |items| Pattern {
+                    kind: PatternKind::Tuple(items),
+                    pos,
+                }));
+            }
+            other => {
+                return Err(ParseErrorKind::Expected {
+                    what: "name, '_' or '('",
+                    found: other,
+                }
+                .at(pos));
+            }
+        };
+        Ok(Pattern { kind, pos })
     }
 
     fn fn_decl(&mut self) -> Result<Stmt, ParseError> {
@@ -522,10 +564,15 @@ impl Parser {
                 _ if self.type_params.contains(&name) => Ok(Type::Param(name)),
                 _ => self.named_type(name, pos),
             },
-            Token::LParen => {
-                self.expect(Token::RParen, "')'")?;
+            Token::LParen if self.peek() == &Token::RParen => {
+                self.advance();
                 Ok(Type::Unit)
             }
+            Token::LParen => self.nested(|p| {
+                let first = p.ty()?;
+                let parts = p.tuple_items(first, Self::ty)?;
+                Ok(tuple_or_item(parts, Type::Tuple))
+            }),
             Token::LBracket => self.nested(Self::array_type),
             Token::Fn => self.nested(Self::fn_type),
             Token::Amp => Err(ParseErrorKind::MisplacedRef.at(pos)),
@@ -760,7 +807,15 @@ impl Parser {
                 Token::Dot => {
                     self.advance();
                     let pos = self.peek_pos();
-                    let name = self.ident("field name after '.'")?;
+                    // `t.0` is the first item of the tuple `t`.
+                    let name = match self.peek() {
+                        Token::Int(n) => {
+                            let n = n.to_string();
+                            self.advance();
+                            n
+                        }
+                        _ => self.ident("field name after '.'")?,
+                    };
                     let step = if self.peek() == &Token::LParen {
                         self.advance();
                         let args =
@@ -852,11 +907,11 @@ impl Parser {
             Token::Break => Err(ParseErrorKind::BreakOutsideLoop.at(pos)),
             Token::Continue if self.in_loop => Ok(ExprKind::Continue.at(pos)),
             Token::Continue => Err(ParseErrorKind::ContinueOutsideLoop.at(pos)),
-            Token::LParen => {
-                let inner = self.with_struct_literals(true, Self::expr)?;
-                self.expect(Token::RParen, "')'")?;
-                Ok(inner)
-            }
+            Token::LParen => self.with_struct_literals(true, |p| {
+                let first = p.expr()?;
+                let items = p.tuple_items(first, Self::expr)?;
+                Ok(tuple_or_item(items, |items| ExprKind::Tuple(items).at(pos)))
+            }),
             other => Err(ParseErrorKind::Expected {
                 what: "expression",
                 found: other,
@@ -940,12 +995,26 @@ impl Parser {
         Ok(Some(pattern))
     }
 
+    // `for (i, x) in a { body }` runs as `for item in a { let (i, x) = item;
+    // body }`, where no program can name `item`.
     fn for_expr(&mut self, pos: Pos) -> Result<Expr, ParseError> {
         let var_pos = self.peek_pos();
-        let var = self.ident("variable name after 'for'")?;
+        let pattern = match self.peek() {
+            Token::LParen => Some(self.tuple_binding()?),
+            _ => None,
+        };
+        let var = match pattern {
+            Some(_) => FOR_ITEM.to_string(),
+            None => self.ident("variable name after 'for'")?,
+        };
         self.expect(Token::In, "'in'")?;
         let iter = self.with_struct_literals(false, Self::iterable)?;
-        let body = self.loop_body()?;
+        let mut body = self.loop_body()?;
+        if let Some(pattern) = pattern {
+            let value = ExprKind::Var(var.clone()).at(var_pos);
+            let ty = None;
+            body.stmts.insert(0, Stmt::LetTuple { pattern, ty, value });
+        }
         Ok(ExprKind::For {
             var,
             var_pos,
@@ -1052,6 +1121,14 @@ impl Parser {
                 }
             }
             Token::Ident(name) => binding_kind(name),
+            Token::LParen => {
+                let first = self.pattern()?;
+                let items = self.tuple_items(first, Self::pattern)?;
+                return Ok(tuple_or_item(items, |items| Pattern {
+                    kind: PatternKind::Tuple(items),
+                    pos,
+                }));
+            }
             other => {
                 return Err(ParseErrorKind::Expected {
                     what: "pattern",
@@ -1208,6 +1285,22 @@ impl Parser {
         result
     }
 
+    // The items after the first one in parentheses, up to `)`. A tuple
+    // needs at least two, so `(1,)` is an error.
+    fn tuple_items<T>(
+        &mut self,
+        first: T,
+        mut item: impl FnMut(&mut Self) -> Result<T, ParseError>,
+    ) -> Result<Vec<T>, ParseError> {
+        let mut items = vec![first];
+        while self.peek() == &Token::Comma {
+            self.advance();
+            items.push(item(self)?);
+        }
+        self.expect(Token::RParen, "',' or ')'")?;
+        Ok(items)
+    }
+
     fn nested<T>(
         &mut self,
         parse: impl FnOnce(&mut Self) -> Result<T, ParseError>,
@@ -1286,6 +1379,18 @@ fn logical_node(left: Expr, rest: Vec<(LogicalOp, Pos, Expr)>) -> Expr {
     }
 }
 
+// The name of the item in `for (i, x) in a`, which no program can write.
+const FOR_ITEM: &str = "(item)";
+
+// Items in parentheses: a tuple, or a single item that is only grouped.
+fn tuple_or_item<T>(mut items: Vec<T>, tuple: impl FnOnce(Vec<T>) -> T) -> T {
+    if items.len() == 1 {
+        items.pop().expect("one item")
+    } else {
+        tuple(items)
+    }
+}
+
 fn binding_kind(name: String) -> PatternKind {
     if name == "_" {
         PatternKind::Wildcard
@@ -1338,7 +1443,9 @@ mod tests {
             | ExprKind::Return(None)
             | ExprKind::Break
             | ExprKind::Continue => {}
-            ExprKind::Call { args, .. } | ExprKind::Array(args) => args.iter_mut().for_each(strip),
+            ExprKind::Call { args, .. } | ExprKind::Array(args) | ExprKind::Tuple(args) => {
+                args.iter_mut().for_each(strip)
+            }
             ExprKind::Struct { fields, .. } => {
                 for (_, pos, value) in fields {
                     *pos = NO_POS;
@@ -1442,7 +1549,9 @@ mod tests {
     fn strip_pattern(pattern: &mut Pattern) {
         pattern.pos = NO_POS;
         match &mut pattern.kind {
-            PatternKind::Variant { fields, .. } => fields.iter_mut().for_each(strip_pattern),
+            PatternKind::Variant { fields, .. } | PatternKind::Tuple(fields) => {
+                fields.iter_mut().for_each(strip_pattern)
+            }
             PatternKind::Or(alternatives) => alternatives.iter_mut().for_each(strip_pattern),
             _ => {}
         }
@@ -1470,6 +1579,10 @@ mod tests {
             Stmt::Expr(value) => strip(value),
             Stmt::Let { value, pos, .. } => {
                 *pos = NO_POS;
+                strip(value);
+            }
+            Stmt::LetTuple { pattern, value, .. } => {
+                strip_pattern(pattern);
                 strip(value);
             }
             Stmt::Fn(decl) => strip_fn(decl),
@@ -2472,6 +2585,76 @@ mod tests {
             Ok(match_expr(
                 int(1),
                 vec![(PatternKind::Wildcard, assign("n", Some(Add), int(1)))]
+            ))
+        );
+    }
+
+    #[test]
+    fn tuples() {
+        let tuple = |items| ExprKind::Tuple(items).at(NO_POS);
+        let bind = |name: &str| PatternKind::Bind(name.to_string());
+        let tuple_pattern =
+            |items: Vec<PatternKind>| PatternKind::Tuple(items.into_iter().map(pattern).collect());
+        assert_eq!(
+            parse("(1, (2, 3))"),
+            Ok(tuple(vec![int(1), tuple(vec![int(2), int(3)])]))
+        );
+        assert_eq!(parse("((1))"), Ok(int(1)));
+        assert_eq!(
+            parse("t.0.1"),
+            Ok(accessed(var("t"), vec![field("0"), field("1")]))
+        );
+        assert_eq!(
+            parse_type("((int, [str]), bool)"),
+            Ok(Type::Tuple(vec![
+                Type::Tuple(vec![Type::Int, Type::Array(Box::new(Type::Str))]),
+                Type::Bool
+            ]))
+        );
+        assert_eq!(parse_type("(int)"), Ok(Type::Int));
+        assert_eq!(
+            parse("match t { (0, _) => 1, x => 2 }"),
+            Ok(match_expr(
+                var("t"),
+                vec![
+                    (
+                        tuple_pattern(vec![PatternKind::Int(0), PatternKind::Wildcard]),
+                        int(1)
+                    ),
+                    (bind("x"), int(2))
+                ]
+            ))
+        );
+        let a_b = tuple_pattern(vec![
+            bind("a"),
+            tuple_pattern(vec![bind("b"), PatternKind::Wildcard]),
+        ]);
+        assert_eq!(
+            parse_program("let (a, (b, _)): (int, (int, int)) = t;"),
+            Ok(Program {
+                stmts: vec![Stmt::LetTuple {
+                    pattern: pattern(a_b.clone()),
+                    ty: Some(Type::Tuple(vec![
+                        Type::Int,
+                        Type::Tuple(vec![Type::Int, Type::Int])
+                    ])),
+                    value: var("t")
+                }],
+                expr: None,
+                type_names: vec![]
+            })
+        );
+        let item = Stmt::LetTuple {
+            pattern: pattern(a_b),
+            ty: None,
+            value: var(FOR_ITEM),
+        };
+        assert_eq!(
+            parse("for (a, (b, _)) in x { a; }"),
+            Ok(for_in(
+                FOR_ITEM,
+                var("x"),
+                block(vec![item, Stmt::Expr(var("a"))], None)
             ))
         );
     }
@@ -3495,14 +3678,17 @@ mod tests {
 
     #[test]
     fn unclosed_paren() {
-        assert_eq!(parse("(42"), Err(at(expected("')'", Token::Eof), 1, 4)));
+        assert_eq!(
+            parse("(42"),
+            Err(at(expected("',' or ')'", Token::Eof), 1, 4))
+        );
     }
 
     #[test]
     fn wrong_token_instead_of_closing_paren() {
         assert_eq!(
             parse("(42 42"),
-            Err(at(expected("')'", Token::Int(42)), 1, 5))
+            Err(at(expected("',' or ')'", Token::Int(42)), 1, 5))
         );
     }
 
@@ -3846,7 +4032,7 @@ mod tests {
             [
                 "1:9: expected expression, found ';'",
                 "2:12: expected expression, found ';'",
-                "3:7: expected ')', found ';'"
+                "3:7: expected ',' or ')', found ';'"
             ]
         );
         assert_eq!(
@@ -4140,8 +4326,8 @@ mod tests {
             Err(at(expected("field name after '.'", Token::Eof), 1, 3))
         );
         assert_eq!(
-            parse_program("p.1;"),
-            Err(at(expected("field name after '.'", Token::Int(1)), 1, 3))
+            parse_program("p.true;"),
+            Err(at(expected("field name after '.'", Token::True), 1, 3))
         );
     }
 
@@ -4384,6 +4570,30 @@ mod tests {
         assert_eq!(
             errors("match x { 1..9223372036854775808 => 1 }")[0],
             "1:14: integer literal is too large"
+        );
+    }
+
+    #[test]
+    fn tuple_errors() {
+        assert_eq!(
+            parse("(1,)"),
+            Err(at(expected("expression", Token::RParen), 1, 4))
+        );
+        assert_eq!(
+            parse_type("(int,)"),
+            Err(at(expected("type", Token::RParen), 1, 6))
+        );
+        assert_eq!(
+            parse_program("let (a, 1) = t;"),
+            Err(at(expected("name, '_' or '('", Token::Int(1)), 1, 9))
+        );
+        assert_eq!(
+            parse_program("let (mut a, b) = t;"),
+            Err(at(expected("name, '_' or '('", Token::Mut), 1, 6))
+        );
+        assert_eq!(
+            parse("for (a, b in x {}"),
+            Err(at(expected("',' or ')'", Token::In), 1, 11))
         );
     }
 }

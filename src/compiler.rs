@@ -181,6 +181,13 @@ fn ways<'p>(pattern: &'p Pattern, path: &[usize], mut ways: Vec<Way<'p>>) -> Vec
             }
             ways
         }
+        // Any tuple of the type has the items, so only they are tested.
+        PatternKind::Tuple(items) => {
+            for (i, item) in items.iter().enumerate() {
+                ways = self::ways(item, &[path, &[i]].concat(), ways);
+            }
+            ways
+        }
         PatternKind::Int(_)
         | PatternKind::Range(..)
         | PatternKind::Bool(_)
@@ -225,6 +232,16 @@ impl<'a> Compiler<'a> {
                     self.arg(value);
                     self.chunk.emit(Op::DefineLocal, value.pos);
                     self.locals.push(name.clone());
+                }
+                // The value goes into a local without a name, as the value
+                // of `match` does.
+                Stmt::LetTuple { pattern, value, .. } => {
+                    self.expr(value);
+                    self.chunk.emit(Op::DefineLocal, value.pos);
+                    let slot = self.locals.len();
+                    self.locals.push(String::new());
+                    let to_next = self.pattern(slot, pattern);
+                    assert!(to_next.is_empty(), "a let pattern matches any value");
                 }
                 // A statement drops the `()` of an assignment, so it does
                 // not make one.
@@ -349,13 +366,17 @@ impl<'a> Compiler<'a> {
                     self.logical(op, right, *pos);
                 }
             }
-            ExprKind::Array(items) => {
+            ExprKind::Array(items) | ExprKind::Tuple(items) => {
                 for item in items {
                     self.expr(item);
                     self.temps += 1;
                 }
                 self.temps -= items.len();
-                self.chunk.emit(Op::Array(items.len()), pos);
+                let op = match &expr.kind {
+                    ExprKind::Array(_) => Op::Array(items.len()),
+                    _ => Op::Tuple(items.len()),
+                };
+                self.chunk.emit(op, pos);
             }
             ExprKind::Struct { name, fields } => {
                 let def = self
@@ -1719,6 +1740,14 @@ mod tests {
                 Op::Unit,
                 Op::DefineLocal
             ]
+        );
+    }
+
+    #[test]
+    fn tuple_compiles_to_instructions() {
+        assert_eq!(
+            code("(1, 2).1"),
+            [Op::Int(1), Op::Int(2), Op::Tuple(2), Op::Field(1)]
         );
     }
 
