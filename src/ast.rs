@@ -341,8 +341,9 @@ pub enum Type {
     Fn { params: Vec<Type>, ret: Box<Type> },
     // A struct or an enum, with its type arguments, as in `Pair<int, str>`.
     Named(String, Vec<Type>),
-    // A type parameter, such as `T` in `fn first<T>(a: [T]) -> T`.
-    Param(String),
+    // A type parameter, such as `T` in `fn first<T>(a: [T]) -> T`. `eq` is
+    // true for `T: Eq`, whose values can be compared.
+    Param { name: String, eq: bool },
     // `&T` or `&mut T`, which only a parameter can have.
     Ref { target: Box<Type>, mutable: bool },
 }
@@ -385,7 +386,7 @@ impl fmt::Display for Type {
                 let args: Vec<String> = args.iter().map(ToString::to_string).collect();
                 write!(f, "{name}<{}>", args.join(", "))
             }
-            Type::Param(name) => write!(f, "{name}"),
+            Type::Param { name, .. } => write!(f, "{name}"),
         }
     }
 }

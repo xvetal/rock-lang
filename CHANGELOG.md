@@ -7,6 +7,7 @@
 - Assignment is an expression of type `()`, so a `match` arm can be `Ok(n) => total += n,` and a block can end with one: `if c { x = 1 } else { x = 2 }`. `a = b = 1` is a type error, as `b = 1` is `()`
 - Tuples: `(1, "a")` has the type `(int, str)`, `t.0` and `t.1` read and assign its items, `==` compares tuples and `print` shows them as `(1, "a")`. Patterns take them apart, as in `(0, _) => "zero"`, and so does `let (a, (b, _)) = t;`, whose pattern can only hold names, `_` and tuples
 - `for (i, x) in enumerate(a)`: `for` takes a tuple apart the way `let` does, and the built-in `enumerate` gives each element of an array with its index
+- Bounds on type parameters: `fn has<T: Eq>(a: [T], x: T) -> bool` can compare values of `T` with `==` and `!=`, and a call with a type that cannot be compared, such as a function, is a type error. `impl<T: Eq>` bounds the type parameters of all its methods; structs and enums cannot have bounds
 
 ## [0.19.0] - 2026-12-07
 

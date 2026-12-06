@@ -1692,6 +1692,28 @@ mod tests {
     }
 
     #[test]
+    fn type_param_bounds() {
+        assert_eq!(
+            output(
+                r#"fn index_of<T: Eq>(a: [T], x: T) -> Option<int> {
+                     for (i, y) in enumerate(a) { if y == x { return Option::Some(i); } }
+                     Option::None
+                 }
+                 print(index_of([3, 5, 7], 7));
+                 print(index_of(["a"], "b"));
+                 print(index_of([(1, [true]), (1, [false])], (1, [false])));
+                 struct Pair<T> { a: T, b: T }
+                 impl<T: Eq> Pair<T> { fn same(&self) -> bool { self.a == self.b } }
+                 let p = Pair { a: Option::Some(1), b: Option::Some(1) };
+                 print(p.same());
+                 let q = Pair { a: "x", b: "y" };
+                 print(q.same());"#
+            ),
+            "Some(2)\nNone\nSome(1)\ntrue\nfalse\n"
+        );
+    }
+
+    #[test]
     fn functions_shadow_print() {
         assert_eq!(output("fn print(x: int) -> int { x } print(1);"), "");
     }

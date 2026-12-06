@@ -89,6 +89,10 @@ pub enum CheckErrorKind {
     NoMethods(Type),
     RefAsValue,
     RefForTypeParam,
+    NotEq {
+        param: String,
+        ty: Type,
+    },
     BorrowValue,
     BorrowImmutable(String),
     NotARef(Type),
@@ -206,6 +210,12 @@ impl fmt::Display for CheckErrorKind {
             CheckErrorKind::NoMethods(ty) => write!(f, "{ty} has no methods"),
             CheckErrorKind::RefForTypeParam => {
                 write!(f, "a type parameter cannot stand for a reference")
+            }
+            CheckErrorKind::NotEq { param, ty } => {
+                write!(
+                    f,
+                    "{param}: Eq is not satisfied, cannot compare values of type {ty}"
+                )
             }
             CheckErrorKind::RefAsValue => {
                 write!(
@@ -366,7 +376,7 @@ impl TypeInfo {
         let TypeKind::Enum(variants) = &self.kind else {
             return Vec::new();
         };
-        let args = self.params.iter().cloned().map(Type::Param).collect();
+        let args = self.params.iter().map(|name| param(name)).collect();
         let ty = Type::Named(self.name.clone(), args);
         variants
             .iter()
@@ -665,11 +675,41 @@ fn holds(ty: &Type, target: &str, types: &[TypeInfo], seen: &mut Vec<String>) ->
     })
 }
 
+// A type parameter of a struct or an enum, which has no bounds.
+fn param(name: &str) -> Type {
+    Type::Param {
+        name: name.to_string(),
+        eq: false,
+    }
+}
+
+// The names of the type parameters in `ty` that are declared with `: Eq`.
+fn eq_params(ty: &Type, names: &mut Vec<String>) {
+    match ty {
+        Type::Param { name, eq: true } if !names.contains(name) => names.push(name.clone()),
+        Type::Array(element)
+        | Type::Ref {
+            target: element, ..
+        } => eq_params(element, names),
+        Type::Tuple(parts) | Type::Named(_, parts) => {
+            for part in parts {
+                eq_params(part, names);
+            }
+        }
+        Type::Fn { params, ret } => {
+            for part in params.iter().chain([&**ret]) {
+                eq_params(part, names);
+            }
+        }
+        _ => {}
+    }
+}
+
 // `ty` with the types in `bindings` in place of its type parameters, and
 // `_` in place of those that `bindings` leave out.
 fn substitute(ty: &Type, bindings: &[(String, Type)]) -> Type {
     match ty {
-        Type::Param(name) => (bindings.iter())
+        Type::Param { name, .. } => (bindings.iter())
             .find(|(param, _)| param == name)
             .map_or(Type::Never, |(_, ty)| ty.clone()),
         Type::Array(element) => Type::Array(Box::new(substitute(element, bindings))),
@@ -696,7 +736,7 @@ fn substitute(ty: &Type, bindings: &[(String, Type)]) -> Type {
 // `[1]`. Parts that do not match are left to the check of the argument.
 fn bind(param: &Type, found: &Type, bindings: &mut Vec<(String, Type)>) {
     match (param, found) {
-        (Type::Param(name), _) => match bindings.iter_mut().find(|(n, _)| n == name) {
+        (Type::Param { name, .. }, _) => match bindings.iter_mut().find(|(n, _)| n == name) {
             Some((_, bound)) => {
                 if let Some(both) = unify(bound, found) {
                     *bound = both;
@@ -896,11 +936,11 @@ fn has_unknown(ty: &Type) -> bool {
 
 // `seen` holds the types already being checked, as a type can contain
 // itself through an array. Their parts are the same whatever the type
-// arguments are, so only the arguments are checked again. Nothing tells
-// that the values of a type parameter can be compared.
+// arguments are, so only the arguments are checked again.
 fn comparable(ty: &Type, types: &[TypeInfo], seen: &mut Vec<String>) -> bool {
     match ty {
-        Type::Fn { .. } | Type::Param(_) => false,
+        Type::Fn { .. } => false,
+        Type::Param { eq, .. } => *eq,
         Type::Array(element) => comparable(element, types, seen),
         Type::Tuple(parts) => parts.iter().all(|part| comparable(part, types, seen)),
         Type::Named(name, args) => {
@@ -1217,7 +1257,9 @@ impl<'a> Checker<'a> {
                     }
                 };
                 let bindings = declared.then(Vec::new);
-                let ty = self.call(name, callee, args, pos, bindings);
+                let mut eq = Vec::new();
+                eq_params(&callee, &mut eq);
+                let ty = self.call(name, callee, args, pos, bindings, &eq);
                 let loans = self.loans(args);
                 self.exclusive(loans);
                 ty
@@ -1669,14 +1711,15 @@ impl<'a> Checker<'a> {
         let args = info
             .params
             .iter()
-            .map(|param| substitute(&Type::Param(param.clone()), &bindings));
+            .map(|name| substitute(&param(name), &bindings));
         Type::Named(name.to_string(), args.collect())
     }
 
     // `bindings` are the types known for the type parameters of a declared
     // function, which the arguments add to. A function in a variable has
     // none, as the type parameters in its type belong to the function that
-    // declares the variable.
+    // declares the variable. `eq` names the parameters declared with
+    // `: Eq`, including those of a receiver that `callee` leaves out.
     fn call(
         &mut self,
         name: &str,
@@ -1684,6 +1727,7 @@ impl<'a> Checker<'a> {
         args: &[Expr],
         pos: Pos,
         bindings: Option<Vec<(String, Type)>>,
+        eq: &[String],
     ) -> Type {
         let Type::Fn { params, ret } = callee else {
             if callee != Type::Error {
@@ -1715,13 +1759,22 @@ impl<'a> Checker<'a> {
         // A type parameter stands for the type of a value, so a reference
         // passed for it could outlive what it borrows.
         for ((arg, param), found) in args.iter().zip(&params).zip(&mut found) {
-            if let (Type::Param(_), Type::Ref { .. }) = (param, &found) {
+            if let (Type::Param { .. }, Type::Ref { .. }) = (param, &found) {
                 *found = self.error(CheckErrorKind::RefForTypeParam, value_pos(arg));
             }
             bind(param, found, &mut bindings);
         }
         for ((arg, param), found) in args.iter().zip(&params).zip(&found) {
             self.expect(&substitute(param, &bindings), found, value_pos(arg));
+        }
+        for (param, ty) in &bindings {
+            if eq.contains(param) && !comparable(ty, self.types, &mut Vec::new()) {
+                let kind = CheckErrorKind::NotEq {
+                    param: param.clone(),
+                    ty: ty.clone(),
+                };
+                self.error(kind, pos);
+            }
         }
         substitute(&ret, &bindings)
     }
@@ -2007,6 +2060,8 @@ impl<'a> Checker<'a> {
         // The method may be declared for some of the types that the type
         // arguments make, as in `impl Pair<int>`.
         let receiver_ty = auto_deref(params[0].clone());
+        let mut eq = Vec::new();
+        eq_params(callee, &mut eq);
         let mut bindings = Vec::new();
         bind(&receiver_ty, &ty, &mut bindings);
         self.expect(&substitute(&receiver_ty, &bindings), &ty, pos);
@@ -2014,7 +2069,7 @@ impl<'a> Checker<'a> {
             params: params[1..].to_vec(),
             ret,
         };
-        let ty = self.call(method, callee, args, pos, Some(bindings));
+        let ty = self.call(method, callee, args, pos, Some(bindings), &eq);
         loans.extend(self.loans(args));
         self.exclusive(loans);
         ty
@@ -2062,7 +2117,7 @@ impl<'a> Checker<'a> {
             params,
             ret: Box::new(ret),
         };
-        self.call(method, callee, args, pos, None)
+        self.call(method, callee, args, pos, None, &[])
     }
 
     // The type of a variable, possibly followed by indexes and fields, that is
@@ -2421,6 +2476,12 @@ mod tests {
              struct W { o: O<[W]> }
              fn len<T>(l: L<T>) -> int { match l { L::C(_, r) => 1 + len(r[0]), L::N => 0 } }
              len(L::C(true, [L::N]))",
+            "fn has<T: Eq>(a: [T], x: T) -> bool { for y in a { if y == x { return true; } } false }
+             fn has_both<U: Eq>(a: [U], x: U, y: U) -> bool { has(a, x) && has(a, y) }
+             struct P<T> { a: T, b: T }
+             impl<T: Eq> P<T> { fn same(&self) -> bool { self.a == self.b } }
+             has([Option::Some((1, [true]))], Option::None) || has_both([\"a\"], \"a\", \"b\")
+                 || { let p = P { a: [1], b: [] }; p.same() }",
         ] {
             assert_eq!(check_program(input).errors, [], "{input}");
         }
@@ -3708,6 +3769,21 @@ mod tests {
         assert_eq!(
             error("struct P<T> { x: T } impl P<int> { fn f(self) {} } P { x: \"a\" }.f();"),
             "1:65: expected P<int>, found P<str>"
+        );
+        assert_eq!(
+            error("fn e<T: Eq>(a: T, b: T) -> bool { a == b } fn f() {} e(f, f);"),
+            "1:54: T: Eq is not satisfied, cannot compare values of type fn()"
+        );
+        assert_eq!(
+            error("fn e<T: Eq>(a: T, b: T) -> bool { a == b } fn g<U>(x: U) -> bool { e(x, x) }"),
+            "1:68: T: Eq is not satisfied, cannot compare values of type U"
+        );
+        assert_eq!(
+            error(
+                "struct P<T> { a: T } impl<T: Eq> P<T> { fn f(&self) -> bool { self.a == self.a } }
+                 fn g() {} let p = P { a: g }; p.f();"
+            ),
+            "2:50: T: Eq is not satisfied, cannot compare values of type fn()"
         );
     }
 
