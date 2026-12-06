@@ -1,0 +1,31 @@
+// Reads a decimal number, or tells why the string is not one.
+fn parse(s: str) -> Result<int, str> {
+    if s.len() == 0 {
+        return Result::Err("empty string");
+    }
+    let mut n = 0;
+    for b in s.bytes() {
+        if let 48..=57 = b {
+            n = n * 10 + (b - 48);
+        } else {
+            return Result::Err("not a digit in " + s);
+        }
+    }
+    Result::Ok(n)
+}
+
+fn sum(words: [str]) -> Result<int, str> {
+    let mut total = 0;
+    for w in words {
+        match parse(w) {
+            Result::Ok(n) => { total += n; }
+            Result::Err(e) => return Result::Err(e),
+        }
+    }
+    Result::Ok(total)
+}
+
+print(parse("2026"));
+print(parse(""));
+print(sum(["1", "20", "300"]));
+print(sum(["1", "x2"]));

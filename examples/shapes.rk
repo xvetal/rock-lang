@@ -1,0 +1,52 @@
+struct Point { x: int, y: int }
+
+impl Point {
+    fn new(x: int, y: int) -> Point {
+        Point { x: x, y: y }
+    }
+
+    // `&mut self` changes the point the method is called on.
+    fn shift(&mut self, dx: int, dy: int) {
+        self.x += dx;
+        self.y += dy;
+    }
+}
+
+enum Shape { Circle(int), Rect(int, int), Empty }
+
+impl Shape {
+    fn area(&self) -> int {
+        match *self {
+            Shape::Circle(r) => 3 * r * r,
+            Shape::Rect(w, h) => w * h,
+            Shape::Empty => 0,
+        }
+    }
+}
+
+fn size(area: int) -> str {
+    match area {
+        0 => "none",
+        1..=9 => "small",
+        10..100 => "medium",
+        _ => "large",
+    }
+}
+
+fn is_line(s: Shape) -> bool {
+    match s {
+        Shape::Rect(1, _) | Shape::Rect(_, 1) => true,
+        _ => false,
+    }
+}
+
+let mut p = Point::new(1, 2);
+p.shift(10, 20);
+print(p);
+
+let shapes = [Shape::Circle(1), Shape::Rect(3, 4), Shape::Rect(20, 30), Shape::Rect(1, 5), Shape::Empty];
+for s in shapes {
+    print(size(s.area()));
+}
+print(is_line(shapes[3]));
+print(is_line(shapes[1]));

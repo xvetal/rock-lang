@@ -1,0 +1,39 @@
+struct Stack<T> { items: [T] }
+
+impl<T> Stack<T> {
+    fn push(&mut self, x: T) {
+        self.items.push(x);
+    }
+
+    // `Option` is built in: `pop` gives `None` once the array is empty.
+    fn pop(&mut self) -> Option<T> {
+        self.items.pop()
+    }
+}
+
+fn or<T>(o: Option<T>, default: T) -> T {
+    match o {
+        Option::Some(x) => x,
+        Option::None => default,
+    }
+}
+
+// Takes every element out of `a`, so the caller sees it empty.
+fn drain(a: &mut [int]) -> int {
+    let mut total = 0;
+    while let Option::Some(x) = a.pop() {
+        total += x;
+    }
+    total
+}
+
+let mut s: Stack<str> = Stack { items: [] };
+s.push("a");
+s.push("b");
+print(s.pop());
+print(or(s.pop(), "empty"));
+print(or(s.pop(), "empty"));
+
+let mut a = [1, 2, 3];
+print(drain(&mut a));
+print(a);
