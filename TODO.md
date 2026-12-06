@@ -5,7 +5,6 @@
 
 ## Parser
 - [ ] Switch to a Pratt parser when more precedence levels appear
-- [ ] Assignment as an expression of type `()`, so that a `match` arm can be `Ok(n) => total += n,` and a branch can be `if c { x = 1 } else { x = 2 }`
 - [ ] A trailing comma in lists: calls, arrays, parameters, struct fields, struct literals and enum variants
 
 ## Ranges

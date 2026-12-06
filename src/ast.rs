@@ -115,6 +115,17 @@ pub enum ExprKind {
         scrutinee: Box<Expr>,
         arms: Vec<Arm>,
     },
+    // `x = v`, `a[i].f += v` or `*r = v`, of type `()`. The expression is at
+    // the variable.
+    Assign {
+        name: String,
+        // `*r = v` writes through the reference in `r`.
+        deref: bool,
+        path: Vec<(Pos, Access)>,
+        // The operator of a compound assignment such as `x += 1`.
+        op: Option<(BinaryOp, Pos)>,
+        value: Box<Expr>,
+    },
     Return(Option<Box<Expr>>),
     Break,
     Continue,
@@ -194,6 +205,16 @@ impl Expr {
                         arm.guard.as_ref().is_some_and(|guard| guard.mentions(name))
                             || arm.body.mentions(name)
                     })
+            }
+            ExprKind::Assign {
+                name: target,
+                path,
+                value,
+                ..
+            } => {
+                target == name
+                    || path.iter().any(|(_, step)| step.mentions(name))
+                    || value.mentions(name)
             }
         }
     }
@@ -446,16 +467,6 @@ pub enum Stmt {
         value: Expr,
         pos: Pos,
     },
-    Assign {
-        name: String,
-        // `*r = v` writes through the reference in `r`.
-        deref: bool,
-        path: Vec<(Pos, Access)>,
-        // The operator of a compound assignment such as `x += 1`.
-        op: Option<(BinaryOp, Pos)>,
-        value: Expr,
-        pos: Pos,
-    },
     Fn(FnDecl),
     Struct(StructDecl),
     Enum(EnumDecl),
@@ -469,16 +480,6 @@ impl Stmt {
     pub fn mentions(&self, name: &str) -> bool {
         match self {
             Stmt::Let { value, .. } => value.mentions(name),
-            Stmt::Assign {
-                name: target,
-                path,
-                value,
-                ..
-            } => {
-                target == name
-                    || path.iter().any(|(_, step)| step.mentions(name))
-                    || value.mentions(name)
-            }
             Stmt::Expr(expr) => expr.mentions(name),
             Stmt::Fn(_) | Stmt::Struct(_) | Stmt::Enum(_) | Stmt::Impl(_) => false,
         }

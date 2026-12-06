@@ -226,34 +226,14 @@ impl<'a> Compiler<'a> {
                     self.chunk.emit(Op::DefineLocal, value.pos);
                     self.locals.push(name.clone());
                 }
-                Stmt::Assign {
-                    name,
-                    deref: _,
-                    path,
-                    op: Some((op, op_pos)),
-                    value,
-                    pos,
-                } => self.compound(name, path, op, *op_pos, value, *pos),
-                Stmt::Assign {
-                    name,
-                    deref: _,
-                    path,
-                    op: None,
-                    value,
-                    pos,
-                } => {
-                    self.expr(value);
-                    self.temps += 1;
-                    let path = self.place_path(path);
-                    self.temps -= indexes(&path) + 1;
-                    let slot = self.local(name).expect(RESOLVED);
-                    let op = if path.is_empty() && !self.refs.contains(&slot) {
-                        Op::SetLocal(slot)
-                    } else {
-                        Op::SetPlace { slot, path }
-                    };
-                    self.chunk.emit(op, *pos);
-                }
+                // A statement drops the `()` of an assignment, so it does
+                // not make one.
+                Stmt::Expr(
+                    expr @ Expr {
+                        kind: ExprKind::Assign { .. },
+                        ..
+                    },
+                ) => self.assign(expr),
                 Stmt::Expr(expr) => {
                     self.expr(expr);
                     self.chunk.emit(Op::Pop, expr.pos);
@@ -399,6 +379,10 @@ impl<'a> Compiler<'a> {
             }
             ExprKind::Access { target, path } => self.access(target, path),
             ExprKind::Match { scrutinee, arms } => self.match_expr(scrutinee, arms, pos),
+            ExprKind::Assign { .. } => {
+                self.assign(expr);
+                self.chunk.emit(Op::Unit, pos);
+            }
             ExprKind::Block(block) => self.block(block, pos),
             ExprKind::If {
                 cond,
@@ -934,6 +918,33 @@ impl<'a> Compiler<'a> {
     // The place is read before the value is evaluated. Each index is
     // evaluated once and kept in an unnamed local for both the read and the
     // write. A field needs no local, its place is known here.
+    fn assign(&mut self, expr: &Expr) {
+        let ExprKind::Assign {
+            name,
+            deref: _,
+            path,
+            op,
+            value,
+        } = &expr.kind
+        else {
+            panic!("only an assignment is assigned");
+        };
+        if let Some((op, op_pos)) = op {
+            return self.compound(name, path, op, *op_pos, value, expr.pos);
+        }
+        self.expr(value);
+        self.temps += 1;
+        let path = self.place_path(path);
+        self.temps -= indexes(&path) + 1;
+        let slot = self.local(name).expect(RESOLVED);
+        let op = if path.is_empty() && !self.refs.contains(&slot) {
+            Op::SetLocal(slot)
+        } else {
+            Op::SetPlace { slot, path }
+        };
+        self.chunk.emit(op, expr.pos);
+    }
+
     fn compound(
         &mut self,
         name: &str,
@@ -1692,6 +1703,21 @@ mod tests {
                     path: vec![Step::Index]
                 },
                 Op::Pop
+            ]
+        );
+    }
+
+    #[test]
+    fn assignment_expression_gives_unit() {
+        assert_eq!(
+            code("let mut x = 1; let y = x = 2;"),
+            [
+                Op::Int(1),
+                Op::DefineLocal,
+                Op::Int(2),
+                Op::SetLocal(0),
+                Op::Unit,
+                Op::DefineLocal
             ]
         );
     }

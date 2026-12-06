@@ -1026,29 +1026,6 @@ impl<'a> Checker<'a> {
                     }
                     self.locals.push(local);
                 }
-                Stmt::Assign {
-                    name,
-                    deref,
-                    path,
-                    op: None,
-                    value,
-                    pos,
-                } => {
-                    let found = self.value(value);
-                    let ty = self.target(name, *deref, path, *pos);
-                    self.expect(&ty, &found, value_pos(value));
-                }
-                Stmt::Assign {
-                    name,
-                    deref,
-                    path,
-                    op: Some((op, _)),
-                    value,
-                    pos,
-                } => {
-                    let ty = self.target(name, *deref, path, *pos);
-                    self.compound(op, ty, *pos, value);
-                }
                 Stmt::Expr(expr) => {
                     self.expr(expr);
                 }
@@ -1332,6 +1309,29 @@ impl<'a> Checker<'a> {
                 Type::Never
             }
             ExprKind::Match { scrutinee, arms } => self.match_expr(scrutinee, arms, pos),
+            ExprKind::Assign {
+                name,
+                deref,
+                path,
+                op: None,
+                value,
+            } => {
+                let found = self.value(value);
+                let ty = self.target(name, *deref, path, pos);
+                self.expect(&ty, &found, value_pos(value));
+                Type::Unit
+            }
+            ExprKind::Assign {
+                name,
+                deref,
+                path,
+                op: Some((op, _)),
+                value,
+            } => {
+                let ty = self.target(name, *deref, path, pos);
+                self.compound(op, ty, pos, value);
+                Type::Unit
+            }
             ExprKind::Break | ExprKind::Continue => {
                 self.diverges = true;
                 Type::Never
@@ -3670,6 +3670,22 @@ mod tests {
         assert_eq!(
             error("enum Option<T> { Some(T) }"),
             "1:6: duplicate type: Option"
+        );
+    }
+
+    #[test]
+    fn assignment_expression_errors() {
+        assert_eq!(
+            errors("let mut a = 0; let mut b = 0; a = b = 1; a + b"),
+            ["1:35: expected int, found ()"]
+        );
+        assert_eq!(
+            error("let mut x = 1; if x = 2 { } x"),
+            "1:19: expected bool, found ()"
+        );
+        assert_eq!(
+            error("let mut x = 1; let y: int = x += 1; x + y"),
+            "1:29: expected int, found ()"
         );
     }
 }

@@ -1634,6 +1634,27 @@ mod tests {
     }
 
     #[test]
+    fn assignment_expressions() {
+        assert_eq!(
+            output(
+                "let mut total = 0;
+                 for n in [1, 2, 3] {
+                     match n { 1 => total += 10, _ => total += n }
+                 }
+                 print(total);
+                 let mut x = 0;
+                 if total > 10 { x = 1 } else { x = 2 }
+                 print(x);
+                 let mut a = [[1, 2]];
+                 let i = 0;
+                 print(a[i][1] *= 3);
+                 print(a);"
+            ),
+            "15\n1\n()\n[[1, 6]]\n"
+        );
+    }
+
+    #[test]
     fn functions_shadow_print() {
         assert_eq!(output("fn print(x: int) -> int { x } print(1);"), "");
     }

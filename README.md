@@ -10,7 +10,7 @@ Version 0.19.0: programs are statically typed and type-checked before they run, 
 - Strings with the escapes `\n`, `\t`, `\\` and `\"`, concatenation with `+`, and comparison by character codes
 - Comparisons `== != < <= > >=` and logical `! && ||` with short-circuit
 - Operator precedence and left associativity
-- Variables with `let`, immutable unless declared with `let mut`, with an optional type such as `let a: [int] = [];`, including shadowing, assignment `x = value;` and compound assignment `x += v;` (also `-=`, `*=`, `/=`, `%=`)
+- Variables with `let`, immutable unless declared with `let mut`, with an optional type such as `let a: [int] = [];`, including shadowing, assignment `x = value` and compound assignment `x += v`, which are expressions of type `()`, as in `Ok(n) => total += n,` (also `-=`, `*=`, `/=`, `%=`)
 - Line comments `// ...`
 - Blocks with lexical scope; `if`/`else` and blocks are expressions
 - `while` loops, `for i in a..b` and `for i in a..=b` loops over integers and `for x in a` loops over arrays, with `break` and `continue`
