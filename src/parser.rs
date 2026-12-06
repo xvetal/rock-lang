@@ -1,9 +1,9 @@
 use std::fmt;
 
 use crate::ast::{
-    Access, Arm, BinaryOp, Block, EnumDecl, Expr, ExprKind, Field, FnDecl, ImplDecl, Iterable,
-    LogicalOp, Param, Pattern, PatternKind, Program, Stmt, StructDecl, Type, UnaryOp, Variant,
-    has_method, qualified_name,
+    Access, Arm, BinaryOp, Block, Bound, EnumDecl, Expr, ExprKind, Field, FnDecl, ImplDecl,
+    Iterable, LogicalOp, Param, Pattern, PatternKind, Program, Stmt, StructDecl, Type, UnaryOp,
+    Variant, has_method, qualified_name,
 };
 use crate::lexer::{Located, Pos, Token};
 
@@ -65,7 +65,7 @@ impl fmt::Display for ParseErrorKind {
                 write!(f, "type parameter {name} is declared twice")
             }
             ParseErrorKind::UnknownBound(name) => {
-                write!(f, "unknown bound {name}, only Eq is supported")
+                write!(f, "unknown bound {name}, expected Eq or Ord")
             }
             ParseErrorKind::BoundOnType => {
                 write!(
@@ -115,9 +115,8 @@ pub struct Parser {
     // `x {` starts the body, not a struct literal.
     struct_literals: bool,
     type_names: Vec<(String, usize, Pos)>,
-    // The type parameters of the declaration being parsed, with `true` for
-    // those declared with `: Eq`.
-    type_params: Vec<(String, bool)>,
+    // The type parameters of the declaration being parsed.
+    type_params: Vec<(String, Option<Bound>)>,
     errors: Vec<ParseError>,
     depth: usize,
 }
@@ -495,7 +494,7 @@ impl Parser {
         result
     }
 
-    // `<A, B: Eq>` after the name of a declaration, which makes `A` and `B`
+    // `<A, B: Ord>` after the name of a declaration, which makes `A` and `B`
     // types until its end. A method cannot reuse a type parameter of its
     // `impl`, which its parameters may already have. Only code compares
     // values, so `bounds` is false for structs and enums.
@@ -510,19 +509,23 @@ impl Parser {
             if p.type_params.iter().any(|(n, _)| *n == name) {
                 return Err(ParseErrorKind::DuplicateTypeParam(name).at(pos));
             }
-            let eq = p.peek() == &Token::Colon;
-            if eq {
+            let bound = if p.peek() == &Token::Colon {
                 if !bounds {
                     return Err(ParseErrorKind::BoundOnType.at(p.peek_pos()));
                 }
                 p.advance();
                 let pos = p.peek_pos();
-                let bound = p.ident("bound")?;
-                if bound != "Eq" {
-                    return Err(ParseErrorKind::UnknownBound(bound).at(pos));
+                match p.ident("bound")?.as_str() {
+                    "Eq" => Some(Bound::Eq),
+                    "Ord" => Some(Bound::Ord),
+                    other => {
+                        return Err(ParseErrorKind::UnknownBound(other.to_string()).at(pos));
+                    }
                 }
-            }
-            p.type_params.push((name.clone(), eq));
+            } else {
+                None
+            };
+            p.type_params.push((name.clone(), bound));
             Ok(name)
         })?;
         Ok(params)
@@ -587,7 +590,7 @@ impl Parser {
                 "bool" => Ok(Type::Bool),
                 "str" => Ok(Type::Str),
                 _ => match self.type_params.iter().find(|(n, _)| *n == name) {
-                    Some(&(_, eq)) => Ok(Type::Param { name, eq }),
+                    Some(&(_, bound)) => Ok(Type::Param { name, bound }),
                     None => self.named_type(name, pos),
                 },
             },
@@ -3301,7 +3304,7 @@ mod tests {
         .unwrap();
         let param = |name: &str| Type::Param {
             name: name.to_string(),
-            eq: false,
+            bound: None,
         };
         let [
             Stmt::Enum(o),
@@ -3350,28 +3353,28 @@ mod tests {
     #[test]
     fn type_param_bounds() {
         let program = parse_program(
-            "impl<T: Eq> P<T> { fn f<U>(self, u: U) {} } fn g<A, B: Eq>(a: A, b: B) {}",
+            "impl<T: Eq> P<T> { fn f<U>(self, u: U) {} } fn g<A: Ord, B>(a: A, b: B) {}",
         )
         .unwrap();
-        let param = |name: &str, eq| Type::Param {
+        let param = |name: &str, bound| Type::Param {
             name: name.to_string(),
-            eq,
+            bound,
         };
         let [Stmt::Impl(methods), Stmt::Fn(g)] = &program.stmts[..] else {
             panic!("expected an impl and a function");
         };
-        let self_ty = Type::Named("P".to_string(), vec![param("T", true)]);
+        let self_ty = Type::Named("P".to_string(), vec![param("T", Some(Bound::Eq))]);
         assert_eq!(
             methods.methods[0].ty(),
             Type::Fn {
-                params: vec![self_ty, param("U", false)],
+                params: vec![self_ty, param("U", None)],
                 ret: Box::new(Type::Unit),
             }
         );
         assert_eq!(
             g.ty(),
             Type::Fn {
-                params: vec![param("A", false), param("B", true)],
+                params: vec![param("A", Some(Bound::Ord)), param("B", None)],
                 ret: Box::new(Type::Unit),
             }
         );
@@ -4519,8 +4522,8 @@ mod tests {
             "1:9: expected type name after 'impl', found '{'"
         );
         assert_eq!(
-            errors("fn f<T: Ord>() {}")[0],
-            "1:9: unknown bound Ord, only Eq is supported"
+            errors("fn f<T: Hash>() {}")[0],
+            "1:9: unknown bound Hash, expected Eq or Ord"
         );
         assert_eq!(
             errors("fn f<T: 1>() {}")[0],

@@ -26,7 +26,7 @@
 
 ## Generics
 - [ ] Passing a generic function as a value, as in `map(a, Option::Some)`, with its type arguments taken from where it goes
-- [ ] More bounds than `Eq`, such as `T: Ord` for `<` on values of `T`
+- [ ] Ordering of tuples, arrays and `bool` with `<`, so that they satisfy `T: Ord`
 
 ## Methods
 - [ ] `Self` in `impl` blocks as another name for the type

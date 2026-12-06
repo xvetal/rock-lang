@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::fmt;
 
 use crate::ast::{
-    Access, Arm, BinaryOp, Block, Expr, ExprKind, FnDecl, Iterable, Pattern, PatternKind, Program,
-    Stmt, Type, UnaryOp, qualified_name,
+    Access, Arm, BinaryOp, Block, Bound, Expr, ExprKind, FnDecl, Iterable, Pattern, PatternKind,
+    Program, Stmt, Type, UnaryOp, qualified_name,
 };
 use crate::coverage::{Cases, Pat, Search, Witness};
 use crate::lexer::Pos;
@@ -38,6 +38,7 @@ pub enum CheckErrorKind {
         found: usize,
     },
     CannotCompare(Type),
+    CannotOrder(Type),
     // A type with parts that are not known, such as `[_]` for `[]`.
     CannotInfer(Type),
     NotIndexable(Type),
@@ -89,8 +90,9 @@ pub enum CheckErrorKind {
     NoMethods(Type),
     RefAsValue,
     RefForTypeParam,
-    NotEq {
+    Unsatisfied {
         param: String,
+        bound: Bound,
         ty: Type,
     },
     BorrowValue,
@@ -145,6 +147,7 @@ impl fmt::Display for CheckErrorKind {
                 write!(f, "{name} expects {expected} type argument{s}, got {found}")
             }
             CheckErrorKind::CannotCompare(ty) => write!(f, "cannot compare values of type {ty}"),
+            CheckErrorKind::CannotOrder(ty) => write!(f, "cannot order values of type {ty}"),
             CheckErrorKind::CannotInfer(ty) => write!(f, "type annotations needed for {ty}"),
             CheckErrorKind::NotIndexable(ty) => write!(f, "cannot index a value of type {ty}"),
             CheckErrorKind::NotSliceable(ty) => write!(f, "cannot slice a value of type {ty}"),
@@ -211,10 +214,14 @@ impl fmt::Display for CheckErrorKind {
             CheckErrorKind::RefForTypeParam => {
                 write!(f, "a type parameter cannot stand for a reference")
             }
-            CheckErrorKind::NotEq { param, ty } => {
+            CheckErrorKind::Unsatisfied { param, bound, ty } => {
+                let what = match bound {
+                    Bound::Eq => "compare",
+                    Bound::Ord => "order",
+                };
                 write!(
                     f,
-                    "{param}: Eq is not satisfied, cannot compare values of type {ty}"
+                    "{param}: {bound} is not satisfied, cannot {what} values of type {ty}"
                 )
             }
             CheckErrorKind::RefAsValue => {
@@ -679,26 +686,29 @@ fn holds(ty: &Type, target: &str, types: &[TypeInfo], seen: &mut Vec<String>) ->
 fn param(name: &str) -> Type {
     Type::Param {
         name: name.to_string(),
-        eq: false,
+        bound: None,
     }
 }
 
-// The names of the type parameters in `ty` that are declared with `: Eq`.
-fn eq_params(ty: &Type, names: &mut Vec<String>) {
+// The type parameters in `ty` that have a bound, with the bound.
+fn bounds(ty: &Type, found: &mut Vec<(String, Bound)>) {
     match ty {
-        Type::Param { name, eq: true } if !names.contains(name) => names.push(name.clone()),
+        Type::Param {
+            name,
+            bound: Some(bound),
+        } if !found.iter().any(|(n, _)| n == name) => found.push((name.clone(), *bound)),
         Type::Array(element)
         | Type::Ref {
             target: element, ..
-        } => eq_params(element, names),
+        } => bounds(element, found),
         Type::Tuple(parts) | Type::Named(_, parts) => {
             for part in parts {
-                eq_params(part, names);
+                bounds(part, found);
             }
         }
         Type::Fn { params, ret } => {
             for part in params.iter().chain([&**ret]) {
-                eq_params(part, names);
+                bounds(part, found);
             }
         }
         _ => {}
@@ -940,7 +950,7 @@ fn has_unknown(ty: &Type) -> bool {
 fn comparable(ty: &Type, types: &[TypeInfo], seen: &mut Vec<String>) -> bool {
     match ty {
         Type::Fn { .. } => false,
-        Type::Param { eq, .. } => *eq,
+        Type::Param { bound, .. } => bound.is_some(),
         Type::Array(element) => comparable(element, types, seen),
         Type::Tuple(parts) => parts.iter().all(|part| comparable(part, types, seen)),
         Type::Named(name, args) => {
@@ -959,6 +969,21 @@ fn comparable(ty: &Type, types: &[TypeInfo], seen: &mut Vec<String>) -> bool {
         }
         _ => true,
     }
+}
+
+// The types whose values `<` can compare, and those not known yet.
+fn ordered(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Int
+            | Type::Str
+            | Type::Never
+            | Type::Error
+            | Type::Param {
+                bound: Some(Bound::Ord),
+                ..
+            }
+    )
 }
 
 // `print` takes an argument of any type, which a function type cannot
@@ -1257,9 +1282,9 @@ impl<'a> Checker<'a> {
                     }
                 };
                 let bindings = declared.then(Vec::new);
-                let mut eq = Vec::new();
-                eq_params(&callee, &mut eq);
-                let ty = self.call(name, callee, args, pos, bindings, &eq);
+                let mut found = Vec::new();
+                bounds(&callee, &mut found);
+                let ty = self.call(name, callee, args, pos, bindings, &found);
                 let loans = self.loans(args);
                 self.exclusive(loans);
                 ty
@@ -1718,8 +1743,8 @@ impl<'a> Checker<'a> {
     // `bindings` are the types known for the type parameters of a declared
     // function, which the arguments add to. A function in a variable has
     // none, as the type parameters in its type belong to the function that
-    // declares the variable. `eq` names the parameters declared with
-    // `: Eq`, including those of a receiver that `callee` leaves out.
+    // declares the variable. `bounds` are those of its type parameters,
+    // including the ones of a receiver that `callee` leaves out.
     fn call(
         &mut self,
         name: &str,
@@ -1727,7 +1752,7 @@ impl<'a> Checker<'a> {
         args: &[Expr],
         pos: Pos,
         bindings: Option<Vec<(String, Type)>>,
-        eq: &[String],
+        bounds: &[(String, Bound)],
     ) -> Type {
         let Type::Fn { params, ret } = callee else {
             if callee != Type::Error {
@@ -1767,10 +1792,18 @@ impl<'a> Checker<'a> {
         for ((arg, param), found) in args.iter().zip(&params).zip(&found) {
             self.expect(&substitute(param, &bindings), found, value_pos(arg));
         }
-        for (param, ty) in &bindings {
-            if eq.contains(param) && !comparable(ty, self.types, &mut Vec::new()) {
-                let kind = CheckErrorKind::NotEq {
+        for (param, bound) in bounds {
+            let Some((_, ty)) = bindings.iter().find(|(n, _)| n == param) else {
+                continue;
+            };
+            let satisfied = match bound {
+                Bound::Eq => comparable(ty, self.types, &mut Vec::new()),
+                Bound::Ord => ordered(ty),
+            };
+            if !satisfied {
+                let kind = CheckErrorKind::Unsatisfied {
                     param: param.clone(),
+                    bound: *bound,
                     ty: ty.clone(),
                 };
                 self.error(kind, pos);
@@ -1837,10 +1870,25 @@ impl<'a> Checker<'a> {
             }
             return Type::Bool;
         }
-        let strings = matches!(
+        let order = matches!(
             op,
-            BinaryOp::Add | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
-        ) && (left_ty == Type::Str || right_ty == Type::Str);
+            BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
+        );
+        // Only `T: Ord` gives an order to the values of a type parameter.
+        let param = [&left_ty, &right_ty]
+            .into_iter()
+            .find(|ty| matches!(ty, Type::Param { .. }))
+            .cloned();
+        if order && let Some(param) = param {
+            if ordered(&param) {
+                self.join(left_ty, right_ty, value_pos(right));
+            } else {
+                self.error(CheckErrorKind::CannotOrder(param), pos);
+            }
+            return Type::Bool;
+        }
+        let strings =
+            (order || *op == BinaryOp::Add) && (left_ty == Type::Str || right_ty == Type::Str);
         let operand = if strings { Type::Str } else { Type::Int };
         self.expect(&operand, &left_ty, left_pos);
         self.expect(&operand, &right_ty, value_pos(right));
@@ -2060,8 +2108,8 @@ impl<'a> Checker<'a> {
         // The method may be declared for some of the types that the type
         // arguments make, as in `impl Pair<int>`.
         let receiver_ty = auto_deref(params[0].clone());
-        let mut eq = Vec::new();
-        eq_params(callee, &mut eq);
+        let mut found = Vec::new();
+        bounds(callee, &mut found);
         let mut bindings = Vec::new();
         bind(&receiver_ty, &ty, &mut bindings);
         self.expect(&substitute(&receiver_ty, &bindings), &ty, pos);
@@ -2069,7 +2117,7 @@ impl<'a> Checker<'a> {
             params: params[1..].to_vec(),
             ret,
         };
-        let ty = self.call(method, callee, args, pos, Some(bindings), &eq);
+        let ty = self.call(method, callee, args, pos, Some(bindings), &found);
         loans.extend(self.loans(args));
         self.exclusive(loans);
         ty
@@ -2482,6 +2530,9 @@ mod tests {
              impl<T: Eq> P<T> { fn same(&self) -> bool { self.a == self.b } }
              has([Option::Some((1, [true]))], Option::None) || has_both([\"a\"], \"a\", \"b\")
                  || { let p = P { a: [1], b: [] }; p.same() }",
+            "fn max<T: Ord>(a: T, b: T) -> T { if a >= b { a } else { b } }
+             fn min<U: Ord>(a: U, b: U) -> U { if max(a, b) == a { b } else { a } }
+             min(1, 2) < max(3, 4) && min(\"a\", \"b\") <= \"a\"",
         ] {
             assert_eq!(check_program(input).errors, [], "{input}");
         }
@@ -3784,6 +3835,24 @@ mod tests {
                  fn g() {} let p = P { a: g }; p.f();"
             ),
             "2:50: T: Eq is not satisfied, cannot compare values of type fn()"
+        );
+        assert_eq!(
+            error("fn lt<T: Ord>(a: T, b: T) -> bool { a < b } lt((1, 2), (1, 3));"),
+            "1:45: T: Ord is not satisfied, cannot order values of type (int, int)"
+        );
+        assert_eq!(
+            error(
+                "fn lt<T: Ord>(a: T, b: T) -> bool { a < b } fn g<U: Eq>(x: U) -> bool { lt(x, x) }"
+            ),
+            "1:73: T: Ord is not satisfied, cannot order values of type U"
+        );
+        assert_eq!(
+            error("fn lt<T: Eq>(a: T, b: T) -> bool { a < b }"),
+            "1:38: cannot order values of type T"
+        );
+        assert_eq!(
+            error("fn lt<T: Ord>(a: T) -> bool { a < 1 }"),
+            "1:35: expected T, found int"
         );
     }
 

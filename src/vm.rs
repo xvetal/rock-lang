@@ -1707,9 +1707,16 @@ mod tests {
                  let p = Pair { a: Option::Some(1), b: Option::Some(1) };
                  print(p.same());
                  let q = Pair { a: "x", b: "y" };
-                 print(q.same());"#
+                 print(q.same());
+                 fn max<T: Ord>(a: [T], first: T) -> T {
+                     let mut best = first;
+                     for x in a { if x > best { best = x; } }
+                     best
+                 }
+                 print(max([3, 9, 2], 0));
+                 print(max(["b", "c", "a"], ""));"#
             ),
-            "Some(2)\nNone\nSome(1)\ntrue\nfalse\n"
+            "Some(2)\nNone\nSome(1)\ntrue\nfalse\n9\nc\n"
         );
     }
 
