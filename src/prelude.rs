@@ -1,0 +1,34 @@
+use std::io::{self, Write};
+
+use crate::checker::{self, Env};
+use crate::compiler::{self, Scope};
+use crate::lexer;
+use crate::parser::Parser;
+use crate::vm::Vm;
+
+pub const OPTION: &str = "Option";
+
+// The declarations that every program starts with, as if an earlier line of
+// the REPL had made them. `pop` relies on `Some` and `None` being the first
+// and the second variant.
+const SOURCE: &str = "
+enum Option<T> { Some(T), None }
+enum Result<T, E> { Ok(T), Err(E) }
+";
+
+// Runs the prelude in `vm` and gives the environment and the scope that a
+// program then starts from.
+pub fn load<W: Write>(vm: &mut Vm<W>) -> (Env, Scope) {
+    let tokens = lexer::tokenize(SOURCE).expect("the prelude is valid");
+    let program = Parser::new(tokens).parse().expect("the prelude is valid");
+    let checked = checker::check(&program, &Env::default());
+    assert!(checked.errors.is_empty(), "the prelude is valid");
+    let bytecode = compiler::compile(&program, &checked.resolved, &Scope::default());
+    vm.run(&bytecode).expect("the prelude runs");
+    (checked.env, bytecode.scope)
+}
+
+// The environment that a program is checked in when it does not run.
+pub fn env() -> Env {
+    load(&mut Vm::new(io::sink())).0
+}

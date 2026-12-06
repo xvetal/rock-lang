@@ -7,6 +7,7 @@ use crate::ast::{
 };
 use crate::coverage::{Cases, Pat, Search, Witness};
 use crate::lexer::Pos;
+use crate::prelude::OPTION;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckError {
@@ -443,6 +444,7 @@ pub enum Method {
     User { name: String, borrow: bool },
     Len,
     Push,
+    Pop,
     Bytes,
 }
 
@@ -1943,6 +1945,11 @@ impl<'a> Checker<'a> {
                 self.use_receiver(receiver, Use::Borrow { mutable: true }, pos);
                 (Method::Push, vec![(**element).clone()], Type::Unit)
             }
+            (Type::Array(element), "pop") => {
+                self.use_receiver(receiver, Use::Borrow { mutable: true }, pos);
+                let ret = Type::Named(OPTION.to_string(), vec![(**element).clone()]);
+                (Method::Pop, vec![], ret)
+            }
             _ => {
                 self.args(args);
                 let kind = CheckErrorKind::UnknownMethod {
@@ -2114,13 +2121,14 @@ mod tests {
     use super::*;
     use crate::lexer::tokenize;
     use crate::parser::Parser;
+    use crate::prelude;
 
     fn parse(input: &str) -> Program {
         Parser::new(tokenize(input).unwrap()).parse().unwrap()
     }
 
     fn check_program(input: &str) -> Checked {
-        let mut checked = check(&parse(input), &Env::default());
+        let mut checked = check(&parse(input), &prelude::env());
         checked.warnings.extend(finish(&checked.env));
         checked
     }
@@ -2491,7 +2499,7 @@ mod tests {
 
     #[test]
     fn top_level_warnings_wait_for_finish() {
-        let checked = check(&parse("let mut x = 1; x"), &Env::default());
+        let checked = check(&parse("let mut x = 1; x"), &prelude::env());
         assert_eq!(checked.warnings, []);
         assert_eq!(finish(&checked.env).len(), 1);
         let checked = check(&parse("x = 2;"), &checked.env);
@@ -3628,6 +3636,34 @@ mod tests {
                 "enum E { P(int, bool) } match E::P(1, true) { E::P(0.., true) => 1, E::P(_, false) => 2 }"
             ),
             "1:25: match is not exhaustive: E::P(..=-1, true) is not covered"
+        );
+    }
+
+    #[test]
+    fn pop_errors() {
+        assert_eq!(
+            error("let a = [1]; a.pop(); a"),
+            "1:14: cannot borrow immutable variable as mutable: a"
+        );
+        assert_eq!(
+            error("let mut a = [1]; let x: int = a.pop(); x"),
+            "1:33: expected int, found Option<int>"
+        );
+        assert_eq!(
+            error("[1].pop();"),
+            "1:5: can only borrow a variable or an element of one"
+        );
+        assert_eq!(
+            error("fn f(a: &[int]) { a.pop(); }"),
+            "1:19: cannot change a value behind a & reference: a"
+        );
+        assert_eq!(
+            error("let mut a = [1]; a.pop(1); a"),
+            "1:20: pop expects 0 arguments, got 1"
+        );
+        assert_eq!(
+            error("enum Option<T> { Some(T) }"),
+            "1:6: duplicate type: Option"
         );
     }
 }

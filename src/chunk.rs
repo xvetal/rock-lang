@@ -56,6 +56,14 @@ pub enum Op {
         slot: usize,
         path: Vec<Step>,
     },
+    // Takes the last element out of the array in the place and gives
+    // `Some` of it, or `None` if the array is empty. They are the first and
+    // the second variant of `option`.
+    ArrayPop {
+        slot: usize,
+        path: Vec<Step>,
+        option: Rc<EnumDef>,
+    },
     Ref {
         slot: usize,
         path: Vec<Step>,

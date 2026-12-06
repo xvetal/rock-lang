@@ -7,6 +7,7 @@ use crate::ast::{
 use crate::checker::{Method, Resolved};
 use crate::chunk::{Bytecode, Chunk, Function, Op, Step, indexes};
 use crate::lexer::Pos;
+use crate::prelude::OPTION;
 use crate::value::{EnumDef, StructDef};
 
 #[derive(Debug, Clone, Default)]
@@ -886,6 +887,17 @@ impl<'a> Compiler<'a> {
                 let slot = self.local(name).expect(RESOLVED);
                 Op::Push { slot, path }
             }
+            Method::Pop => {
+                let ExprKind::Var(name) = &target.kind else {
+                    panic!("the checker only lets pop change a variable");
+                };
+                let path = self.place_path(path);
+                self.temps -= indexes(&path);
+                let slot = self.local(name).expect(RESOLVED);
+                let option = self.enums.iter().find(|def| def.name == OPTION);
+                let option = Rc::clone(option.expect("the prelude declares Option"));
+                Op::ArrayPop { slot, path, option }
+            }
             Method::Len => {
                 self.access(target, path);
                 Op::Len
@@ -1678,6 +1690,30 @@ mod tests {
                 Op::Push {
                     slot: 0,
                     path: vec![Step::Index]
+                },
+                Op::Pop
+            ]
+        );
+    }
+
+    #[test]
+    fn pop_compiles_to_instruction() {
+        let option = EnumDef {
+            name: "Option".to_string(),
+            variants: vec![("Some".to_string(), 1), ("None".to_string(), 0)],
+        };
+        assert_eq!(
+            code("enum Option<T> { Some(T), None } let mut a = [[1]]; a[0].pop();"),
+            [
+                Op::Int(1),
+                Op::Array(1),
+                Op::Array(1),
+                Op::DefineLocal,
+                Op::Int(0),
+                Op::ArrayPop {
+                    slot: 0,
+                    path: vec![Step::Index],
+                    option: Rc::new(option)
                 },
                 Op::Pop
             ]

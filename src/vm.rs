@@ -215,6 +215,22 @@ impl<W: Write> Vm<W> {
                     Rc::make_mut(items).push(value);
                     self.stack.push(Value::Unit);
                 }
+                Op::ArrayPop { slot, path, option } => {
+                    let place = self.resolve(frame.locals + slot, &path);
+                    let Value::Array(items) = self.place(&place).map_err(at)? else {
+                        panic!("the checker only lets pop change an array");
+                    };
+                    let (variant, fields) = match Rc::make_mut(items).pop() {
+                        Some(item) => (0, vec![item]),
+                        None => (1, Vec::new()),
+                    };
+                    let value = Enum {
+                        def: option,
+                        variant,
+                        fields,
+                    };
+                    self.stack.push(Value::Enum(Rc::new(value)));
+                }
                 Op::Ref { slot, path } => {
                     let place = self.resolve(frame.locals + slot, &path);
                     self.place(&place).map_err(at)?;
@@ -292,18 +308,21 @@ impl<W: Write> Vm<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::checker::{Env, check};
-    use crate::compiler::{Scope, compile};
+    use crate::checker::check;
+    use crate::compiler::compile;
     use crate::lexer::tokenize;
     use crate::parser::Parser;
+    use crate::prelude;
 
     fn run(input: &str) -> (Result<Value, RuntimeError>, String) {
         let program = Parser::new(tokenize(input).unwrap()).parse().unwrap();
-        let checked = check(&program, &Env::default());
-        assert_eq!(checked.errors, []);
-        let bytecode = compile(&program, &checked.resolved, &Scope::default());
         let mut out = Vec::new();
-        let result = Vm::new(&mut out).run(&bytecode);
+        let mut vm = Vm::new(&mut out);
+        let (env, scope) = prelude::load(&mut vm);
+        let checked = check(&program, &env);
+        assert_eq!(checked.errors, []);
+        let bytecode = compile(&program, &checked.resolved, &scope);
+        let result = vm.run(&bytecode);
         (result, String::from_utf8(out).unwrap())
     }
 
@@ -321,8 +340,7 @@ mod tests {
 
     fn session(lines: &[&str]) -> Vec<Result<Value, String>> {
         let mut vm = Vm::new(Vec::new());
-        let mut env = Env::default();
-        let mut scope = Scope::default();
+        let (mut env, mut scope) = prelude::load(&mut vm);
         lines
             .iter()
             .map(|line| {
@@ -1541,9 +1559,7 @@ mod tests {
     fn generics() {
         assert_eq!(
             output(
-                r#"enum Option<T> { Some(T), None }
-                 enum Result<T, E> { Ok(T), Err(E) }
-                 struct Stack<T> { items: [T] }
+                r#"struct Stack<T> { items: [T] }
                  impl<T> Stack<T> {
                      fn push(&mut self, x: T) { self.items.push(x); }
                      fn top(&self) -> Option<T> {
@@ -1566,6 +1582,33 @@ mod tests {
                  print(div(7, 0));"#
             ),
             "None\nb\nOk(3)\nErr(\"division by zero\")\n"
+        );
+    }
+
+    #[test]
+    fn option_and_result_are_built_in() {
+        assert_eq!(
+            output(
+                r#"fn div(a: int, b: int) -> Result<int, str> {
+                     if b == 0 { Result::Err("division by zero") } else { Result::Ok(a / b) }
+                 }
+                 struct Stack<T> { items: [T] }
+                 impl<T> Stack<T> {
+                     fn pop(&mut self) -> Option<T> { self.items.pop() }
+                 }
+                 let mut a = [[1], [2, 3]];
+                 print(a[1].pop());
+                 let mut n = 0;
+                 while let Option::Some(x) = a.pop() { n += x.len(); }
+                 print(n);
+                 print(a.pop());
+                 let mut s = Stack { items: ["a"] };
+                 print(s.pop());
+                 print(s.pop());
+                 print(div(7, 2));
+                 print(div(7, 0));"#
+            ),
+            "Some(3)\n2\nNone\nSome(\"a\")\nNone\nOk(3)\nErr(\"division by zero\")\n"
         );
     }
 
@@ -1763,6 +1806,14 @@ mod tests {
     fn push_out_of_bounds() {
         assert_eq!(
             error("let mut a = [[1]];\na[1].push(2);"),
+            "2:6: index 1 out of bounds for length 1"
+        );
+    }
+
+    #[test]
+    fn pop_out_of_bounds() {
+        assert_eq!(
+            error("let mut a = [[1]];\na[1].pop();"),
             "2:6: index 1 out of bounds for length 1"
         );
     }

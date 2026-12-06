@@ -15,7 +15,6 @@
 
 ## Arrays
 - [ ] The index together with the element, as in `for (i, x) in enumerate(a)`, once there are tuples
-- [ ] `pop`, once there is `Option` to return from an empty array
 
 ## Structs
 - [ ] Field shorthand `Point { x, y }` and update syntax `Point { x: 1, ..p }`
@@ -25,7 +24,6 @@
 - [ ] A warning for an `if let` or `while let` pattern that matches every value
 - [ ] Naming a matched value, as in `c @ Shape::Circle(_)`
 - [ ] Variants with named fields, such as `Rect { w: int, h: int }`
-- [ ] Built-in `Option<T>` and `Result<T, E>`, which programs need not declare
 
 ## Generics
 - [ ] Passing a generic function as a value, as in `map(a, Option::Some)`, with its type arguments taken from where it goes

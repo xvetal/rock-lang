@@ -5,6 +5,7 @@ mod compiler;
 mod coverage;
 mod lexer;
 mod parser;
+mod prelude;
 mod runtime;
 mod value;
 mod vm;
@@ -43,7 +44,9 @@ fn cli() -> ExitCode {
             ExitCode::SUCCESS
         }
         [_, cmd, path] if cmd == "run" => report(run_file(path)),
-        [_, cmd, path] if cmd == "check" => report(check_file(path).map(|_| Value::Unit)),
+        [_, cmd, path] if cmd == "check" => {
+            report(check_file(path, &prelude::env()).map(|_| Value::Unit))
+        }
         _ => {
             eprintln!("usage: rock [run <file> | check <file>]");
             ExitCode::from(2)
@@ -54,9 +57,8 @@ fn cli() -> ExitCode {
 fn repl() {
     let stdin = io::stdin();
     let mut line = String::new();
-    let mut env = Env::default();
-    let mut scope = Scope::default();
     let mut vm = Vm::new(io::stdout());
+    let (mut env, mut scope) = prelude::load(&mut vm);
     loop {
         print!("> ");
         io::stdout().flush().expect("stdout should be writable");
@@ -84,18 +86,18 @@ fn read(path: &str) -> Result<String, String> {
 }
 
 fn run_file(path: &str) -> Result<Value, Errors> {
-    let (program, resolved) = check_file(path)?;
-    let bytecode = compiler::compile(&program, &resolved, &Scope::default());
-    let value = Vm::new(io::stdout())
-        .run(&bytecode)
-        .map_err(|e| e.to_string())?;
+    let mut vm = Vm::new(io::stdout());
+    let (env, scope) = prelude::load(&mut vm);
+    let (program, resolved) = check_file(path, &env)?;
+    let bytecode = compiler::compile(&program, &resolved, &scope);
+    let value = vm.run(&bytecode).map_err(|e| e.to_string())?;
     Ok(value)
 }
 
 // The whole file is known, so top-level variables get their warnings too.
-fn check_file(path: &str) -> Result<(Program, Resolved), Errors> {
+fn check_file(path: &str, env: &Env) -> Result<(Program, Resolved), Errors> {
     let source = read(path)?;
-    let (program, checked) = check(&source, &Env::default())?;
+    let (program, checked) = check(&source, env)?;
     let mut warnings = checked.warnings;
     warnings.extend(checker::finish(&checked.env));
     diagnose(checked.errors, warnings)?;
