@@ -1613,6 +1613,27 @@ mod tests {
     }
 
     #[test]
+    fn match_through_reference() {
+        assert_eq!(
+            output(
+                "enum S { A(int), B }
+                 impl S {
+                     fn get(&self) -> int { match self { S::A(n) => n, S::B => 0 } }
+                     fn bump(&mut self) { if let S::A(n) = self { *self = S::A(n + 1); } }
+                 }
+                 fn count(r: &mut int) { while let 0..=2 = r { *r += 1; } }
+                 let mut s = S::A(4);
+                 s.bump();
+                 print(s.get());
+                 let mut x = 0;
+                 count(&mut x);
+                 print(x);"
+            ),
+            "5\n3\n"
+        );
+    }
+
+    #[test]
     fn functions_shadow_print() {
         assert_eq!(output("fn print(x: int) -> int { x } print(1);"), "");
     }

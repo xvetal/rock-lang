@@ -25,7 +25,6 @@
 - [ ] A warning for an `if let` or `while let` pattern that matches every value
 - [ ] Naming a matched value, as in `c @ Shape::Circle(_)`
 - [ ] Variants with named fields, such as `Rect { w: int, h: int }`
-- [ ] `match`, `if let` and `while let` on a reference, as in `match self` in a method with `&self`, matching the value it points to without `*`
 
 ## Generics
 - [ ] Passing a generic function as a value, as in `map(a, Option::Some)`, with its type arguments taken from where it goes

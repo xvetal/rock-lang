@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- `match`, `if let` and `while let` read through a reference, so a method with `&self` can `match self` without `*`
+
 ## [0.19.0] - 2026-12-07
 
 ### Added

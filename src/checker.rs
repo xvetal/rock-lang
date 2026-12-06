@@ -1273,7 +1273,7 @@ impl<'a> Checker<'a> {
                 then_branch,
                 else_branch,
             } => {
-                let ty = self.expr(value);
+                let ty = self.scrutinee(value);
                 let diverges = self.diverges;
                 let outer = self.locals.len();
                 self.pattern(pattern, &ty);
@@ -1295,7 +1295,7 @@ impl<'a> Checker<'a> {
                 value,
                 body,
             } => {
-                let ty = self.expr(value);
+                let ty = self.scrutinee(value);
                 let diverges = self.diverges;
                 let outer = self.locals.len();
                 self.pattern(pattern, &ty);
@@ -1366,8 +1366,14 @@ impl<'a> Checker<'a> {
         }
     }
 
+    // Patterns hold no references, so a reference is matched by the value it
+    // leads to: `match self` in a method with `&self` reads `*self`.
+    fn scrutinee(&mut self, expr: &Expr) -> Type {
+        auto_deref(self.expr_or_ref(expr))
+    }
+
     fn match_expr(&mut self, scrutinee: &Expr, arms: &[Arm], pos: Pos) -> Type {
-        let ty = self.expr(scrutinee);
+        let ty = self.scrutinee(scrutinee);
         let types = self.types;
         let mut search = Search::new(|ty: &Type| cases(types, ty));
         // A value or a pattern with an error leaves unknown which arms are
@@ -3453,8 +3459,8 @@ mod tests {
             "1:27: expected bool, found int"
         );
         assert_eq!(
-            error("let a = 1; let r = &a; match r { _ => 1 }"),
-            "1:30: a reference can only be passed as an argument or taken with & in a let"
+            error("enum E { A(int), B } fn f(e: &E) -> int { match e { E::A(n) => n } }"),
+            "1:43: match is not exhaustive: E::B is not covered"
         );
     }
 

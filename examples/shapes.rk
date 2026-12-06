@@ -16,7 +16,7 @@ enum Shape { Circle(int), Rect(int, int), Empty }
 
 impl Shape {
     fn area(&self) -> int {
-        match *self {
+        match self {
             Shape::Circle(r) => 3 * r * r,
             Shape::Rect(w, h) => w * h,
             Shape::Empty => 0,
