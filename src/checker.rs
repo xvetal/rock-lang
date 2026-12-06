@@ -944,17 +944,26 @@ fn has_unknown(ty: &Type) -> bool {
     }
 }
 
+// Whether the values of `ty` can be compared with `==` for `Bound::Eq`, and
+// also with `<` for `Bound::Ord`. Arrays, tuples and structs are ordered by
+// their first parts that differ, and enums first by their variants.
 // `seen` holds the types already being checked, as a type can contain
 // itself through an array. Their parts are the same whatever the type
 // arguments are, so only the arguments are checked again.
-fn comparable(ty: &Type, types: &[TypeInfo], seen: &mut Vec<String>) -> bool {
+fn satisfies(ty: &Type, bound: Bound, types: &[TypeInfo], seen: &mut Vec<String>) -> bool {
     match ty {
         Type::Fn { .. } => false,
-        Type::Param { bound, .. } => bound.is_some(),
-        Type::Array(element) => comparable(element, types, seen),
-        Type::Tuple(parts) => parts.iter().all(|part| comparable(part, types, seen)),
+        Type::Param {
+            bound: declared, ..
+        } => match bound {
+            Bound::Eq => declared.is_some(),
+            Bound::Ord => *declared == Some(Bound::Ord),
+        },
+        Type::Ref { .. } => bound == Bound::Eq,
+        Type::Array(element) => satisfies(element, bound, types, seen),
+        Type::Tuple(parts) => parts.iter().all(|part| satisfies(part, bound, types, seen)),
         Type::Named(name, args) => {
-            if !args.iter().all(|arg| comparable(arg, types, seen)) {
+            if !args.iter().all(|arg| satisfies(arg, bound, types, seen)) {
                 return false;
             }
             if seen.contains(name) {
@@ -964,22 +973,10 @@ fn comparable(ty: &Type, types: &[TypeInfo], seen: &mut Vec<String>) -> bool {
             types.iter().find(|s| &s.name == name).is_none_or(|info| {
                 info.parts()
                     .into_iter()
-                    .all(|part| comparable(&info.part(part, args), types, seen))
+                    .all(|part| satisfies(&info.part(part, args), bound, types, seen))
             })
         }
         _ => true,
-    }
-}
-
-// The types whose values `<` can compare, and those not known yet. Arrays
-// and tuples are ordered by their first elements that differ.
-fn ordered(ty: &Type) -> bool {
-    match ty {
-        Type::Int | Type::Str | Type::Bool | Type::Never | Type::Error => true,
-        Type::Param { bound, .. } => *bound == Some(Bound::Ord),
-        Type::Array(element) => ordered(element),
-        Type::Tuple(parts) => parts.iter().all(ordered),
-        _ => false,
     }
 }
 
@@ -1793,11 +1790,7 @@ impl<'a> Checker<'a> {
             let Some((_, ty)) = bindings.iter().find(|(n, _)| n == param) else {
                 continue;
             };
-            let satisfied = match bound {
-                Bound::Eq => comparable(ty, self.types, &mut Vec::new()),
-                Bound::Ord => ordered(ty),
-            };
-            if !satisfied {
+            if !satisfies(ty, *bound, self.types, &mut Vec::new()) {
                 let kind = CheckErrorKind::Unsatisfied {
                     param: param.clone(),
                     bound: *bound,
@@ -1862,7 +1855,7 @@ impl<'a> Checker<'a> {
         let right_ty = self.expr(right);
         if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
             let ty = self.join(left_ty, right_ty, value_pos(right));
-            if !comparable(&ty, self.types, &mut Vec::new()) {
+            if !satisfies(&ty, Bound::Eq, self.types, &mut Vec::new()) {
                 self.error(CheckErrorKind::CannotCompare(ty), pos);
             }
             return Type::Bool;
@@ -1872,7 +1865,7 @@ impl<'a> Checker<'a> {
             BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
         ) {
             let ty = self.join(left_ty, right_ty, value_pos(right));
-            if !ordered(&ty) {
+            if !satisfies(&ty, Bound::Ord, self.types, &mut Vec::new()) {
                 self.error(CheckErrorKind::CannotOrder(ty), pos);
             }
             return Type::Bool;
@@ -2525,6 +2518,10 @@ mod tests {
             "fn max<T: Ord>(a: T, b: T) -> T { if a >= b { a } else { b } }
              let e: [int] = [];
              false < true && [(1, [true])] < [(2, [])] && e < [] && max(e, [1]) > []",
+            "struct P<T> { a: T, b: [P<T>] } enum E { A(P<int>), B }
+             let p = P { a: 1, b: [] };
+             fn max<T: Ord>(a: T, b: T) -> T { if a >= b { a } else { b } }
+             E::A(p) < E::B && max(Option::Some(p), Option::None) >= Option::None",
         ] {
             assert_eq!(check_program(input).errors, [], "{input}");
         }
@@ -3253,8 +3250,8 @@ mod tests {
             "1:43: cannot compare values of type P"
         );
         assert_eq!(
-            error("struct P {} P {} < P {}"),
-            "1:18: cannot order values of type P"
+            error("struct P { f: fn() } fn g() {} P { f: g } < P { f: g }"),
+            "1:43: cannot order values of type P"
         );
         assert_eq!(
             error("fn f() {} (1, [f]) < (1, [f])"),
@@ -3833,8 +3830,8 @@ mod tests {
             "2:50: T: Eq is not satisfied, cannot compare values of type fn()"
         );
         assert_eq!(
-            error("fn lt<T: Ord>(a: T, b: T) -> bool { a < b } lt([Option::Some(1)], []);"),
-            "1:45: T: Ord is not satisfied, cannot order values of type [Option<int>]"
+            error("fn lt<T: Ord>(a: T, b: T) -> bool { a < b } fn f() {} lt([f], []);"),
+            "1:55: T: Ord is not satisfied, cannot order values of type [fn()]"
         );
         assert_eq!(
             error(

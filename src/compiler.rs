@@ -1755,10 +1755,10 @@ mod tests {
     fn pop_compiles_to_instruction() {
         let option = EnumDef {
             name: "Option".to_string(),
-            variants: vec![("Some".to_string(), 1), ("None".to_string(), 0)],
+            variants: vec![("None".to_string(), 0), ("Some".to_string(), 1)],
         };
         assert_eq!(
-            code("enum Option<T> { Some(T), None } let mut a = [[1]]; a[0].pop();"),
+            code("enum Option<T> { None, Some(T) } let mut a = [[1]]; a[0].pop();"),
             [
                 Op::Int(1),
                 Op::Array(1),

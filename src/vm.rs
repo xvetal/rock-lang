@@ -228,8 +228,8 @@ impl<W: Write> Vm<W> {
                         panic!("the checker only lets pop change an array");
                     };
                     let (variant, fields) = match Rc::make_mut(items).pop() {
-                        Some(item) => (0, vec![item]),
-                        None => (1, Vec::new()),
+                        Some(item) => (1, vec![item]),
+                        None => (0, Vec::new()),
                     };
                     let value = Enum {
                         def: option,
@@ -1735,9 +1735,16 @@ mod tests {
                      for x in a { if x > best { best = x; } }
                      best
                  }
-                 print(max([(1, [true]), (2, []), (2, [false])]));"#
+                 print(max([(1, [true]), (2, []), (2, [false])]));
+                 struct P { x: int, y: str }
+                 print(P { x: 1, y: "b" } < P { x: 1, y: "c" });
+                 enum Size { Small, Big(int) }
+                 print(max([Size::Big(1), Size::Small, Size::Big(3), Size::Big(2)]));
+                 print(Option::None < Option::Some(0));
+                 print(max([Option::Some(1), Option::None]));
+                 print(Result::Err(0) > Result::Ok(9));"#
             ),
-            "true\ntrue\ntrue\nfalse\ntrue\n(2, [false])\n"
+            "true\ntrue\ntrue\nfalse\ntrue\n(2, [false])\ntrue\nBig(3)\ntrue\nSome(1)\ntrue\n"
         );
     }
 

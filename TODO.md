@@ -26,7 +26,6 @@
 
 ## Generics
 - [ ] Passing a generic function as a value, as in `map(a, Option::Some)`, with its type arguments taken from where it goes
-- [ ] Ordering of structs and enums with `<`, field by field and by the order of the variants
 
 ## Methods
 - [ ] `Self` in `impl` blocks as another name for the type

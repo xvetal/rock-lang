@@ -7,8 +7,8 @@
 - Assignment is an expression of type `()`, so a `match` arm can be `Ok(n) => total += n,` and a block can end with one: `if c { x = 1 } else { x = 2 }`. `a = b = 1` is a type error, as `b = 1` is `()`
 - Tuples: `(1, "a")` has the type `(int, str)`, `t.0` and `t.1` read and assign its items, `==` compares tuples and `print` shows them as `(1, "a")`. Patterns take them apart, as in `(0, _) => "zero"`, and so does `let (a, (b, _)) = t;`, whose pattern can only hold names, `_` and tuples
 - `for (i, x) in enumerate(a)`: `for` takes a tuple apart the way `let` does, and the built-in `enumerate` gives each element of an array with its index
-- Bounds on type parameters: `fn has<T: Eq>(a: [T], x: T) -> bool` can compare values of `T` with `==` and `!=`, and `fn max<T: Ord>(a: T, b: T) -> T` also with `<`, `<=`, `>` and `>=`. A call with a type that does not satisfy the bound is a type error: `Eq` takes any type but a function, and `Ord` takes the types that `<` orders, so `max(Option::Some(1), Option::None)` is an error. `impl<T: Eq>` bounds the type parameters of all its methods; structs and enums cannot have bounds
-- `<`, `<=`, `>` and `>=` order `bool`, with `false` before `true`, and arrays and tuples by their first elements that differ, so `[1, 2] < [1, 2, 0]` and `(1, "b") > (1, "a")`
+- Bounds on type parameters: `fn has<T: Eq>(a: [T], x: T) -> bool` can compare values of `T` with `==` and `!=`, and `fn max<T: Ord>(a: T, b: T) -> T` also with `<`, `<=`, `>` and `>=`. A call with a type that does not satisfy the bound, such as a function, is a type error. `impl<T: Eq>` bounds the type parameters of all its methods; structs and enums cannot have bounds
+- `<`, `<=`, `>` and `>=` order every type that `==` compares: `bool` with `false` before `true`, arrays, tuples and structs by their first elements or fields that differ, so `[1, 2] < [1, 2, 0]` and `(1, "b") > (1, "a")`, and enums by the order of their variants and then by their fields. `Option::None` is less than any `Option::Some`, as `None` is now the first variant of `Option`
 
 ## [0.19.0] - 2026-12-07
 

@@ -9,10 +9,11 @@ use crate::vm::Vm;
 pub const OPTION: &str = "Option";
 
 // The declarations that every program starts with, as if an earlier line of
-// the REPL had made them. `pop` relies on `Some` and `None` being the first
-// and the second variant.
+// the REPL had made them. `None` comes first so that it is less than any
+// `Some`, and `pop` relies on `None` and `Some` being the first and the
+// second variant.
 const SOURCE: &str = "
-enum Option<T> { Some(T), None }
+enum Option<T> { None, Some(T) }
 enum Result<T, E> { Ok(T), Err(E) }
 
 fn enumerate<T>(a: [T]) -> [(int, T)] {

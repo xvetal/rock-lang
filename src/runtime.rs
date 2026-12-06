@@ -150,19 +150,29 @@ fn checked(result: Option<i64>) -> Result<Value, RuntimeErrorKind> {
         .ok_or(RuntimeErrorKind::IntegerOverflow)
 }
 
-// `false` comes before `true`, and a shorter array before a longer one
-// that starts with the same elements.
+// `false` comes before `true`, and an enum value of an earlier variant
+// before one of a later variant.
 fn order(l: &Value, r: &Value) -> Ordering {
     match (l, r) {
         (Value::Str(l), Value::Str(r)) => l.cmp(r),
         (Value::Bool(l), Value::Bool(r)) => l.cmp(r),
-        (Value::Array(l), Value::Array(r)) | (Value::Tuple(l), Value::Tuple(r)) => (l.iter())
-            .zip(r.iter())
-            .map(|(l, r)| order(l, r))
-            .find(|ordering| ordering.is_ne())
-            .unwrap_or_else(|| l.len().cmp(&r.len())),
+        (Value::Unit, Value::Unit) => Ordering::Equal,
+        (Value::Array(l), Value::Array(r)) | (Value::Tuple(l), Value::Tuple(r)) => order_all(l, r),
+        (Value::Struct(l), Value::Struct(r)) => order_all(&l.fields, &r.fields),
+        (Value::Enum(l), Value::Enum(r)) => {
+            (l.variant.cmp(&r.variant)).then_with(|| order_all(&l.fields, &r.fields))
+        }
         _ => l.as_int().cmp(&r.as_int()),
     }
+}
+
+// By the first values that differ, and a shorter list before a longer one
+// that starts with the same values.
+fn order_all(l: &[Value], r: &[Value]) -> Ordering {
+    (l.iter().zip(r))
+        .map(|(l, r)| order(l, r))
+        .find(|ordering| ordering.is_ne())
+        .unwrap_or_else(|| l.len().cmp(&r.len()))
 }
 
 #[cfg(test)]
