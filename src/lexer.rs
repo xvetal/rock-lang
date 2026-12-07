@@ -20,6 +20,7 @@ pub enum Token {
     Impl,
     Match,
     SelfValue,
+    SelfType,
     Return,
     Break,
     Continue,
@@ -84,6 +85,7 @@ impl fmt::Display for Token {
             Token::Impl => write!(f, "impl"),
             Token::Match => write!(f, "match"),
             Token::SelfValue => write!(f, "self"),
+            Token::SelfType => write!(f, "Self"),
             Token::Return => write!(f, "return"),
             Token::Break => write!(f, "break"),
             Token::Continue => write!(f, "continue"),
@@ -257,6 +259,7 @@ pub fn tokenize(input: &str) -> Result<Vec<Located>, String> {
                     "impl" => Token::Impl,
                     "match" => Token::Match,
                     "self" => Token::SelfValue,
+                    "Self" => Token::SelfType,
                     "return" => Token::Return,
                     "break" => Token::Break,
                     "continue" => Token::Continue,
@@ -515,10 +518,11 @@ mod tests {
     #[test]
     fn impl_and_self_keywords() {
         assert_eq!(
-            tokens("impl self selfish"),
+            tokens("impl self Self selfish"),
             Ok(vec![
                 Token::Impl,
                 Token::SelfValue,
+                Token::SelfType,
                 ident("selfish"),
                 Token::Eof
             ])

@@ -26,7 +26,6 @@
 - [ ] Passing a generic function as a value, as in `map(a, Option::Some)`, with its type arguments taken from where it goes
 
 ## Methods
-- [ ] `Self` in `impl` blocks as another name for the type
 - [ ] Calling a function in a field, `p.f(1)`, and calling any expression, such as `fs[0](1)`
 
 ## References

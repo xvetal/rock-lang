@@ -1,8 +1,8 @@
 struct Point { x: int, y: int }
 
 impl Point {
-    fn new(x: int, y: int) -> Point {
-        Point { x: x, y: y }
+    fn new(x: int, y: int) -> Self {
+        Self { x: x, y: y }
     }
 
     // `&mut self` changes the point the method is called on.
@@ -17,9 +17,9 @@ enum Shape { Circle(int), Rect(int, int), Empty }
 impl Shape {
     fn area(&self) -> int {
         match self {
-            Shape::Circle(r) => 3 * r * r,
-            Shape::Rect(w, h) => w * h,
-            Shape::Empty => 0,
+            Self::Circle(r) => 3 * r * r,
+            Self::Rect(w, h) => w * h,
+            Self::Empty => 0,
         }
     }
 }

@@ -34,6 +34,7 @@ pub enum ParseErrorKind {
     NestedImpl,
     ReturnOutsideFn,
     SelfOutsideMethod,
+    SelfTypeOutsideImpl,
     MisplacedRef,
     BreakOutsideLoop,
     ContinueOutsideLoop,
@@ -87,6 +88,7 @@ impl fmt::Display for ParseErrorKind {
             }
             ParseErrorKind::ReturnOutsideFn => write!(f, "'return' outside of a function"),
             ParseErrorKind::SelfOutsideMethod => write!(f, "'self' outside of a method"),
+            ParseErrorKind::SelfTypeOutsideImpl => write!(f, "'Self' outside of an impl block"),
             ParseErrorKind::MisplacedRef => {
                 write!(
                     f,
@@ -117,6 +119,8 @@ pub struct Parser {
     type_names: Vec<(String, usize, Pos)>,
     // The type parameters of the declaration being parsed.
     type_params: Vec<(String, Option<Bound>)>,
+    // The type of the `impl` block being parsed, which `Self` stands for.
+    self_type: Option<Type>,
     errors: Vec<ParseError>,
     depth: usize,
 }
@@ -132,6 +136,7 @@ impl Parser {
             struct_literals: true,
             type_names: Vec::new(),
             type_params: Vec::new(),
+            self_type: None,
             errors: Vec::new(),
             depth: 0,
         }
@@ -426,6 +431,7 @@ impl Parser {
         self.advance();
         let result = self.type_params(true).and_then(|_| self.impl_body());
         self.type_params.clear();
+        self.self_type = None;
         result
     }
 
@@ -433,6 +439,7 @@ impl Parser {
         let pos = self.peek_pos();
         let name = self.ident("type name after 'impl'")?;
         let ty = self.named_type(name.clone(), pos)?;
+        self.self_type = Some(ty.clone());
         self.expect(Token::LBrace, "'{'")?;
         let mut methods = Vec::new();
         loop {
@@ -598,6 +605,7 @@ impl Parser {
                     None => self.named_type(name, pos),
                 },
             },
+            Token::SelfType => self.self_type(pos),
             Token::LParen if self.peek() == &Token::RParen => {
                 self.advance();
                 Ok(Type::Unit)
@@ -902,26 +910,18 @@ impl Parser {
             Token::Str(s) => Ok(ExprKind::Str(s).at(pos)),
             Token::True => Ok(ExprKind::Bool(true).at(pos)),
             Token::False => Ok(ExprKind::Bool(false).at(pos)),
-            Token::Ident(mut name) => {
-                let path = self.peek() == &Token::ColonColon;
-                if path {
-                    self.advance();
-                    let item = self.ident("name after '::'")?;
-                    name = qualified_name(&name, &item);
+            Token::SelfType => {
+                let name = self.self_name(pos)?;
+                if !matches!(self.peek(), Token::ColonColon | Token::LBrace) {
+                    return Err(ParseErrorKind::Expected {
+                        what: "'::' or '{' after 'Self'",
+                        found: self.peek().clone(),
+                    }
+                    .at(self.peek_pos()));
                 }
-                if self.peek() == &Token::LParen {
-                    self.advance();
-                    let args =
-                        self.with_struct_literals(true, |p| p.list(Token::RParen, Self::expr))?;
-                    Ok(ExprKind::Call { name, args }.at(pos))
-                } else if self.peek() == &Token::LBrace && self.struct_literals && !path {
-                    self.advance();
-                    let fields = self.list(Token::RBrace, Self::field_value)?;
-                    Ok(ExprKind::Struct { name, fields }.at(pos))
-                } else {
-                    Ok(ExprKind::Var(name).at(pos))
-                }
+                self.named(name, pos)
             }
+            Token::Ident(name) => self.named(name, pos),
             Token::LBrace => Ok(ExprKind::Block(self.block()?).at(pos)),
             Token::LBracket => {
                 let items =
@@ -1138,19 +1138,12 @@ impl Parser {
             Token::Str(s) => PatternKind::Str(s),
             Token::True => PatternKind::Bool(true),
             Token::False => PatternKind::Bool(false),
+            Token::SelfType if self.peek() == &Token::ColonColon => {
+                let name = self.self_name(pos)?;
+                self.variant_pattern(name)?
+            }
             Token::Ident(name) if self.peek() == &Token::ColonColon => {
-                self.advance();
-                let variant = self.ident("variant name after '::'")?;
-                let fields = if self.peek() == &Token::LParen {
-                    self.advance();
-                    self.list(Token::RParen, Self::pattern)?
-                } else {
-                    Vec::new()
-                };
-                PatternKind::Variant {
-                    name: qualified_name(&name, &variant),
-                    fields,
-                }
+                self.variant_pattern(name)?
             }
             Token::Ident(name) => binding_kind(name),
             Token::Mut => self.mut_binding()?,
@@ -1170,6 +1163,22 @@ impl Parser {
             }
         };
         Ok(Pattern { kind, pos })
+    }
+
+    // `::A` or `::A(x, _)` after the name of an enum in a pattern.
+    fn variant_pattern(&mut self, name: String) -> Result<PatternKind, ParseError> {
+        self.advance();
+        let variant = self.ident("variant name after '::'")?;
+        let fields = if self.peek() == &Token::LParen {
+            self.advance();
+            self.list(Token::RParen, Self::pattern)?
+        } else {
+            Vec::new()
+        };
+        Ok(PatternKind::Variant {
+            name: qualified_name(&name, &variant),
+            fields,
+        })
     }
 
     // The name after `mut` in a pattern, which `_` cannot be.
@@ -1323,6 +1332,40 @@ impl Parser {
                     return Err(ParseErrorKind::Expected { what, found: other }.at(pos));
                 }
             }
+        }
+    }
+
+    // A variable, a call such as `f(1)` or `P::new(1)`, a variant such as
+    // `E::A`, or a struct literal such as `P { x: 1 }`, starting with `name`.
+    fn named(&mut self, mut name: String, pos: Pos) -> Result<Expr, ParseError> {
+        let path = self.peek() == &Token::ColonColon;
+        if path {
+            self.advance();
+            let item = self.ident("name after '::'")?;
+            name = qualified_name(&name, &item);
+        }
+        if self.peek() == &Token::LParen {
+            self.advance();
+            let args = self.with_struct_literals(true, |p| p.list(Token::RParen, Self::expr))?;
+            Ok(ExprKind::Call { name, args }.at(pos))
+        } else if self.peek() == &Token::LBrace && self.struct_literals && !path {
+            self.advance();
+            let fields = self.list(Token::RBrace, Self::field_value)?;
+            Ok(ExprKind::Struct { name, fields }.at(pos))
+        } else {
+            Ok(ExprKind::Var(name).at(pos))
+        }
+    }
+
+    fn self_type(&self, pos: Pos) -> Result<Type, ParseError> {
+        (self.self_type.clone()).ok_or(ParseErrorKind::SelfTypeOutsideImpl.at(pos))
+    }
+
+    // The name of the type that `Self` stands for, as in `Self::new()`.
+    fn self_name(&self, pos: Pos) -> Result<String, ParseError> {
+        match self.self_type(pos)? {
+            Type::Named(name, _) => Ok(name),
+            _ => unreachable!("an impl block is for a struct or an enum"),
         }
     }
 
@@ -3473,6 +3516,23 @@ mod tests {
     }
 
     #[test]
+    fn self_type() {
+        let with = parse_program(
+            "impl<T> P<T, int> {
+                 fn new(a: T) -> Self { Self { a: a, b: Self::zero() } }
+                 fn all(self) -> [Self] { match self.e { Self::E(x) => [self], _ => [] } }
+             }",
+        );
+        let without = parse_program(
+            "impl<T> P<T, int> {
+                 fn new(a: T) -> P<T, int> { P { a: a, b: P::zero() } }
+                 fn all(self) -> [P<T, int>] { match self.e { P::E(x) => [self], _ => [] } }
+             }",
+        );
+        assert_eq!(with.map(|p| p.stmts), without.map(|p| p.stmts));
+    }
+
+    #[test]
     fn struct_literal() {
         assert_eq!(
             parse("P { y: a + 1, x: [Q {}] }"),
@@ -4660,6 +4720,30 @@ mod tests {
         assert_eq!(
             errors("enum E<T: Eq> { A(T) }")[0],
             "1:9: bounds can only be declared on functions and impl blocks"
+        );
+    }
+
+    #[test]
+    fn self_type_errors() {
+        assert_eq!(
+            errors("fn f() -> Self { 1 }")[0],
+            "1:11: 'Self' outside of an impl block"
+        );
+        assert_eq!(
+            errors("impl P {} Self::new()")[0],
+            "1:11: 'Self' outside of an impl block"
+        );
+        assert_eq!(
+            errors("impl P { fn f(self) { let s = Self; } }")[0],
+            "1:35: expected '::' or '{' after 'Self', found ';'"
+        );
+        assert_eq!(
+            errors("impl Self {}")[0],
+            "1:6: expected type name after 'impl', found 'Self'"
+        );
+        assert_eq!(
+            errors("let Self = 1;")[0],
+            "1:5: expected variable name after 'let', found 'Self'"
         );
     }
 

@@ -1794,6 +1794,32 @@ mod tests {
     }
 
     #[test]
+    fn self_type() {
+        assert_eq!(
+            output(
+                r#"struct Point<T> { x: T, y: T }
+                 impl<T: Ord> Point<T> {
+                     fn new(x: T, y: T) -> Self { Self { x: x, y: y } }
+                     fn swap(self) -> Self { Self::new(self.y, self.x) }
+                     fn max(&self) -> T { if self.x > self.y { self.x } else { self.y } }
+                 }
+                 enum Shape { Circle(int), Empty }
+                 impl Shape {
+                     fn all() -> [Self] { [Self::Circle(1), Self::Empty] }
+                     fn area(&self) -> int {
+                         match self { Self::Circle(r) => 3 * r * r, Self::Empty => 0 }
+                     }
+                 }
+                 let p = Point::new(1, 5);
+                 print(p.swap());
+                 print(p.max());
+                 for s in Shape::all() { print(s.area()); }"#
+            ),
+            "Point { x: 5, y: 1 }\n5\n3\n0\n"
+        );
+    }
+
+    #[test]
     fn functions_shadow_print() {
         assert_eq!(output("fn print(x: int) -> int { x } print(1);"), "");
     }
