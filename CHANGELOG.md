@@ -10,6 +10,7 @@
 - Bounds on type parameters: `fn has<T: Eq>(a: [T], x: T) -> bool` can compare values of `T` with `==` and `!=`, and `fn max<T: Ord>(a: T, b: T) -> T` also with `<`, `<=`, `>` and `>=`. A call with a type that does not satisfy the bound, such as a function, is a type error. `impl<T: Eq>` bounds the type parameters of all its methods; structs and enums cannot have bounds
 - `<`, `<=`, `>` and `>=` order every type that `==` compares: `bool` with `false` before `true`, arrays, tuples and structs by their first elements or fields that differ, so `[1, 2] < [1, 2, 0]` and `(1, "b") > (1, "a")`, and enums by the order of their variants and then by their fields. `Option::None` is less than any `Option::Some`, as `None` is now the first variant of `Option`
 - `mut` before a name in a pattern makes its variable mutable, as in `let (mut a, b) = t;`, `for (i, mut x) in enumerate(a)` and `Option::Some(mut n) => ...`. The variable holds a copy, so changing it does not change the value that was matched, and every alternative of `|` must bind a name with or without `mut` alike
+- A comma may follow the last item of any list: arguments, arrays, tuples, parameters, type parameters and arguments, struct fields and literals, enum variants and patterns, as in `[1, 2,]` and `struct S { x: int, }`
 
 ## [0.19.0] - 2026-12-07
 

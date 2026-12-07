@@ -1292,7 +1292,7 @@ impl Parser {
     }
 
     // Parses items separated by commas up to `close`, the opening bracket
-    // already consumed.
+    // already consumed. A comma may follow the last item.
     fn list<T>(
         &mut self,
         close: Token,
@@ -1307,6 +1307,10 @@ impl Parser {
             items.push(item(self)?);
             let pos = self.peek_pos();
             match self.advance() {
+                Token::Comma if self.peek() == &close => {
+                    self.advance();
+                    return Ok(items);
+                }
                 Token::Comma => {}
                 token if token == close => return Ok(items),
                 other => {
@@ -1335,8 +1339,8 @@ impl Parser {
     }
 
     // What stands in parentheses from `first` up to `)`: `first` alone, as
-    // in `(x)`, or a tuple of it and the items after it. A comma after the
-    // only item, as in `(x,)`, makes a tuple of one.
+    // in `(x)`, or a tuple of it and the items after it. A comma may follow
+    // the last item, and after the only one, as in `(x,)`, makes a tuple.
     fn tuple<T>(
         &mut self,
         first: T,
@@ -1350,7 +1354,7 @@ impl Parser {
         let mut items = vec![first];
         while self.peek() == &Token::Comma {
             self.advance();
-            if items.len() == 1 && self.peek() == &Token::RParen {
+            if self.peek() == &Token::RParen {
                 break;
             }
             items.push(item(self)?);
@@ -3924,10 +3928,46 @@ mod tests {
     }
 
     #[test]
-    fn call_trailing_comma() {
+    fn trailing_commas() {
+        for (with, without) in [
+            ("f(1, 2,)", "f(1, 2)"),
+            ("[1, 2,]", "[1, 2]"),
+            ("(1, 2,)", "(1, 2)"),
+            ("P { x: 1, }", "P { x: 1 }"),
+            (
+                "match x { (a, _,) => E::A(a,), }",
+                "match x { (a, _) => E::A(a) }",
+            ),
+        ] {
+            assert_eq!(parse(with), parse(without));
+        }
+        for (with, without) in [
+            (
+                "struct S<T,> { x: [T], } enum E { A(int, str,), B, }",
+                "struct S<T> { x: [T] } enum E { A(int, str), B }",
+            ),
+            (
+                "fn f<T: Eq,>(a: T, b: (int, fn(int,) -> int,),) -> O<int,> { a }",
+                "fn f<T: Eq>(a: T, b: (int, fn(int) -> int)) -> O<int> { a }",
+            ),
+            ("impl P { fn m(self,) {} }", "impl P { fn m(self) {} }"),
+        ] {
+            assert_eq!(
+                parse_program(with).map(|p| p.stmts),
+                parse_program(without).map(|p| p.stmts)
+            );
+        }
+    }
+
+    #[test]
+    fn call_double_comma() {
         assert_eq!(
-            parse("f(1,)"),
-            Err(at(expected("expression", Token::RParen), 1, 5))
+            parse("f(1,,)"),
+            Err(at(expected("expression", Token::Comma), 1, 5))
+        );
+        assert_eq!(
+            parse("f(,)"),
+            Err(at(expected("expression", Token::Comma), 1, 3))
         );
     }
 
@@ -4437,10 +4477,6 @@ mod tests {
             parse_program("struct S { x: int"),
             Err(at(expected("',' or '}'", Token::Eof), 1, 18))
         );
-        assert_eq!(
-            parse_program("struct S { x: int, }"),
-            Err(at(expected("field name", Token::RBrace), 1, 20))
-        );
     }
 
     #[test]
@@ -4633,10 +4669,6 @@ mod tests {
             parse_program("enum {}"),
             Err(at(expected("enum name after 'enum'", Token::LBrace), 1, 6))
         );
-        assert_eq!(
-            parse_program("enum E { A, }"),
-            Err(at(expected("variant name", Token::RBrace), 1, 13))
-        );
         // Recovery reports the closing '}' as well, as after any error in a
         // declaration.
         assert_eq!(
@@ -4742,14 +4774,13 @@ mod tests {
 
     #[test]
     fn tuple_errors() {
-        // Only a tuple of one item takes a comma after its last item.
         assert_eq!(
-            parse("(1, 2,)"),
-            Err(at(expected("expression", Token::RParen), 1, 7))
+            parse("(1,,)"),
+            Err(at(expected("expression", Token::Comma), 1, 4))
         );
         assert_eq!(
-            parse_type("(int, str,)"),
-            Err(at(expected("type", Token::RParen), 1, 11))
+            parse_type("(int, str,,)"),
+            Err(at(expected("type", Token::Comma), 1, 11))
         );
         assert_eq!(
             parse("(,)"),

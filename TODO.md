@@ -5,7 +5,6 @@
 
 ## Parser
 - [ ] Switch to a Pratt parser when more precedence levels appear
-- [ ] A trailing comma in lists: calls, arrays, parameters, struct fields, struct literals and enum variants
 
 ## Ranges
 - [ ] Ranges as values, such as `let r = 0..n;`, with their own type, printing and slicing with `s[r]`
