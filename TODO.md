@@ -22,7 +22,7 @@
 - [ ] Variants with named fields, such as `Rect { w: int, h: int }`
 
 ## Closures
-- [ ] Parameter types taken from where the closure goes, as in `map(a, |x| x * 2)`
+- [ ] Parameter types taken from the return type of a function or from the body, as in `fn adder(n: int) -> fn(int) -> int { |x| x + n }`
 - [ ] A closure that changes its own copies of the variables it captures, as a counter does
 
 ## Generics

@@ -28,6 +28,7 @@ pub enum CheckErrorKind {
     AssignToImmutable(String),
     ChangeCaptured(String),
     CaptureRef(String),
+    CannotInferParam(String),
     DuplicateFunction(String),
     Mismatch {
         expected: Type,
@@ -136,6 +137,9 @@ impl fmt::Display for CheckErrorKind {
                 f,
                 "cannot change {name} in a closure, which has a copy of it"
             ),
+            CheckErrorKind::CannotInferParam(name) => {
+                write!(f, "type annotations needed for parameter {name}")
+            }
             CheckErrorKind::CaptureRef(name) => {
                 write!(
                     f,
@@ -1103,11 +1107,30 @@ impl<'a> Checker<'a> {
         self.resolved.closures.extend(body.resolved.closures);
     }
 
+    // `expr` where a value of type `expected` goes, which a closure takes
+    // the types of the parameters it leaves out from.
+    fn expr_for(&mut self, expr: &Expr, expected: &Type) -> Type {
+        match (&expr.kind, expected) {
+            (ExprKind::Closure { params, ret, body }, Type::Fn { params: hints, .. }) => {
+                self.closure(params, ret.as_ref(), body, expr.pos, hints)
+            }
+            _ => self.expr_or_ref(expr),
+        }
+    }
+
     // The body of a closure sees the variables around it, each through a
     // copy made with the closure, so it cannot change them. Those it uses
     // are captured, as long as they do not hold a reference that the
-    // closure could outlive.
-    fn closure(&mut self, params: &[Param], ret: Option<&Type>, body: &Expr, pos: Pos) -> Type {
+    // closure could outlive. A parameter without its type takes it from
+    // `hints`, if that type is known in full there.
+    fn closure(
+        &mut self,
+        params: &[Param],
+        ret: Option<&Type>,
+        body: &Expr,
+        pos: Pos,
+        hints: &[Type],
+    ) -> Type {
         let outer = self.locals.len();
         let mut locals: Vec<Local> = (self.locals.iter())
             .map(|local| Local {
@@ -1116,13 +1139,22 @@ impl<'a> Checker<'a> {
                 ..local.clone()
             })
             .collect();
-        let params: Vec<Type> = (params.iter())
-            .map(|p| {
-                let ty = resolve(&p.ty, self.types);
-                locals.push(Local::new(&p.name, ty.clone(), p.mutable, p.pos));
-                ty
-            })
-            .collect();
+        let mut types = Vec::new();
+        for (i, p) in params.iter().enumerate() {
+            let hint = hints
+                .get(i)
+                .filter(|ty| **ty != Type::Never && !has_unknown(ty));
+            let ty = match hint {
+                _ if p.ty != Type::Never => resolve(&p.ty, self.types),
+                Some(hint) => hint.clone(),
+                None => {
+                    let kind = CheckErrorKind::CannotInferParam(p.name.clone());
+                    self.error(kind, p.pos)
+                }
+            };
+            locals.push(Local::new(&p.name, ty.clone(), p.mutable, p.pos));
+            types.push(ty);
+        }
         let declared = ret.map(|ty| resolve(ty, self.types));
         let first = declared.clone().unwrap_or(Type::Never);
         let mut inner = Checker::new(self.functions, self.methods, self.types, locals, first);
@@ -1155,7 +1187,7 @@ impl<'a> Checker<'a> {
         let names = captures.into_iter().map(|(name, _)| name).collect();
         self.resolved.closures.insert(pos, names);
         Type::Fn {
-            params,
+            params: types,
             ret: Box::new(ret),
         }
     }
@@ -1173,7 +1205,12 @@ impl<'a> Checker<'a> {
                     value,
                     pos,
                 } => {
-                    let found = self.value(value);
+                    let found = match (ty, &value.kind) {
+                        (Some(ty), ExprKind::Closure { .. }) => {
+                            self.expr_for(value, &resolve(ty, self.types))
+                        }
+                        _ => self.value(value),
+                    };
                     let ty = self.let_type(ty.as_ref(), found, value);
                     let mut local = Local::new(name, ty, *mutable, *pos);
                     if matches!(local.ty, Type::Ref { .. })
@@ -1517,7 +1554,7 @@ impl<'a> Checker<'a> {
                 Type::Unit
             }
             ExprKind::Closure { params, ret, body } => {
-                self.closure(params, ret.as_ref(), body, pos)
+                self.closure(params, ret.as_ref(), body, pos, &[])
             }
             ExprKind::Return(value) => {
                 let (found, pos) = match value {
@@ -1882,26 +1919,41 @@ impl<'a> Checker<'a> {
                 found: args.len(),
             };
             self.error(kind, pos);
-            self.args(args);
+            // A closure still takes the types of its parameters from where it
+            // goes, as long as they do not depend on type arguments.
+            for (i, arg) in args.iter().enumerate() {
+                match (params.get(i), &bindings) {
+                    (Some(param), Some(bindings)) => {
+                        self.expr_for(arg, &substitute(param, bindings))
+                    }
+                    (Some(param), None) => self.expr_for(arg, param),
+                    (None, _) => self.expr_or_ref(arg),
+                };
+            }
             return match bindings {
                 Some(bindings) => substitute(&ret, &bindings),
                 None => *ret,
             };
         }
-        let mut found: Vec<Type> = args.iter().map(|arg| self.expr_or_ref(arg)).collect();
+        // Each argument is checked with the type arguments that the ones
+        // before it gave, so that `map(a, |x| x * 2)` knows the type of `x`.
+        let mut found = Vec::new();
         let Some(mut bindings) = bindings else {
-            for ((arg, param), found) in args.iter().zip(&params).zip(&found) {
-                self.expect(param, found, value_pos(arg));
+            for (arg, param) in args.iter().zip(&params) {
+                let ty = self.expr_for(arg, param);
+                self.expect(param, &ty, value_pos(arg));
             }
             return *ret;
         };
-        // A type parameter stands for the type of a value, so a reference
-        // passed for it could outlive what it borrows.
-        for ((arg, param), found) in args.iter().zip(&params).zip(&mut found) {
-            if let (Type::Param { .. }, Type::Ref { .. }) = (param, &found) {
-                *found = self.error(CheckErrorKind::RefForTypeParam, value_pos(arg));
+        for (arg, param) in args.iter().zip(&params) {
+            let mut ty = self.expr_for(arg, &substitute(param, &bindings));
+            // A type parameter stands for the type of a value, so a reference
+            // passed for it could outlive what it borrows.
+            if let (Type::Param { .. }, Type::Ref { .. }) = (param, &ty) {
+                ty = self.error(CheckErrorKind::RefForTypeParam, value_pos(arg));
             }
-            bind(param, found, &mut bindings);
+            bind(param, &ty, &mut bindings);
+            found.push(ty);
         }
         for ((arg, param), found) in args.iter().zip(&params).zip(&found) {
             self.expect(&substitute(param, &bindings), found, value_pos(arg));
@@ -4155,6 +4207,22 @@ mod tests {
             ),
             Vec::<String>::new()
         );
+        // A parameter without its type takes it from where the closure goes,
+        // after the arguments before it give the type arguments.
+        assert_eq!(
+            warnings(
+                "fn apply(f: fn(int, str) -> str) -> str { f(2, \"a\") }
+                 let f: fn(int) -> bool = |n| n > 0;
+                 fn pairs<T, U>(a: [T], f: fn(T) -> U) -> [(T, U)] {
+                     let mut out: [(T, U)] = [];
+                     for x in a { out.push((x, f(x))); }
+                     out
+                 }
+                 let ps = pairs([1, -2], |n| (f(n), apply(|_k, s| s + s)));
+                 ps[0].1.1.len() == 2"
+            ),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -4186,6 +4254,19 @@ mod tests {
         assert_eq!(
             error("let f = |x: int| x; f(\"s\")"),
             "1:23: expected int, found str"
+        );
+        assert_eq!(
+            error("let f = |x, y: int| y; f(1, 2)"),
+            "1:10: type annotations needed for parameter x"
+        );
+        // `T` is not known before the closure gives it.
+        assert_eq!(
+            error("fn h<T>(f: fn(T) -> T) {} h(|x| x)"),
+            "1:30: type annotations needed for parameter x"
+        );
+        assert_eq!(
+            error("fn h(f: fn(int) -> int) -> int { f(1) } h(|x: str| 1)"),
+            "1:43: expected fn(int) -> int, found fn(str) -> int"
         );
     }
 }

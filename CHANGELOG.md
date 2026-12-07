@@ -4,7 +4,8 @@
 
 ### Added
 - Any expression that gives a function can be called, as in `fs[0](1)`, `make()(2)` and `(p.f)(3)`. `p.f(3)` still calls a method, and if `P` has no method `f` but a field `f` with a function, the error says to write `(value.f)(...)`
-- Closures: `|x: int| x * k` and `|x: int| -> int { x * k }`, whose parameters have their types written and whose return type comes from the body unless it is declared. A closure has the same type as a function, such as `fn(int) -> int`, and copies the variables it uses when it is made, so `let get = || total;` keeps the value that `total` had then, and the closure cannot change `total`. It cannot capture a variable that holds a reference. `return` in a closure leaves the closure
+- Closures: `|x: int| x * k` and `|x: int| -> int { x * k }`, whose return type comes from the body unless it is declared. A closure has the same type as a function, such as `fn(int) -> int`, and copies the variables it uses when it is made, so `let get = || total;` keeps the value that `total` had then, and the closure cannot change `total`. It cannot capture a variable that holds a reference. `return` in a closure leaves the closure
+- A closure can leave out the types of its parameters where it is an argument, as in `map(a, |x| x * 2)`, or the value of a `let` with a declared type: they come from the type of the parameter, with the type arguments that the arguments before it give
 
 ## [0.20.0] - 2026-12-07
 

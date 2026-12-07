@@ -577,11 +577,25 @@ impl Parser {
     }
 
     fn param(&mut self) -> Result<Param, ParseError> {
+        self.param_with_type(true)
+    }
+
+    // The parameter of a closure may leave out its type, which is then
+    // `Type::Never` until the checker finds it.
+    fn closure_param(&mut self) -> Result<Param, ParseError> {
+        self.param_with_type(false)
+    }
+
+    fn param_with_type(&mut self, required: bool) -> Result<Param, ParseError> {
         let mutable = self.mutable();
         let pos = self.peek_pos();
         let name = self.ident("parameter name")?;
-        self.expect(Token::Colon, "':'")?;
-        let ty = self.binding_type()?;
+        let ty = if required || self.peek() == &Token::Colon {
+            self.expect(Token::Colon, "':'")?;
+            self.binding_type()?
+        } else {
+            Type::Never
+        };
         Ok(Param {
             name,
             mutable,
@@ -954,7 +968,7 @@ impl Parser {
             Token::For => self.for_expr(pos),
             Token::Match => self.match_expr(pos),
             Token::Pipe => {
-                let params = self.list(Token::Pipe, Self::param)?;
+                let params = self.list(Token::Pipe, Self::closure_param)?;
                 self.closure(params, pos)
             }
             Token::OrOr => self.closure(Vec::new(), pos),
@@ -2525,6 +2539,16 @@ mod tests {
                 vec![param("x", false, Type::Int), param("y", true, Type::Str)],
                 None,
                 bin(Add, var("x"), int(1))
+            ))
+        );
+        // A parameter without its type has `Type::Never` until the checker
+        // finds it.
+        assert_eq!(
+            parse("|a, b: int| a"),
+            Ok(closure(
+                vec![param("a", false, Type::Never), param("b", false, Type::Int)],
+                None,
+                var("a")
             ))
         );
         assert_eq!(
@@ -5151,7 +5175,7 @@ mod tests {
 
     #[test]
     fn closure_errors() {
-        assert_eq!(errors("|x| x")[0], "1:3: expected ':', found '|'");
+        assert_eq!(errors("|x:| x")[0], "1:4: expected type, found '|'");
         assert_eq!(
             errors("|x: int x")[0],
             "1:9: expected ',' or '|', found 'x'"
