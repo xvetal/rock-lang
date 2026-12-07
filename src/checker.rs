@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::ast::{
@@ -26,7 +26,7 @@ pub enum CheckErrorKind {
     UndefinedVariable(String),
     UndefinedFunction(String),
     AssignToImmutable(String),
-    ChangeCaptured(String),
+    CallImmutable(String),
     CaptureRef(String),
     CannotInferParam(String),
     DuplicateFunction(String),
@@ -133,10 +133,9 @@ impl fmt::Display for CheckErrorKind {
             CheckErrorKind::AssignToImmutable(name) => {
                 write!(f, "cannot assign to immutable variable: {name}")
             }
-            CheckErrorKind::ChangeCaptured(name) => write!(
-                f,
-                "cannot change {name} in a closure, which has a copy of it"
-            ),
+            CheckErrorKind::CallImmutable(name) => {
+                write!(f, "cannot call a fn mut through immutable variable: {name}")
+            }
             CheckErrorKind::CannotInferParam(name) => {
                 write!(f, "type annotations needed for parameter {name}")
             }
@@ -422,7 +421,15 @@ impl TypeInfo {
                 } else {
                     let params = fields.clone();
                     let ret = Box::new(ty.clone());
-                    (name, Type::Fn { params, ret })
+                    let mutable = false;
+                    (
+                        name,
+                        Type::Fn {
+                            params,
+                            ret,
+                            mutable,
+                        },
+                    )
                 }
             })
             .collect()
@@ -436,8 +443,6 @@ struct Local {
     mutable: bool,
     assigned: bool,
     used: bool,
-    // Whether this is the copy that a closure has of a variable around it.
-    captured: bool,
     pos: Pos,
     // The places that a reference made by `let r = &a` leads to: `a`, and
     // what `a` leads to if it is such a reference too.
@@ -455,7 +460,6 @@ impl Local {
             mutable,
             assigned: false,
             used: false,
-            captured: false,
             pos,
             loans: Vec::new(),
             until: None,
@@ -486,6 +490,9 @@ pub struct Resolved {
     // The variables that each closure captures, in the order of its first
     // locals.
     pub closures: HashMap<Pos, Vec<String>>,
+    // The calls of a `fn mut` in a variable or a place in it, which keep the
+    // copies that the call changes.
+    pub changing_calls: HashSet<Pos>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -683,9 +690,14 @@ fn resolve(ty: &Type, types: &[TypeInfo]) -> Type {
             target: Box::new(resolve(target, types)),
             mutable: *mutable,
         },
-        Type::Fn { params, ret } => Type::Fn {
+        Type::Fn {
+            params,
+            ret,
+            mutable,
+        } => Type::Fn {
             params: params.iter().map(|p| resolve(p, types)).collect(),
             ret: Box::new(resolve(ret, types)),
+            mutable: *mutable,
         },
         ty => ty.clone(),
     }
@@ -740,7 +752,7 @@ fn bounds(ty: &Type, found: &mut Vec<(String, Bound)>) {
                 bounds(part, found);
             }
         }
-        Type::Fn { params, ret } => {
+        Type::Fn { params, ret, .. } => {
             for part in params.iter().chain([&**ret]) {
                 bounds(part, found);
             }
@@ -762,9 +774,14 @@ fn substitute(ty: &Type, bindings: &[(String, Type)]) -> Type {
             let args = args.iter().map(|arg| substitute(arg, bindings)).collect();
             Type::Named(name.clone(), args)
         }
-        Type::Fn { params, ret } => Type::Fn {
+        Type::Fn {
+            params,
+            ret,
+            mutable,
+        } => Type::Fn {
             params: params.iter().map(|p| substitute(p, bindings)).collect(),
             ret: Box::new(substitute(ret, bindings)),
+            mutable: *mutable,
         },
         Type::Ref { target, mutable } => Type::Ref {
             target: Box::new(substitute(target, bindings)),
@@ -800,10 +817,11 @@ fn bind(param: &Type, found: &Type, bindings: &mut Vec<(String, Type)>) {
             }
         }
         (
-            Type::Fn { params, ret },
+            Type::Fn { params, ret, .. },
             Type::Fn {
                 params: found,
                 ret: found_ret,
+                ..
             },
         ) => {
             for (param, found) in params.iter().zip(found) {
@@ -833,6 +851,23 @@ fn unify(a: &Type, b: &Type) -> Option<Type> {
             let args = a.iter().zip(b).map(|(a, b)| unify(a, b));
             Some(Type::Named(name.clone(), args.collect::<Option<_>>()?))
         }
+        // A function and a `fn mut` are both called as a `fn mut`.
+        (
+            Type::Fn {
+                params,
+                ret,
+                mutable,
+            },
+            Type::Fn {
+                params: other,
+                ret: other_ret,
+                mutable: other_mutable,
+            },
+        ) if params == other => Some(Type::Fn {
+            params: params.clone(),
+            ret: Box::new(unify(ret, other_ret)?),
+            mutable: *mutable || *other_mutable,
+        }),
         _ => (a == b).then(|| a.clone()),
     }
 }
@@ -948,6 +983,21 @@ fn fits(found: &Type, expected: &Type) -> bool {
             .iter()
             .zip(expected)
             .all(|(found, expected)| fits(found, expected)),
+        // A function can be passed where a `fn mut` is expected, not the
+        // other way. The parameters must be the same, as the caller of the
+        // function chooses what it passes to them.
+        (
+            Type::Fn {
+                params: found,
+                ret: found_ret,
+                mutable: found_mutable,
+            },
+            Type::Fn {
+                params,
+                ret,
+                mutable,
+            },
+        ) => (*mutable || !found_mutable) && found == params && fits(found_ret, ret),
         // `&mut T` can be passed where `&T` is expected, not the other way.
         (
             Type::Ref {
@@ -972,7 +1022,7 @@ fn has_unknown(ty: &Type) -> bool {
     match ty {
         Type::Array(element) => unknown(element),
         Type::Named(_, args) | Type::Tuple(args) => args.iter().any(unknown),
-        Type::Fn { params, ret } => params.iter().any(unknown) || unknown(ret),
+        Type::Fn { params, ret, .. } => params.iter().any(unknown) || unknown(ret),
         Type::Ref { target, .. } => unknown(target),
         _ => false,
     }
@@ -1027,6 +1077,10 @@ struct Checker<'a> {
     // Whether `ret` comes from the values, as in a closure without its
     // return type declared.
     infer_ret: bool,
+    // In a closure, the number of its first locals that are copies of the
+    // variables around it, and whether it changes one of them.
+    captures: usize,
+    changes_captures: bool,
     diverges: bool,
     errors: Vec<CheckError>,
     warnings: Vec<Warning>,
@@ -1048,6 +1102,8 @@ impl<'a> Checker<'a> {
             locals,
             ret,
             infer_ret: false,
+            captures: 0,
+            changes_captures: false,
             diverges: false,
             errors: Vec::new(),
             warnings: Vec::new(),
@@ -1105,6 +1161,7 @@ impl<'a> Checker<'a> {
         self.resolved.fields.extend(body.resolved.fields);
         self.resolved.methods.extend(body.resolved.methods);
         self.resolved.closures.extend(body.resolved.closures);
+        (self.resolved.changing_calls).extend(body.resolved.changing_calls);
     }
 
     // `expr` where a value of type `expected` goes, which a closure takes
@@ -1119,9 +1176,10 @@ impl<'a> Checker<'a> {
     }
 
     // The body of a closure sees the variables around it, each through a
-    // copy made with the closure, so it cannot change them. Those it uses
-    // are captured, as long as they do not hold a reference that the
-    // closure could outlive. A parameter without its type takes it from
+    // copy made with the closure. Those it uses are captured, as long as
+    // they do not hold a reference that the closure could outlive. A
+    // closure that changes a copy is a `fn mut`, and keeps the change for
+    // its next call. A parameter without its type takes it from
     // `hints`, if that type is known in full there.
     fn closure(
         &mut self,
@@ -1135,7 +1193,6 @@ impl<'a> Checker<'a> {
         let mut locals: Vec<Local> = (self.locals.iter())
             .map(|local| Local {
                 used: false,
-                captured: true,
                 ..local.clone()
             })
             .collect();
@@ -1159,6 +1216,7 @@ impl<'a> Checker<'a> {
         let first = declared.clone().unwrap_or(Type::Never);
         let mut inner = Checker::new(self.functions, self.methods, self.types, locals, first);
         inner.infer_ret = declared.is_none();
+        inner.captures = outer;
         let found = inner.expr(body);
         let ret = match declared {
             Some(ret) => {
@@ -1172,7 +1230,11 @@ impl<'a> Checker<'a> {
         };
         inner.end_scope(outer);
         let mut captures = Vec::new();
+        let mutable = inner.changes_captures;
         for (local, copy) in self.locals.iter_mut().zip(&inner.locals) {
+            // A copy can only change if the variable is `mut`, so it needs
+            // to be.
+            local.assigned |= copy.assigned;
             if copy.used {
                 local.used = true;
                 captures.push((local.name.clone(), local.ty.clone()));
@@ -1189,6 +1251,7 @@ impl<'a> Checker<'a> {
         Type::Fn {
             params: types,
             ret: Box::new(ret),
+            mutable,
         }
     }
 
@@ -1399,17 +1462,26 @@ impl<'a> Checker<'a> {
             ExprKind::Var(name) => self.variable(name, &[], pos),
             ExprKind::Call { callee, args } => {
                 let ExprKind::Var(name) = &callee.kind else {
-                    let callee = self.expr(callee);
-                    let name = callee.to_string();
-                    let ty = self.call(&name, callee, args, pos, None, &[]);
+                    let ty = self.expr(callee);
+                    self.changing_call(callee, &ty, pos);
+                    let name = ty.to_string();
+                    let ty = self.call(&name, ty, args, pos, None, &[]);
                     let loans = self.loans(args);
                     self.exclusive(loans);
                     return ty;
                 };
-                let (callee, declared) = match self.lookup(name) {
-                    Some(found) => {
+                let (ty, declared) = match self.lookup(name) {
+                    Some((ty, declared)) => {
                         self.use_place(name, &[], Use::Read, pos);
-                        found
+                        // A function in a `&` or `&mut` is called through it.
+                        let ty = match ty {
+                            Type::Ref { target, .. } if matches!(*target, Type::Fn { .. }) => {
+                                *target
+                            }
+                            ty => ty,
+                        };
+                        self.changing_call(callee, &ty, pos);
+                        (ty, declared)
                     }
                     None if name == PRINT => return self.print(args, pos),
                     None => {
@@ -1419,8 +1491,8 @@ impl<'a> Checker<'a> {
                 };
                 let bindings = declared.then(Vec::new);
                 let mut found = Vec::new();
-                bounds(&callee, &mut found);
-                let ty = self.call(name, callee, args, pos, bindings, &found);
+                bounds(&ty, &mut found);
+                let ty = self.call(name, ty, args, pos, bindings, &found);
                 let loans = self.loans(args);
                 self.exclusive(loans);
                 ty
@@ -1905,7 +1977,7 @@ impl<'a> Checker<'a> {
         bindings: Option<Vec<(String, Type)>>,
         bounds: &[(String, Bound)],
     ) -> Type {
-        let Type::Fn { params, ret } = callee else {
+        let Type::Fn { params, ret, .. } = callee else {
             if callee != Type::Error {
                 self.error(CheckErrorKind::NotAFunction(callee), pos);
             }
@@ -1972,6 +2044,30 @@ impl<'a> Checker<'a> {
             }
         }
         substitute(&ret, &bindings)
+    }
+
+    // A call of a `fn mut` changes it, so the variable that holds it must
+    // be mutable, as for `a.push(x)`. A `fn mut` that is not in a variable,
+    // as in `make()()`, changes a copy that the call then drops.
+    fn changing_call(&mut self, callee: &Expr, ty: &Type, pos: Pos) {
+        let Type::Fn { mutable: true, .. } = ty else {
+            return;
+        };
+        let Some((name, path)) = place_of(callee).filter(|(name, _)| self.local(name).is_some())
+        else {
+            return;
+        };
+        let deref = path.is_empty()
+            && matches!(
+                self.local(name),
+                Some(Local {
+                    ty: Type::Ref { .. },
+                    ..
+                })
+            );
+        self.use_place(name, path, Use::Write, pos);
+        self.place(name, deref, path, pos, CheckErrorKind::CallImmutable);
+        self.resolved.changing_calls.insert(pos);
     }
 
     fn args(&mut self, args: &[Expr]) {
@@ -2250,7 +2346,7 @@ impl<'a> Checker<'a> {
             };
             return self.error(kind, pos);
         };
-        let Type::Fn { params, ret } = callee.clone() else {
+        let Type::Fn { params, ret, .. } = callee.clone() else {
             panic!("a method is a function");
         };
         let mut loans = Vec::new();
@@ -2281,6 +2377,7 @@ impl<'a> Checker<'a> {
         let callee = Type::Fn {
             params: params[1..].to_vec(),
             ret,
+            mutable: false,
         };
         let ty = self.call(method, callee, args, pos, Some(bindings), &found);
         loans.extend(self.loans(args));
@@ -2329,6 +2426,7 @@ impl<'a> Checker<'a> {
         let callee = Type::Fn {
             params,
             ret: Box::new(ret),
+            mutable: false,
         };
         self.call(method, callee, args, pos, None, &[])
     }
@@ -2389,11 +2487,9 @@ impl<'a> Checker<'a> {
     // always change its place, and doing so uses it, as the caller sees the
     // change.
     fn assign(&mut self, name: &str, pos: Pos, immutable: fn(String) -> CheckErrorKind) -> Type {
+        let index = self.locals.iter().rposition(|local| local.name == name);
+        self.changes_captures |= index.is_some_and(|index| index < self.captures);
         match self.local(name) {
-            Some(local) if local.captured => {
-                local.used = true;
-                self.error(CheckErrorKind::ChangeCaptured(name.to_string()), pos)
-            }
             Some(local) => {
                 local.assigned = true;
                 let is_ref = matches!(local.ty, Type::Ref { .. });
@@ -4207,6 +4303,18 @@ mod tests {
             ),
             Vec::<String>::new()
         );
+        // A function fits where a `fn mut` goes, and both make a `fn mut`.
+        assert_eq!(
+            warnings(
+                "fn inc(x: int) -> int { x + 1 }
+                 let mut n = 0;
+                 let mut fs = [inc, |x: int| { n += x; n }];
+                 let mut g: fn mut(int) -> int = inc;
+                 fn tick(f: &mut fn mut(int) -> int) -> int { f(1) }
+                 fs[1](2) + g(1) + tick(&mut g)"
+            ),
+            Vec::<String>::new()
+        );
         // A parameter without its type takes it from where the closure goes,
         // after the arguments before it give the type arguments.
         assert_eq!(
@@ -4227,13 +4335,34 @@ mod tests {
 
     #[test]
     fn closure_errors() {
+        // A closure can only change its copy of a `mut` variable, and is then
+        // a `fn mut`, which only a `mut` variable can call.
         assert_eq!(
-            error("let mut n = 0; let f = || { n += 1; }; f()"),
-            "1:29: cannot change n in a closure, which has a copy of it"
+            error("let n = 0; let mut f = || { n += 1; }; f()"),
+            "1:29: cannot assign to immutable variable: n"
         );
         assert_eq!(
-            error("let a = [1]; let f = || a.push(2); f()"),
-            "1:25: cannot change a in a closure, which has a copy of it"
+            error("let mut a = [1]; let f = || a.push(2); f()"),
+            "1:40: cannot call a fn mut through immutable variable: f"
+        );
+        assert_eq!(
+            error(
+                "struct P { f: fn mut() }
+                 let mut n = 0;
+                 let p = P { f: || { n += 1; } };
+                 (p.f)()"
+            ),
+            "4:23: cannot call a fn mut through immutable variable: p"
+        );
+        assert_eq!(
+            error("fn f(g: &fn mut()) { g() }"),
+            "1:22: cannot change a value behind a & reference: g"
+        );
+        // A `fn mut` cannot go where a function that changes nothing is
+        // expected.
+        assert_eq!(
+            error("fn f(g: fn()) {} let mut n = 0; f(|| { n += 1; })"),
+            "1:35: expected fn(), found fn mut()"
         );
         assert_eq!(
             error("fn f(r: &mut int) -> int { let g = || *r; g() }"),

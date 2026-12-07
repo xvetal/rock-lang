@@ -4,9 +4,10 @@
 
 ### Added
 - Any expression that gives a function can be called, as in `fs[0](1)`, `make()(2)` and `(p.f)(3)`. `p.f(3)` still calls a method, and if `P` has no method `f` but a field `f` with a function, the error says to write `(value.f)(...)`
-- Closures: `|x: int| x * k` and `|x: int| -> int { x * k }`, whose return type comes from the body unless it is declared. A closure has the same type as a function, such as `fn(int) -> int`, and copies the variables it uses when it is made, so `let get = || total;` keeps the value that `total` had then, and the closure cannot change `total`. It cannot capture a variable that holds a reference. `return` in a closure leaves the closure
+- Closures: `|x: int| x * k` and `|x: int| -> int { x * k }`, whose return type comes from the body unless it is declared. A closure has the same type as a function, such as `fn(int) -> int`, and copies the variables it uses when it is made, so `let get = || total;` keeps the value that `total` had then. It cannot capture a variable that holds a reference. `return` in a closure leaves the closure
 - A closure can leave out the types of its parameters where it is an argument, as in `map(a, |x| x * 2)`, or the value of a `let` with a declared type: they come from the type of the parameter, with the type arguments that the arguments before it give
 - Built-in `map(a, f)` and `filter(a, keep)`, as in `filter(words, |w| w.len() > 1)`
+- A closure can change its copies of `mut` variables, which it keeps between calls, as a counter does: `let mut n = 0; let mut next = || { n += 1; n };`. Such a closure has the type `fn mut() -> int`, can only be called through a `mut` variable or a `&mut`, and goes wherever a `fn mut` is expected, as functions do too. `map` and `filter` take a `fn mut`
 
 ## [0.20.0] - 2026-12-07
 

@@ -358,14 +358,26 @@ pub enum Type {
     Array(Box<Type>),
     // `(int, str)`, or `(int,)` with one part.
     Tuple(Vec<Type>),
-    Fn { params: Vec<Type>, ret: Box<Type> },
+    // `fn mut(int) -> int` for a closure that changes its copies of the
+    // variables it captures. A function that does not fits there too.
+    Fn {
+        params: Vec<Type>,
+        ret: Box<Type>,
+        mutable: bool,
+    },
     // A struct or an enum, with its type arguments, as in `Pair<int, str>`.
     Named(String, Vec<Type>),
     // A type parameter, such as `T` in `fn first<T>(a: [T]) -> T`, with its
     // bound, if it has one, as in `T: Eq`.
-    Param { name: String, bound: Option<Bound> },
+    Param {
+        name: String,
+        bound: Option<Bound>,
+    },
     // `&T` or `&mut T`, which only a parameter can have.
-    Ref { target: Box<Type>, mutable: bool },
+    Ref {
+        target: Box<Type>,
+        mutable: bool,
+    },
 }
 
 impl fmt::Display for Type {
@@ -388,8 +400,12 @@ impl fmt::Display for Type {
                 mutable: true,
             } => write!(f, "&mut {target}"),
             Type::Ref { target, .. } => write!(f, "&{target}"),
-            Type::Fn { params, ret } => {
-                write!(f, "fn(")?;
+            Type::Fn {
+                params,
+                ret,
+                mutable,
+            } => {
+                write!(f, "{}(", if *mutable { "fn mut" } else { "fn" })?;
                 for (i, param) in params.iter().enumerate() {
                     if i > 0 {
                         write!(f, ", ")?;
@@ -451,6 +467,7 @@ impl FnDecl {
         Type::Fn {
             params: self.params.iter().map(|p| p.ty.clone()).collect(),
             ret: Box::new(self.ret.clone()),
+            mutable: false,
         }
     }
 

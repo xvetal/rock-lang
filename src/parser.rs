@@ -678,10 +678,15 @@ impl Parser {
     }
 
     fn fn_type(&mut self) -> Result<Type, ParseError> {
+        let mutable = self.mutable();
         self.expect(Token::LParen, "'('")?;
         let params = self.list(Token::RParen, Self::binding_type)?;
         let ret = Box::new(self.ret_type()?);
-        Ok(Type::Fn { params, ret })
+        Ok(Type::Fn {
+            params,
+            ret,
+            mutable,
+        })
     }
 
     // Only a variable, possibly followed by indexes and fields, can be
@@ -3276,14 +3281,24 @@ mod tests {
             parse_type("fn(int, bool) -> int"),
             Ok(Type::Fn {
                 params: vec![Type::Int, Type::Bool],
-                ret: Box::new(Type::Int)
+                ret: Box::new(Type::Int),
+                mutable: false
             })
         );
         assert_eq!(
             parse_type("fn()"),
             Ok(Type::Fn {
                 params: vec![],
-                ret: Box::new(Type::Unit)
+                ret: Box::new(Type::Unit),
+                mutable: false,
+            })
+        );
+        assert_eq!(
+            parse_type("fn mut(int)"),
+            Ok(Type::Fn {
+                params: vec![Type::Int],
+                ret: Box::new(Type::Unit),
+                mutable: true,
             })
         );
     }
@@ -3319,7 +3334,8 @@ mod tests {
                             "f",
                             Type::Fn {
                                 params: vec![Type::Int],
-                                ret: Box::new(Type::Int)
+                                ret: Box::new(Type::Int),
+                                mutable: false,
                             }
                         ),
                         ("x", Type::Int)
@@ -3604,6 +3620,7 @@ mod tests {
         let callback = Type::Fn {
             params: vec![ref_int(true), ref_int(false)],
             ret: Box::new(Type::Unit),
+            mutable: false,
         };
         assert_eq!(
             parse_program("fn f(x: &mut int, y: &int, g: fn(&mut int, &int)) {}"),
@@ -3732,6 +3749,7 @@ mod tests {
             Type::Fn {
                 params: vec![param("T")],
                 ret: Box::new(Type::Array(Box::new(param("T")))),
+                mutable: false,
             }
         );
         let self_ty = Type::Named("P".to_string(), vec![param("T"), Type::Int]);
@@ -3740,6 +3758,7 @@ mod tests {
             Type::Fn {
                 params: vec![self_ty],
                 ret: Box::new(param("T")),
+                mutable: false,
             }
         );
         // A type parameter is a type only inside its declaration.
@@ -3773,6 +3792,7 @@ mod tests {
             Type::Fn {
                 params: vec![self_ty, param("U", None)],
                 ret: Box::new(Type::Unit),
+                mutable: false,
             }
         );
         assert_eq!(
@@ -3780,6 +3800,7 @@ mod tests {
             Type::Fn {
                 params: vec![param("A", Some(Bound::Ord)), param("B", None)],
                 ret: Box::new(Type::Unit),
+                mutable: false,
             }
         );
     }

@@ -19,7 +19,7 @@ pub enum Value {
     Ref(Rc<Place>),
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Closure {
     pub function: Rc<Function>,
     pub captures: Vec<Value>,

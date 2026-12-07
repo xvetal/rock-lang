@@ -23,7 +23,6 @@
 
 ## Closures
 - [ ] Parameter types taken from the return type of a function or from the body, as in `fn adder(n: int) -> fn(int) -> int { |x| x + n }`
-- [ ] A closure that changes its own copies of the variables it captures, as a counter does
 
 ## Generics
 - [ ] Passing a generic function as a value, as in `map(a, Option::Some)`, with its type arguments taken from where it goes

@@ -24,7 +24,7 @@ fn enumerate<T>(a: [T]) -> [(int, T)] {
     pairs
 }
 
-fn map<T, U>(a: [T], f: fn(T) -> U) -> [U] {
+fn map<T, U>(a: [T], mut f: fn mut(T) -> U) -> [U] {
     let mut out: [U] = [];
     for x in a {
         out.push(f(x));
@@ -32,7 +32,7 @@ fn map<T, U>(a: [T], f: fn(T) -> U) -> [U] {
     out
 }
 
-fn filter<T>(a: [T], keep: fn(T) -> bool) -> [T] {
+fn filter<T>(a: [T], mut keep: fn mut(T) -> bool) -> [T] {
     let mut out: [T] = [];
     for x in a {
         if keep(x) {

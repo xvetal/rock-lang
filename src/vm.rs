@@ -19,6 +19,9 @@ struct Frame {
     ip: usize,
     locals: usize,
     stack: usize,
+    // The place of the closure that a call of a `fn mut` changes, with the
+    // number of its copies, which are the first locals of the call.
+    keep: Option<(Place, usize)>,
 }
 
 impl<W: Write> Vm<W> {
@@ -52,6 +55,7 @@ impl<W: Write> Vm<W> {
             ip: 0,
             locals: 0,
             stack: 0,
+            keep: None,
         };
         while let Some(op) = frame.function.chunk.code.get(frame.ip).cloned() {
             let pos = frame.function.chunk.positions[frame.ip];
@@ -98,6 +102,12 @@ impl<W: Write> Vm<W> {
                 }
                 Op::Call(argc) => {
                     let args = self.stack.len() - argc;
+                    let mut place = None;
+                    if let Value::Ref(callee) = &self.stack[args - 1] {
+                        let callee = Place::clone(callee);
+                        self.stack[args - 1] = self.place(&callee).map_err(at)?.clone();
+                        place = Some(callee);
+                    }
                     let (function, captures) = match &self.stack[args - 1] {
                         Value::Function(function) => (Rc::clone(function), None),
                         Value::Closure(closure) => {
@@ -109,8 +119,10 @@ impl<W: Write> Vm<W> {
                         return Err(at(RuntimeErrorKind::StackOverflow));
                     }
                     let locals = self.locals.len();
+                    let mut keep = None;
                     if let Some(closure) = captures {
                         self.locals.extend(closure.captures.iter().cloned());
+                        keep = place.map(|place| (place, closure.captures.len()));
                     }
                     self.locals.extend(self.stack.drain(args..));
                     self.pop();
@@ -119,13 +131,19 @@ impl<W: Write> Vm<W> {
                         ip: 0,
                         locals,
                         stack: self.stack.len(),
+                        keep,
                     };
                     self.frames.push(mem::replace(&mut frame, callee));
                 }
                 Op::Return => {
                     let value = self.pop();
                     self.stack.truncate(frame.stack);
-                    self.locals.truncate(frame.locals);
+                    let copies = self.locals.split_off(frame.locals);
+                    if let Some((place, count)) = &frame.keep
+                        && let Value::Closure(closure) = self.place(place).map_err(at)?
+                    {
+                        Rc::make_mut(closure).captures = copies[..*count].to_vec();
+                    }
                     frame = self.frames.pop().expect("main never returns");
                     self.stack.push(value);
                 }
@@ -1918,6 +1936,35 @@ mod tests {
                  print(map(empty, |x| x));"#
             ),
             "[3, 6, 9]\n[\"bb\", \"ccc\"]\n[(2, false), (4, true)]\n[]\n"
+        );
+    }
+
+    #[test]
+    fn mutable_closures() {
+        assert_eq!(
+            output(
+                r#"fn counter() -> fn mut() -> int {
+                     let mut n = 0;
+                     || { n += 1; n }
+                 }
+                 let mut next = counter();
+                 print([next(), next(), next()]);
+                 // A copy has its own count, as the copy of an array has its
+                 // own items.
+                 let mut other = next;
+                 print([other(), other(), next()]);
+                 fn tick(f: &mut fn mut() -> int) -> int { f() }
+                 print([tick(&mut next), next()]);
+                 struct P { f: fn mut() -> int }
+                 let mut p = P { f: counter() };
+                 let mut fs = [counter()];
+                 print([(p.f)(), (p.f)(), fs[0](), fs[0]()]);
+                 // The closure changes its copy of `i`, not `i`.
+                 let mut i = 0;
+                 print(map(["a", "b"], |s| { i += 1; (i, s) }));
+                 print([i, counter()(), counter()()]);"#
+            ),
+            "[1, 2, 3]\n[4, 5, 4]\n[5, 6]\n[1, 2, 1, 2]\n[(1, \"a\"), (2, \"b\")]\n[0, 1, 1]\n"
         );
     }
 

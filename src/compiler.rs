@@ -336,7 +336,13 @@ impl<'a> Compiler<'a> {
                 {
                     return self.print(args, pos);
                 }
-                self.expr(callee);
+                // A reference to the `fn mut` lets the call keep the copies
+                // it changes.
+                if self.resolved.changing_calls.contains(&pos) {
+                    self.borrow(callee, pos);
+                } else {
+                    self.expr(callee);
+                }
                 self.temps += 1;
                 for arg in args {
                     self.arg(arg);
