@@ -329,12 +329,14 @@ impl<'a> Compiler<'a> {
                     self.chunk.emit(Op::Load, pos);
                 }
             }
-            ExprKind::Call { name, args } => {
+            ExprKind::Call { callee, args } => {
                 // Only `print` passes the checker without a declaration.
-                let Some(callee) = self.lookup(name) else {
+                if let ExprKind::Var(name) = &callee.kind
+                    && self.lookup(name).is_none()
+                {
                     return self.print(args, pos);
-                };
-                self.chunk.emit(callee, pos);
+                }
+                self.expr(callee);
                 self.temps += 1;
                 for arg in args {
                     self.arg(arg);

@@ -842,9 +842,32 @@ impl Parser {
         if block_like {
             return Ok(target);
         }
+        self.steps(target)
+    }
+
+    // The indexes, fields, methods and calls after `target`. Each call
+    // nests what comes before it, so a chain of calls such as `f()()()` is
+    // as deep as it is long.
+    fn steps(&mut self, target: Expr) -> Result<Expr, ParseError> {
         let mut path = Vec::new();
         loop {
             match self.peek() {
+                Token::LParen => {
+                    let pos = self.peek_pos();
+                    self.advance();
+                    let args =
+                        self.with_struct_literals(true, |p| p.list(Token::RParen, Self::expr))?;
+                    let callee = with_path(target, path);
+                    let pos = match callee.kind {
+                        ExprKind::Var(_) => callee.pos,
+                        _ => pos,
+                    };
+                    let call = ExprKind::Call {
+                        callee: Box::new(callee),
+                        args,
+                    };
+                    return self.nested(|p| p.steps(call.at(pos)));
+                }
                 Token::LBracket => {
                     let pos = self.peek_pos();
                     self.advance();
@@ -873,17 +896,9 @@ impl Parser {
                     };
                     path.push((pos, step));
                 }
-                _ => break,
+                _ => return Ok(with_path(target, path)),
             }
         }
-        Ok(match path.last() {
-            Some(&(pos, _)) => ExprKind::Access {
-                target: Box::new(target),
-                path,
-            }
-            .at(pos),
-            None => target,
-        })
     }
 
     fn index(&mut self) -> Result<Access, ParseError> {
@@ -1373,8 +1388,8 @@ impl Parser {
         }
     }
 
-    // A variable, a call such as `f(1)` or `P::new(1)`, a variant such as
-    // `E::A`, or a struct literal such as `P { x: 1 }`, starting with `name`.
+    // A variable, a function such as `P::new`, a variant such as `E::A`, or
+    // a struct literal such as `P { x: 1 }`, starting with `name`.
     fn named(&mut self, mut name: String, pos: Pos) -> Result<Expr, ParseError> {
         let path = self.peek() == &Token::ColonColon;
         if path {
@@ -1382,11 +1397,7 @@ impl Parser {
             let item = self.ident("name after '::'")?;
             name = qualified_name(&name, &item);
         }
-        if self.peek() == &Token::LParen {
-            self.advance();
-            let args = self.with_struct_literals(true, |p| p.list(Token::RParen, Self::expr))?;
-            Ok(ExprKind::Call { name, args }.at(pos))
-        } else if self.peek() == &Token::LBrace && self.struct_literals && !path {
+        if self.peek() == &Token::LBrace && self.struct_literals && !path {
             self.advance();
             let fields = self.list(Token::RBrace, Self::field_value)?;
             Ok(ExprKind::Struct { name, fields }.at(pos))
@@ -1522,6 +1533,18 @@ fn logical_node(left: Expr, rest: Vec<(LogicalOp, Pos, Expr)>) -> Expr {
     }
 }
 
+// `target` followed by the steps of `path`, located at the last of them.
+fn with_path(target: Expr, path: Vec<(Pos, Access)>) -> Expr {
+    match path.last() {
+        Some(&(pos, _)) => ExprKind::Access {
+            target: Box::new(target),
+            path,
+        }
+        .at(pos),
+        None => target,
+    }
+}
+
 // The name of the item in `for (i, x) in a`, which no program can write.
 const FOR_ITEM: &str = "(item)";
 
@@ -1581,9 +1604,11 @@ mod tests {
             | ExprKind::Return(None)
             | ExprKind::Break
             | ExprKind::Continue => {}
-            ExprKind::Call { args, .. } | ExprKind::Array(args) | ExprKind::Tuple(args) => {
+            ExprKind::Call { callee, args } => {
+                strip(callee);
                 args.iter_mut().for_each(strip)
             }
+            ExprKind::Array(args) | ExprKind::Tuple(args) => args.iter_mut().for_each(strip),
             ExprKind::Struct { fields, .. } => {
                 for (_, pos, value) in fields {
                     *pos = NO_POS;
@@ -1790,8 +1815,12 @@ mod tests {
     }
 
     fn call(name: &str, args: Vec<Expr>) -> Expr {
+        apply(var(name), args)
+    }
+
+    fn apply(callee: Expr, args: Vec<Expr>) -> Expr {
         ExprKind::Call {
-            name: name.to_string(),
+            callee: Box::new(callee),
             args,
         }
         .at(NO_POS)
@@ -2407,6 +2436,34 @@ mod tests {
                 bin(Mul, call("f", vec![call("g", vec![int(2)])]), int(3))
             ))
         );
+    }
+
+    #[test]
+    fn call_of_any_expression() {
+        assert_eq!(
+            parse("fs[0](1)"),
+            Ok(apply(index(var("fs"), vec![int(0)]), vec![int(1)]))
+        );
+        assert_eq!(
+            parse("f(1)(2)"),
+            Ok(apply(call("f", vec![int(1)]), vec![int(2)]))
+        );
+        assert_eq!(
+            parse("(p.f)(1).x"),
+            Ok(accessed(
+                apply(accessed(var("p"), vec![field("f")]), vec![int(1)]),
+                vec![field("x")]
+            ))
+        );
+        assert_eq!(
+            parse("p.m()(1)"),
+            Ok(apply(
+                accessed(var("p"), vec![method("m", vec![])]),
+                vec![int(1)]
+            ))
+        );
+        // A call is located at the name of the function, or else at `(`.
+        assert_eq!(parse_located("f(1)(2)").pos, Pos { line: 1, col: 5 });
     }
 
     #[test]
@@ -4468,6 +4525,10 @@ mod tests {
                 ")".repeat(MAX_DEPTH + 1)
             );
             assert_eq!(parse_type(&ty), Err(at(ParseErrorKind::TooDeep, 1, 771)));
+            assert_eq!(
+                parse(&format!("f{}", "()".repeat(MAX_DEPTH + 1))),
+                Err(at(ParseErrorKind::TooDeep, 1, 514))
+            );
         });
     }
 

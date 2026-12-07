@@ -69,6 +69,10 @@ pub enum CheckErrorKind {
         method: String,
         name: String,
     },
+    FieldNotMethod {
+        field: String,
+        name: String,
+    },
     UnknownFunction {
         function: String,
         name: String,
@@ -174,6 +178,10 @@ impl fmt::Display for CheckErrorKind {
             CheckErrorKind::UnknownMethod { method, name } => {
                 write!(f, "no method {method} on {name}")
             }
+            CheckErrorKind::FieldNotMethod { field, name } => write!(
+                f,
+                "no method {field} on {name}, but a field: call it as (value.{field})(...)"
+            ),
             CheckErrorKind::UnknownFunction { function, name } => {
                 write!(f, "no function {function} on {name}")
             }
@@ -1267,7 +1275,15 @@ impl<'a> Checker<'a> {
             ExprKind::Bool(_) => Type::Bool,
             ExprKind::Str(_) => Type::Str,
             ExprKind::Var(name) => self.variable(name, &[], pos),
-            ExprKind::Call { name, args } => {
+            ExprKind::Call { callee, args } => {
+                let ExprKind::Var(name) = &callee.kind else {
+                    let callee = self.expr(callee);
+                    let name = callee.to_string();
+                    let ty = self.call(&name, callee, args, pos, None, &[]);
+                    let loans = self.loans(args);
+                    self.exclusive(loans);
+                    return ty;
+                };
                 let (callee, declared) = match self.lookup(name) {
                     Some(found) => {
                         self.use_place(name, &[], Use::Read, pos);
@@ -2073,9 +2089,20 @@ impl<'a> Checker<'a> {
         let found = self.functions.iter().rev().find(|(f, _)| *f == full);
         let Some((_, callee)) = found.filter(|_| is_method) else {
             self.args(args);
-            let kind = CheckErrorKind::UnknownMethod {
-                method: method.to_string(),
-                name: name.to_string(),
+            let info = self.types.iter().find(|info| &info.name == name);
+            let is_field = info.is_some_and(|info| match &info.kind {
+                TypeKind::Struct(fields) => (fields.iter())
+                    .any(|(field, ty)| field == method && matches!(ty, Type::Fn { .. })),
+                TypeKind::Enum(_) => false,
+            });
+            let (method, name) = (method.to_string(), name.to_string());
+            let kind = if is_field {
+                CheckErrorKind::FieldNotMethod {
+                    field: method,
+                    name,
+                }
+            } else {
+                CheckErrorKind::UnknownMethod { method, name }
             };
             return self.error(kind, pos);
         };
@@ -2871,6 +2898,18 @@ mod tests {
             "1:12: expected function, found int"
         );
         assert_eq!(
+            error("fn f(a: int) -> int { a } [f][0](1, 2)"),
+            "1:33: fn(int) -> int expects 1 argument, got 2"
+        );
+        assert_eq!(
+            error("fn f(a: int) -> int { a } [f][0](\"s\")"),
+            "1:34: expected int, found str"
+        );
+        assert_eq!(
+            error("fn f() -> int { 1 } f()()"),
+            "1:24: expected function, found int"
+        );
+        assert_eq!(
             error("let print = 1; print(2)"),
             "1:16: expected function, found int"
         );
@@ -3310,6 +3349,10 @@ mod tests {
 
     #[test]
     fn method_errors() {
+        assert_eq!(
+            error("struct P { f: fn(), x: int } fn g() {} P { f: g, x: 1 }.f()"),
+            "1:57: no method f on P, but a field: call it as (value.f)(...)"
+        );
         assert_eq!(
             errors(
                 "struct P { x: int } impl P { fn f(self) {} fn f(self) {} } impl P { fn f(self) {} }"

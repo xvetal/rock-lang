@@ -14,7 +14,7 @@ Version 0.20.0: programs are statically typed and type-checked before they run, 
 - Line comments `// ...`
 - Blocks with lexical scope; `if`/`else` and blocks are expressions
 - `while` loops, `for i in a..b` and `for i in a..=b` loops over integers and `for x in a` loops over arrays, with `break` and `continue`
-- Functions with `fn` and `return`, including recursion; parameters and return values have types, e.g. `fn add(a: int, b: int) -> int`; parameters can be `mut`; functions are values, can be called before their declaration, and see only their parameters and locals
+- Functions with `fn` and `return`, including recursion; parameters and return values have types, e.g. `fn add(a: int, b: int) -> int`; parameters can be `mut`; functions are values, and any expression that gives one can be called, as in `fs[0](1)`, `make()(2)` or `(p.f)(3)` for a field; functions can be called before their declaration, and see only their parameters and locals
 - Arrays such as `[1, 2, 3]` with indexing `a[i]`, assignment `a[i] = v`, appending with `a.push(v)` and removing the last element with `a.pop()`; arrays are values, so a change never reaches a copy
 - Structs such as `struct Point { x: int, y: int }`, declared at the top level, with literals `Point { x: 1, y: 2 }`, field access `p.x`, assignment `p.x = v`, comparison with `==` and `<` and printing
 - Enums such as `enum Shape { Circle(int), Rect(int, int), Empty }`, declared at the top level, with values `Shape::Circle(2)` and `Shape::Empty`, comparison with `==` and `<`, printing as `Circle(2)` and methods in `impl Shape`; a variant with fields is also a function, so `let f = Shape::Circle;` has the type `fn(int) -> Shape`

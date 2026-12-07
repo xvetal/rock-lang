@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- Any expression that gives a function can be called, as in `fs[0](1)`, `make()(2)` and `(p.f)(3)`. `p.f(3)` still calls a method, and if `P` has no method `f` but a field `f` with a function, the error says to write `(value.f)(...)`
+
 ## [0.20.0] - 2026-12-07
 
 ### Added

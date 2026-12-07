@@ -41,8 +41,11 @@ pub enum ExprKind {
     Bool(bool),
     Str(String),
     Var(String),
+    // `f(x)`, or a call of any expression that gives a function, as in
+    // `fs[0](x)` or `(p.f)(x)`. It is located at the name of `f`, and
+    // otherwise at `(`.
     Call {
-        name: String,
+        callee: Box<Expr>,
         args: Vec<Expr>,
     },
     // `a - b + c` is one node with `rest` holding `- b` and `+ c`, evaluated
@@ -152,7 +155,7 @@ impl Expr {
             | ExprKind::Break
             | ExprKind::Continue => false,
             ExprKind::Var(var) => var == name,
-            ExprKind::Call { name: callee, args } => callee == name || any(args),
+            ExprKind::Call { callee, args } => callee.mentions(name) || any(args),
             ExprKind::Binary { left, rest } => {
                 left.mentions(name) || rest.iter().any(|(_, _, e)| e.mentions(name))
             }

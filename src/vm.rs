@@ -1843,6 +1843,29 @@ mod tests {
     }
 
     #[test]
+    fn call_of_any_expression() {
+        assert_eq!(
+            output(
+                r#"fn double(x: int) -> int { x * 2 }
+                 fn inc(x: int) -> int { x + 1 }
+                 fn pick(up: bool) -> fn(int) -> int { if up { inc } else { double } }
+                 struct Op { f: fn(int) -> int }
+                 impl Op { fn get(&self) -> fn(int) -> int { self.f } }
+                 let fs = [double, inc];
+                 print(fs[1](fs[0](5)));
+                 print(pick(true)(10));
+                 let op = Op { f: double };
+                 print((op.f)(1));
+                 print(op.get()(2));
+                 let t = (inc, 3);
+                 print((t.0)(t.1));
+                 print((if false { inc } else { double })(4));"#
+            ),
+            "11\n11\n2\n4\n4\n8\n"
+        );
+    }
+
+    #[test]
     fn functions_shadow_print() {
         assert_eq!(output("fn print(x: int) -> int { x } print(1);"), "");
     }
