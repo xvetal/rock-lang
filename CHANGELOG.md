@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-07
+
 ### Added
 - `match`, `if let` and `while let` read through a reference, so a method with `&self` can `match self` without `*`
 - Assignment is an expression of type `()`, so a `match` arm can be `Ok(n) => total += n,` and a block can end with one: `if c { x = 1 } else { x = 2 }`. `a = b = 1` is a type error, as `b = 1` is `()`
