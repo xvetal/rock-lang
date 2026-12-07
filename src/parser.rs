@@ -316,11 +316,14 @@ impl Parser {
             Token::Mut => self.mut_binding()?,
             Token::LParen => {
                 let first = self.nested(Self::tuple_binding)?;
-                let items = self.tuple_items(first, |p| p.nested(Self::tuple_binding))?;
-                return Ok(tuple_or_item(items, |items| Pattern {
-                    kind: PatternKind::Tuple(items),
-                    pos,
-                }));
+                return self.tuple(
+                    first,
+                    |p| p.nested(Self::tuple_binding),
+                    |items| Pattern {
+                        kind: PatternKind::Tuple(items),
+                        pos,
+                    },
+                );
             }
             other => {
                 return Err(ParseErrorKind::Expected {
@@ -601,8 +604,7 @@ impl Parser {
             }
             Token::LParen => self.nested(|p| {
                 let first = p.ty()?;
-                let parts = p.tuple_items(first, Self::ty)?;
-                Ok(tuple_or_item(parts, Type::Tuple))
+                p.tuple(first, Self::ty, Type::Tuple)
             }),
             Token::LBracket => self.nested(Self::array_type),
             Token::Fn => self.nested(Self::fn_type),
@@ -940,8 +942,7 @@ impl Parser {
             Token::Continue => Err(ParseErrorKind::ContinueOutsideLoop.at(pos)),
             Token::LParen => self.with_struct_literals(true, |p| {
                 let first = p.expr()?;
-                let items = p.tuple_items(first, Self::expr)?;
-                Ok(tuple_or_item(items, |items| ExprKind::Tuple(items).at(pos)))
+                p.tuple(first, Self::expr, |items| ExprKind::Tuple(items).at(pos))
             }),
             other => Err(ParseErrorKind::Expected {
                 what: "expression",
@@ -1155,11 +1156,10 @@ impl Parser {
             Token::Mut => self.mut_binding()?,
             Token::LParen => {
                 let first = self.pattern()?;
-                let items = self.tuple_items(first, Self::pattern)?;
-                return Ok(tuple_or_item(items, |items| Pattern {
+                return self.tuple(first, Self::pattern, |items| Pattern {
                     kind: PatternKind::Tuple(items),
                     pos,
-                }));
+                });
             }
             other => {
                 return Err(ParseErrorKind::Expected {
@@ -1334,20 +1334,29 @@ impl Parser {
         result
     }
 
-    // The items after the first one in parentheses, up to `)`. A tuple
-    // needs at least two, so `(1,)` is an error.
-    fn tuple_items<T>(
+    // What stands in parentheses from `first` up to `)`: `first` alone, as
+    // in `(x)`, or a tuple of it and the items after it. A comma after the
+    // only item, as in `(x,)`, makes a tuple of one.
+    fn tuple<T>(
         &mut self,
         first: T,
         mut item: impl FnMut(&mut Self) -> Result<T, ParseError>,
-    ) -> Result<Vec<T>, ParseError> {
+        tuple: impl FnOnce(Vec<T>) -> T,
+    ) -> Result<T, ParseError> {
+        if self.peek() != &Token::Comma {
+            self.expect(Token::RParen, "',' or ')'")?;
+            return Ok(first);
+        }
         let mut items = vec![first];
         while self.peek() == &Token::Comma {
             self.advance();
+            if items.len() == 1 && self.peek() == &Token::RParen {
+                break;
+            }
             items.push(item(self)?);
         }
         self.expect(Token::RParen, "',' or ')'")?;
-        Ok(items)
+        Ok(tuple(items))
     }
 
     fn nested<T>(
@@ -1430,15 +1439,6 @@ fn logical_node(left: Expr, rest: Vec<(LogicalOp, Pos, Expr)>) -> Expr {
 
 // The name of the item in `for (i, x) in a`, which no program can write.
 const FOR_ITEM: &str = "(item)";
-
-// Items in parentheses: a tuple, or a single item that is only grouped.
-fn tuple_or_item<T>(mut items: Vec<T>, tuple: impl FnOnce(Vec<T>) -> T) -> T {
-    if items.len() == 1 {
-        items.pop().expect("one item")
-    } else {
-        tuple(items)
-    }
-}
 
 fn binding_kind(name: String) -> PatternKind {
     if name == "_" {
@@ -2670,6 +2670,15 @@ mod tests {
             ]))
         );
         assert_eq!(parse_type("(int)"), Ok(Type::Int));
+        assert_eq!(parse("((1,),)"), Ok(tuple(vec![tuple(vec![int(1)])])));
+        assert_eq!(parse_type("(int,)"), Ok(Type::Tuple(vec![Type::Int])));
+        assert_eq!(
+            parse("match t { (x,) => x }"),
+            Ok(match_expr(
+                var("t"),
+                vec![(tuple_pattern(vec![bind("x")]), var("x"))]
+            ))
+        );
         assert_eq!(
             parse("match t { (0, _) => 1, x => 2 }"),
             Ok(match_expr(
@@ -4733,13 +4742,18 @@ mod tests {
 
     #[test]
     fn tuple_errors() {
+        // Only a tuple of one item takes a comma after its last item.
         assert_eq!(
-            parse("(1,)"),
-            Err(at(expected("expression", Token::RParen), 1, 4))
+            parse("(1, 2,)"),
+            Err(at(expected("expression", Token::RParen), 1, 7))
         );
         assert_eq!(
-            parse_type("(int,)"),
-            Err(at(expected("type", Token::RParen), 1, 6))
+            parse_type("(int, str,)"),
+            Err(at(expected("type", Token::RParen), 1, 11))
+        );
+        assert_eq!(
+            parse("(,)"),
+            Err(at(expected("expression", Token::Comma), 1, 2))
         );
         assert_eq!(
             parse_program("let (a, 1) = t;"),

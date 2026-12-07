@@ -39,10 +39,15 @@ impl fmt::Display for Witness {
         match self {
             Witness::Any => write!(f, "_"),
             Witness::Case(name, fields) if fields.is_empty() => write!(f, "{name}"),
-            // A tuple, whose case has no name.
             Witness::Case(name, fields) => {
                 let fields: Vec<String> = fields.iter().map(ToString::to_string).collect();
-                write!(f, "{name}({})", fields.join(", "))
+                // A tuple, whose case has no name, keeps the comma of `(x,)`.
+                let comma = if name.is_empty() && fields.len() == 1 {
+                    ","
+                } else {
+                    ""
+                };
+                write!(f, "{name}({}{comma})", fields.join(", "))
             }
         }
     }

@@ -1749,6 +1749,25 @@ mod tests {
     }
 
     #[test]
+    fn one_item_tuples() {
+        assert_eq!(
+            output(
+                r#"let t = (1,);
+                 print(t);
+                 print(t.0);
+                 let (a,) = t;
+                 print(a);
+                 let u: ((str,),) = (("x",),);
+                 print(u);
+                 print((1,) < (2,));
+                 match t { (1,) => print("one"), _ => print("other") }
+                 for (w,) in [("p",)] { print(w); }"#
+            ),
+            "(1,)\n1\n1\n((\"x\",),)\ntrue\none\np\n"
+        );
+    }
+
+    #[test]
     fn mut_patterns() {
         assert_eq!(
             output(

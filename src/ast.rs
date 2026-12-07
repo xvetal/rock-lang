@@ -61,7 +61,7 @@ pub enum ExprKind {
         rest: Vec<(LogicalOp, Pos, Expr)>,
     },
     Array(Vec<Expr>),
-    // `(a, b)`, with at least two items.
+    // `(a, b)`, or `(a,)` with one item.
     Tuple(Vec<Expr>),
     // `&a[i]` or `&mut a[i]`. Only a variable, its fields and elements can be
     // borrowed.
@@ -251,7 +251,7 @@ pub enum PatternKind {
     Str(String),
     // `Shape::Rect(w, _)`, with the qualified name of the variant.
     Variant { name: String, fields: Vec<Pattern> },
-    // `(a, _)`, with at least two items.
+    // `(a, _)`, or `(a,)` with one item.
     Tuple(Vec<Pattern>),
     // `a | b`, which matches what any of the alternatives does.
     Or(Vec<Pattern>),
@@ -337,7 +337,7 @@ pub enum Type {
     // so one mistake is reported once.
     Error,
     Array(Box<Type>),
-    // `(int, str)`, with at least two parts.
+    // `(int, str)`, or `(int,)` with one part.
     Tuple(Vec<Type>),
     Fn { params: Vec<Type>, ret: Box<Type> },
     // A struct or an enum, with its type arguments, as in `Pair<int, str>`.
@@ -361,7 +361,8 @@ impl fmt::Display for Type {
             Type::Array(element) => write!(f, "[{element}]"),
             Type::Tuple(parts) => {
                 let parts: Vec<String> = parts.iter().map(ToString::to_string).collect();
-                write!(f, "({})", parts.join(", "))
+                let comma = if parts.len() == 1 { "," } else { "" };
+                write!(f, "({}{comma})", parts.join(", "))
             }
             Type::Ref {
                 target,

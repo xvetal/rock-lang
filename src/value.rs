@@ -85,6 +85,9 @@ impl fmt::Display for Value {
                     }
                     write_inner(f, item)?;
                 }
+                if items.len() == 1 {
+                    write!(f, ",")?;
+                }
                 write!(f, ")")
             }
             Value::Struct(value) => {

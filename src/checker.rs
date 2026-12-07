@@ -3960,6 +3960,14 @@ mod tests {
             "1:1: match is not exhaustive: (false, false) is not covered"
         );
         assert_eq!(
+            error("match (true,) { (true,) => 1 }"),
+            "1:1: match is not exhaustive: (false,) is not covered"
+        );
+        assert_eq!(
+            error("let t: (int,) = 1; t"),
+            "1:17: expected (int,), found int"
+        );
+        assert_eq!(
             error("let t = (1, 2); t.0 = 5; t"),
             "1:17: cannot assign to immutable variable: t"
         );
