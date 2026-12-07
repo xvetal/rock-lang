@@ -23,6 +23,24 @@ fn enumerate<T>(a: [T]) -> [(int, T)] {
     }
     pairs
 }
+
+fn map<T, U>(a: [T], f: fn(T) -> U) -> [U] {
+    let mut out: [U] = [];
+    for x in a {
+        out.push(f(x));
+    }
+    out
+}
+
+fn filter<T>(a: [T], keep: fn(T) -> bool) -> [T] {
+    let mut out: [T] = [];
+    for x in a {
+        if keep(x) {
+            out.push(x);
+        }
+    }
+    out
+}
 ";
 
 // Runs the prelude in `vm` and gives the environment and the scope that a

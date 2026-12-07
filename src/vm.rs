@@ -1907,6 +1907,21 @@ mod tests {
     }
 
     #[test]
+    fn map_and_filter() {
+        assert_eq!(
+            output(
+                r#"let k = 3;
+                 print(map([1, 2, 3], |x| x * k));
+                 print(filter(["a", "bb", "ccc"], |s| s.len() > 1));
+                 print(map(filter([1, 2, 3, 4], |n| n % 2 == 0), |n| (n, n > 2)));
+                 let empty: [int] = [];
+                 print(map(empty, |x| x));"#
+            ),
+            "[3, 6, 9]\n[\"bb\", \"ccc\"]\n[(2, false), (4, true)]\n[]\n"
+        );
+    }
+
+    #[test]
     fn functions_shadow_print() {
         assert_eq!(output("fn print(x: int) -> int { x } print(1);"), "");
     }
