@@ -1794,6 +1794,29 @@ mod tests {
     }
 
     #[test]
+    fn at_patterns() {
+        assert_eq!(
+            output(
+                r#"fn f(n: int) -> int {
+                     match n { d @ 0..=9 => d * 10, m @ (10..=99 | 1000) => m + 1, _ => 0 }
+                 }
+                 print([f(7), f(42), f(1000), f(500)]);
+                 let o = Option::Some((1, "a"));
+                 match o {
+                     all @ Option::Some((n @ 1, _)) => { print(all); print(n); }
+                     _ => {}
+                 }
+                 if let mut m @ Option::Some(_) = o { m = Option::None; print(m); }
+                 let (t @ (a, b), mut c @ _) = ((1, 2), 3);
+                 c += a + b;
+                 print(t);
+                 print(c);"#
+            ),
+            "[70, 43, 1001, 0]\nSome((1, \"a\"))\n1\nNone\n(1, 2)\n6\n"
+        );
+    }
+
+    #[test]
     fn self_type() {
         assert_eq!(
             output(

@@ -163,11 +163,16 @@ struct Way<'p> {
 fn ways<'p>(pattern: &'p Pattern, path: &[usize], mut ways: Vec<Way<'p>>) -> Vec<Way<'p>> {
     match &pattern.kind {
         PatternKind::Wildcard => ways,
-        PatternKind::Bind { name, .. } => {
+        PatternKind::Bind {
+            name, subpattern, ..
+        } => {
             for way in &mut ways {
                 way.binds.push((path.to_vec(), name, pattern.pos));
             }
-            ways
+            match subpattern {
+                Some(subpattern) => self::ways(subpattern, path, ways),
+                None => ways,
+            }
         }
         PatternKind::Or(alternatives) => (alternatives.iter())
             .flat_map(|alternative| self::ways(alternative, path, ways.clone()))

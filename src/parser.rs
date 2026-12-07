@@ -317,8 +317,14 @@ impl Parser {
     fn tuple_binding(&mut self) -> Result<Pattern, ParseError> {
         let pos = self.peek_pos();
         let kind = match self.advance() {
-            Token::Ident(name) => binding_kind(name),
-            Token::Mut => self.mut_binding()?,
+            Token::Ident(name) => {
+                let kind = binding_kind(name);
+                self.subpattern(kind, |p| p.nested(Self::tuple_binding))?
+            }
+            Token::Mut => {
+                let kind = self.mut_binding()?;
+                self.subpattern(kind, |p| p.nested(Self::tuple_binding))?
+            }
             Token::LParen => {
                 let first = self.nested(Self::tuple_binding)?;
                 return self.tuple(
@@ -1145,8 +1151,14 @@ impl Parser {
             Token::Ident(name) if self.peek() == &Token::ColonColon => {
                 self.variant_pattern(name)?
             }
-            Token::Ident(name) => binding_kind(name),
-            Token::Mut => self.mut_binding()?,
+            Token::Ident(name) => {
+                let kind = binding_kind(name);
+                self.subpattern(kind, |p| p.nested(Self::alternative))?
+            }
+            Token::Mut => {
+                let kind = self.mut_binding()?;
+                self.subpattern(kind, |p| p.nested(Self::alternative))?
+            }
             Token::LParen => {
                 let first = self.pattern()?;
                 return self.tuple(first, Self::pattern, |items| Pattern {
@@ -1181,6 +1193,31 @@ impl Parser {
         })
     }
 
+    // `@ pattern` after a name that `kind` binds, if there is one. `parse`
+    // reads the pattern, which in `x @ 1 | 2` is only `1`, as in Rust.
+    fn subpattern(
+        &mut self,
+        kind: PatternKind,
+        parse: impl FnOnce(&mut Self) -> Result<Pattern, ParseError>,
+    ) -> Result<PatternKind, ParseError> {
+        match kind {
+            PatternKind::Bind {
+                name,
+                mutable,
+                subpattern: None,
+            } if self.peek() == &Token::At => {
+                self.advance();
+                let subpattern = Some(Box::new(parse(self)?));
+                Ok(PatternKind::Bind {
+                    name,
+                    mutable,
+                    subpattern,
+                })
+            }
+            kind => Ok(kind),
+        }
+    }
+
     // The name after `mut` in a pattern, which `_` cannot be.
     fn mut_binding(&mut self) -> Result<PatternKind, ParseError> {
         let pos = self.peek_pos();
@@ -1195,6 +1232,7 @@ impl Parser {
         Ok(PatternKind::Bind {
             name,
             mutable: true,
+            subpattern: None,
         })
     }
 
@@ -1494,6 +1532,7 @@ fn binding_kind(name: String) -> PatternKind {
         PatternKind::Bind {
             name,
             mutable: false,
+            subpattern: None,
         }
     }
 }
@@ -1652,6 +1691,10 @@ mod tests {
                 fields.iter_mut().for_each(strip_pattern)
             }
             PatternKind::Or(alternatives) => alternatives.iter_mut().for_each(strip_pattern),
+            PatternKind::Bind {
+                subpattern: Some(subpattern),
+                ..
+            } => strip_pattern(subpattern),
             _ => {}
         }
     }
@@ -2456,6 +2499,7 @@ mod tests {
             fields: vec![pattern(PatternKind::Bind {
                 name: "r".to_string(),
                 mutable: false,
+                subpattern: None,
             })],
         };
         let ExprKind::Block(then_branch) = block(vec![], Some(var("r"))).kind else {
@@ -2697,6 +2741,7 @@ mod tests {
         let bind = |name: &str| PatternKind::Bind {
             name: name.to_string(),
             mutable: false,
+            subpattern: None,
         };
         let tuple_pattern =
             |items: Vec<PatternKind>| PatternKind::Tuple(items.into_iter().map(pattern).collect());
@@ -2778,6 +2823,7 @@ mod tests {
         let bind = |name: &str, mutable| PatternKind::Bind {
             name: name.to_string(),
             mutable,
+            subpattern: None,
         };
         assert_eq!(
             parse("match x { E::A(mut n) | E::B(n) => n }"),
@@ -2809,6 +2855,58 @@ mod tests {
         assert_eq!(
             parse("for (mut a, _) in x {}"),
             Ok(for_in(FOR_ITEM, var("x"), block(vec![item], None)))
+        );
+    }
+
+    #[test]
+    fn at_patterns() {
+        let at = |name: &str, mutable, subpattern| PatternKind::Bind {
+            name: name.to_string(),
+            mutable,
+            subpattern: Some(Box::new(pattern(subpattern))),
+        };
+        // `|` takes in less than `@` does.
+        assert_eq!(
+            parse("match x { n @ 1 | n @ 2..=3 => n }"),
+            Ok(match_expr(
+                var("x"),
+                vec![(
+                    PatternKind::Or(vec![
+                        pattern(at("n", false, PatternKind::Int(1))),
+                        pattern(at("n", false, PatternKind::Range(2, 3))),
+                    ]),
+                    var("n")
+                )]
+            ))
+        );
+        assert_eq!(
+            parse("match x { mut n @ (1 | 2) => n }"),
+            Ok(match_expr(
+                var("x"),
+                vec![(
+                    at(
+                        "n",
+                        true,
+                        PatternKind::Or(vec![
+                            pattern(PatternKind::Int(1)),
+                            pattern(PatternKind::Int(2))
+                        ])
+                    ),
+                    var("n")
+                )]
+            ))
+        );
+        let pair = PatternKind::Tuple(vec![
+            pattern(PatternKind::Wildcard),
+            pattern(PatternKind::Wildcard),
+        ]);
+        assert_eq!(
+            parse_program("let (t @ (_, _),) = x;").map(|p| p.stmts),
+            Ok(vec![Stmt::LetTuple {
+                pattern: pattern(PatternKind::Tuple(vec![pattern(at("t", false, pair))])),
+                ty: None,
+                value: var("x"),
+            }])
         );
     }
 
@@ -3164,6 +3262,7 @@ mod tests {
         let bind = |name: &str| PatternKind::Bind {
             name: name.to_string(),
             mutable: false,
+            subpattern: None,
         };
         let rect = PatternKind::Variant {
             name: "Shape::Rect".to_string(),
@@ -3226,6 +3325,7 @@ mod tests {
                 PatternKind::Bind {
                     name: "h".to_string(),
                     mutable: false,
+                    subpattern: None,
                 },
             ],
         );
@@ -3238,6 +3338,7 @@ mod tests {
                     PatternKind::Bind {
                         name: "m".to_string(),
                         mutable: false,
+                        subpattern: None,
                     },
                     int(2),
                 ),
@@ -4773,6 +4874,14 @@ mod tests {
     fn match_errors() {
         // Recovery skips to the next statement, so it also reports the `}`
         // that closes `match`.
+        assert_eq!(
+            errors("match x { _ @ 1 => 1 }")[0],
+            "1:13: expected '=>', found '@'"
+        );
+        assert_eq!(
+            errors("match x { n @ => 1 }")[0],
+            "1:15: expected pattern, found '=>'"
+        );
         assert_eq!(
             errors("match x { 1 + 1 => 2 }")[0],
             "1:13: expected '=>', found '+'"

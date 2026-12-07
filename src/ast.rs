@@ -240,9 +240,14 @@ pub struct Pattern {
 pub enum PatternKind {
     // `_`, which matches anything.
     Wildcard,
-    // A name, which matches anything and holds the value in a variable,
-    // which `mut` lets the program change.
-    Bind { name: String, mutable: bool },
+    // A name, which holds the value in a variable that `mut` lets the
+    // program change. It matches anything, or with `name @ pattern` what
+    // the pattern does.
+    Bind {
+        name: String,
+        mutable: bool,
+        subpattern: Option<Box<Pattern>>,
+    },
     Int(i64),
     // `a..=b`, `a..b`, `a..`, `..=b` or `..b`, by the least and the greatest
     // of the ints that it matches.
@@ -250,7 +255,10 @@ pub enum PatternKind {
     Bool(bool),
     Str(String),
     // `Shape::Rect(w, _)`, with the qualified name of the variant.
-    Variant { name: String, fields: Vec<Pattern> },
+    Variant {
+        name: String,
+        fields: Vec<Pattern>,
+    },
     // `(a, _)`, or `(a,)` with one item.
     Tuple(Vec<Pattern>),
     // `a | b`, which matches what any of the alternatives does.

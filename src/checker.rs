@@ -1546,9 +1546,12 @@ impl<'a> Checker<'a> {
         let pos = pattern.pos;
         let found = match &pattern.kind {
             PatternKind::Wildcard => return Pat::Any,
-            PatternKind::Bind { .. } => {
+            PatternKind::Bind { subpattern, .. } => {
                 self.bind(pattern, ty.clone());
-                return Pat::Any;
+                return match subpattern {
+                    Some(subpattern) => self.pattern(subpattern, ty),
+                    None => Pat::Any,
+                };
             }
             PatternKind::Variant { name, fields } => {
                 return self.variant_pattern(name, fields, ty, pos);
@@ -1683,7 +1686,7 @@ impl<'a> Checker<'a> {
     }
 
     fn bind(&mut self, pattern: &Pattern, ty: Type) {
-        if let PatternKind::Bind { name, mutable } = &pattern.kind {
+        if let PatternKind::Bind { name, mutable, .. } = &pattern.kind {
             self.locals
                 .push(Local::new(name, ty, *mutable, pattern.pos));
         }
@@ -3618,6 +3621,18 @@ mod tests {
     #[test]
     fn match_errors() {
         let e = "enum E { A, B(int), C } ";
+        assert_eq!(
+            error("match true { b @ true => b }"),
+            "1:1: match is not exhaustive: false is not covered"
+        );
+        assert_eq!(
+            error("match 1 { n @ 1 | 2 => n, _ => 0 }"),
+            "1:19: n is not bound in every alternative"
+        );
+        assert_eq!(
+            error("match 1 { n @ true => 1, _ => 0 }"),
+            "1:15: expected int, found bool"
+        );
         assert_eq!(
             error(&format!("{e}match E::A {{ E::A => 1 }}")),
             "1:25: match is not exhaustive: E::B(_), E::C are not covered"

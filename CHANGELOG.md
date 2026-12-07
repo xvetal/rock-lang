@@ -12,6 +12,7 @@
 - `mut` before a name in a pattern makes its variable mutable, as in `let (mut a, b) = t;`, `for (i, mut x) in enumerate(a)` and `Option::Some(mut n) => ...`. The variable holds a copy, so changing it does not change the value that was matched, and every alternative of `|` must bind a name with or without `mut` alike
 - A comma may follow the last item of any list: arguments, arrays, tuples, parameters, type parameters and arguments, struct fields and literals, enum variants and patterns, as in `[1, 2,]` and `struct S { x: int, }`
 - `Self` inside an `impl` block names its type, in types, calls, struct literals and patterns, as in `fn new(x: T) -> Self { Self { x: x } }` and `Self::Empty => 0`
+- `name @ pattern` binds the value that the pattern matches, as in `d @ 0..=9 => d`, `c @ Shape::Circle(_) => c` and `let (t @ (a, b), c) = x;`. `|` takes in less than `@`, so `x @ (1 | 2)` needs the parentheses
 
 ## [0.19.0] - 2026-12-07
 
