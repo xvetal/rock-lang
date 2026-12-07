@@ -14,8 +14,15 @@ pub enum Value {
     Enum(Rc<Enum>),
     Unit,
     Function(Rc<Function>),
+    Closure(Rc<Closure>),
     // Only a parameter holds one, so it never outlives its place.
     Ref(Rc<Place>),
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Closure {
+    pub function: Rc<Function>,
+    pub captures: Vec<Value>,
 }
 
 // A local, followed by fields and elements inside it.
@@ -120,6 +127,7 @@ impl fmt::Display for Value {
             }
             Value::Unit => write!(f, "()"),
             Value::Function(function) => write!(f, "<fn {}>", function.name),
+            Value::Closure(_) => write!(f, "<closure>"),
             Value::Ref(_) => write!(f, "<ref>"),
         }
     }

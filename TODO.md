@@ -21,6 +21,10 @@
 - [ ] Other patterns that match any value in `let` and `for`, such as the variant of an enum that has only one
 - [ ] Variants with named fields, such as `Rect { w: int, h: int }`
 
+## Closures
+- [ ] Parameter types taken from where the closure goes, as in `map(a, |x| x * 2)`
+- [ ] A closure that changes its own copies of the variables it captures, as a counter does
+
 ## Generics
 - [ ] Passing a generic function as a value, as in `map(a, Option::Some)`, with its type arguments taken from where it goes
 

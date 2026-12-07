@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::fmt;
 
 use crate::ast::{
-    Access, Arm, BinaryOp, Block, Bound, Expr, ExprKind, FnDecl, Iterable, Pattern, PatternKind,
-    Program, Stmt, Type, UnaryOp, qualified_name,
+    Access, Arm, BinaryOp, Block, Bound, Expr, ExprKind, FnDecl, Iterable, Param, Pattern,
+    PatternKind, Program, Stmt, Type, UnaryOp, qualified_name,
 };
 use crate::coverage::{Cases, Pat, Search, Witness};
 use crate::lexer::Pos;
@@ -26,6 +26,8 @@ pub enum CheckErrorKind {
     UndefinedVariable(String),
     UndefinedFunction(String),
     AssignToImmutable(String),
+    ChangeCaptured(String),
+    CaptureRef(String),
     DuplicateFunction(String),
     Mismatch {
         expected: Type,
@@ -129,6 +131,16 @@ impl fmt::Display for CheckErrorKind {
             CheckErrorKind::UndefinedFunction(name) => write!(f, "undefined function: {name}"),
             CheckErrorKind::AssignToImmutable(name) => {
                 write!(f, "cannot assign to immutable variable: {name}")
+            }
+            CheckErrorKind::ChangeCaptured(name) => write!(
+                f,
+                "cannot change {name} in a closure, which has a copy of it"
+            ),
+            CheckErrorKind::CaptureRef(name) => {
+                write!(
+                    f,
+                    "a closure cannot capture {name}, which holds a reference"
+                )
             }
             CheckErrorKind::DuplicateFunction(name) => write!(f, "duplicate function: {name}"),
             CheckErrorKind::Mismatch { expected, found } => {
@@ -420,6 +432,8 @@ struct Local {
     mutable: bool,
     assigned: bool,
     used: bool,
+    // Whether this is the copy that a closure has of a variable around it.
+    captured: bool,
     pos: Pos,
     // The places that a reference made by `let r = &a` leads to: `a`, and
     // what `a` leads to if it is such a reference too.
@@ -437,6 +451,7 @@ impl Local {
             mutable,
             assigned: false,
             used: false,
+            captured: false,
             pos,
             loans: Vec::new(),
             until: None,
@@ -464,6 +479,9 @@ pub struct Resolved {
     // The place of the field in its struct.
     pub fields: HashMap<Pos, usize>,
     pub methods: HashMap<Pos, Method>,
+    // The variables that each closure captures, in the order of its first
+    // locals.
+    pub closures: HashMap<Pos, Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1002,6 +1020,9 @@ struct Checker<'a> {
     types: &'a [TypeInfo],
     locals: Vec<Local>,
     ret: Type,
+    // Whether `ret` comes from the values, as in a closure without its
+    // return type declared.
+    infer_ret: bool,
     diverges: bool,
     errors: Vec<CheckError>,
     warnings: Vec<Warning>,
@@ -1022,6 +1043,7 @@ impl<'a> Checker<'a> {
             types,
             locals,
             ret,
+            infer_ret: false,
             diverges: false,
             errors: Vec::new(),
             warnings: Vec::new(),
@@ -1069,10 +1091,73 @@ impl<'a> Checker<'a> {
         let ty = body.block(&decl.body);
         body.expect(&ret, &ty, block_value_pos(&decl.body, decl.pos));
         body.end_scope(0);
+        self.absorb(body);
+    }
+
+    // What checking a body of its own found.
+    fn absorb(&mut self, body: Checker) {
         self.errors.extend(body.errors);
         self.warnings.extend(body.warnings);
         self.resolved.fields.extend(body.resolved.fields);
         self.resolved.methods.extend(body.resolved.methods);
+        self.resolved.closures.extend(body.resolved.closures);
+    }
+
+    // The body of a closure sees the variables around it, each through a
+    // copy made with the closure, so it cannot change them. Those it uses
+    // are captured, as long as they do not hold a reference that the
+    // closure could outlive.
+    fn closure(&mut self, params: &[Param], ret: Option<&Type>, body: &Expr, pos: Pos) -> Type {
+        let outer = self.locals.len();
+        let mut locals: Vec<Local> = (self.locals.iter())
+            .map(|local| Local {
+                used: false,
+                captured: true,
+                ..local.clone()
+            })
+            .collect();
+        let params: Vec<Type> = (params.iter())
+            .map(|p| {
+                let ty = resolve(&p.ty, self.types);
+                locals.push(Local::new(&p.name, ty.clone(), p.mutable, p.pos));
+                ty
+            })
+            .collect();
+        let declared = ret.map(|ty| resolve(ty, self.types));
+        let first = declared.clone().unwrap_or(Type::Never);
+        let mut inner = Checker::new(self.functions, self.methods, self.types, locals, first);
+        inner.infer_ret = declared.is_none();
+        let found = inner.expr(body);
+        let ret = match declared {
+            Some(ret) => {
+                inner.expect(&ret, &found, value_pos(body));
+                ret
+            }
+            None => {
+                let returned = inner.ret.clone();
+                inner.join(returned, found, value_pos(body))
+            }
+        };
+        inner.end_scope(outer);
+        let mut captures = Vec::new();
+        for (local, copy) in self.locals.iter_mut().zip(&inner.locals) {
+            if copy.used {
+                local.used = true;
+                captures.push((local.name.clone(), local.ty.clone()));
+            }
+        }
+        self.absorb(inner);
+        for (name, ty) in &captures {
+            if let Type::Ref { .. } = ty {
+                self.error(CheckErrorKind::CaptureRef(name.clone()), pos);
+            }
+        }
+        let names = captures.into_iter().map(|(name, _)| name).collect();
+        self.resolved.closures.insert(pos, names);
+        Type::Fn {
+            params,
+            ret: Box::new(ret),
+        }
     }
 
     // `expr` is the value of the block that `stmts` start, and `outer` the
@@ -1431,13 +1516,20 @@ impl<'a> Checker<'a> {
                 self.diverges = diverges;
                 Type::Unit
             }
+            ExprKind::Closure { params, ret, body } => {
+                self.closure(params, ret.as_ref(), body, pos)
+            }
             ExprKind::Return(value) => {
                 let (found, pos) = match value {
                     Some(value) => (self.expr(value), value_pos(value)),
                     None => (Type::Unit, pos),
                 };
                 let ret = self.ret.clone();
-                self.expect(&ret, &found, pos);
+                if self.infer_ret {
+                    self.ret = self.join(ret, found, pos);
+                } else {
+                    self.expect(&ret, &found, pos);
+                }
                 self.diverges = true;
                 Type::Never
             }
@@ -2246,6 +2338,10 @@ impl<'a> Checker<'a> {
     // change.
     fn assign(&mut self, name: &str, pos: Pos, immutable: fn(String) -> CheckErrorKind) -> Type {
         match self.local(name) {
+            Some(local) if local.captured => {
+                local.used = true;
+                self.error(CheckErrorKind::ChangeCaptured(name.to_string()), pos)
+            }
             Some(local) => {
                 local.assigned = true;
                 let is_ref = matches!(local.ty, Type::Ref { .. });
@@ -4037,6 +4133,59 @@ mod tests {
         assert_eq!(
             error("fn f(t: (fn(int) -> int, int)) -> bool { t == t }"),
             "1:44: cannot compare values of type (fn(int) -> int, int)"
+        );
+    }
+
+    #[test]
+    fn closures() {
+        // A variable that only a closure uses is used, and a parameter that
+        // the body does not use is not.
+        assert_eq!(
+            warnings("let k = 1; let f = |x: int, y: int| x + k; f(1, 2)"),
+            ["1:29: unused variable: y"]
+        );
+        assert_eq!(
+            warnings(
+                "fn twice<T>(f: fn(T) -> T) -> fn(T) -> T { |x: T| f(f(x)) }
+                 let g: fn(int) -> int = twice(|n: int| n * 3);
+                 let sign = |n: int| { if n < 0 { return \"-\"; } \"+\" };
+                 let unit = || { return; };
+                 unit();
+                 g(sign(1).len()) == 3"
+            ),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn closure_errors() {
+        assert_eq!(
+            error("let mut n = 0; let f = || { n += 1; }; f()"),
+            "1:29: cannot change n in a closure, which has a copy of it"
+        );
+        assert_eq!(
+            error("let a = [1]; let f = || a.push(2); f()"),
+            "1:25: cannot change a in a closure, which has a copy of it"
+        );
+        assert_eq!(
+            error("fn f(r: &mut int) -> int { let g = || *r; g() }"),
+            "1:36: a closure cannot capture r, which holds a reference"
+        );
+        assert_eq!(
+            error("let f = || Option::None; f()"),
+            "1:9: type annotations needed for fn() -> Option<_>"
+        );
+        assert_eq!(
+            error("let f = |x: int| -> int { \"s\" }; f(1)"),
+            "1:27: expected int, found str"
+        );
+        assert_eq!(
+            error("let f = |b: bool| { if b { return 1; } \"s\" }; f(true)"),
+            "1:40: expected int, found str"
+        );
+        assert_eq!(
+            error("let f = |x: int| x; f(\"s\")"),
+            "1:23: expected int, found str"
         );
     }
 }

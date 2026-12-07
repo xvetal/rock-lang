@@ -953,6 +953,11 @@ impl Parser {
             Token::While => self.while_expr(pos),
             Token::For => self.for_expr(pos),
             Token::Match => self.match_expr(pos),
+            Token::Pipe => {
+                let params = self.list(Token::Pipe, Self::param)?;
+                self.closure(params, pos)
+            }
+            Token::OrOr => self.closure(Vec::new(), pos),
             Token::Return if self.in_fn => self.return_expr(pos),
             Token::Return => Err(ParseErrorKind::ReturnOutsideFn.at(pos)),
             Token::SelfValue if self.in_method => Ok(ExprKind::Var("self".to_string()).at(pos)),
@@ -1345,6 +1350,32 @@ impl Parser {
         body
     }
 
+    // The body of a closure is a function of its own, so `return` leaves the
+    // closure, and `break` cannot leave a loop around it.
+    fn closure(&mut self, params: Vec<Param>, pos: Pos) -> Result<Expr, ParseError> {
+        let ret = if self.peek() == &Token::Arrow {
+            self.advance();
+            Some(self.ty()?)
+        } else {
+            None
+        };
+        let (in_fn, in_loop) = (self.in_fn, self.in_loop);
+        self.in_fn = true;
+        self.in_loop = false;
+        let body = self.nested(|p| match ret {
+            Some(_) => {
+                let pos = p.peek_pos();
+                p.expect(Token::LBrace, "'{'")?;
+                Ok(ExprKind::Block(p.block()?).at(pos))
+            }
+            None => p.expr(),
+        });
+        self.in_fn = in_fn;
+        self.in_loop = in_loop;
+        let body = Box::new(body?);
+        Ok(ExprKind::Closure { params, ret, body }.at(pos))
+    }
+
     fn return_expr(&mut self, pos: Pos) -> Result<Expr, ParseError> {
         let value = match self.peek() {
             Token::Semicolon | Token::RBrace | Token::Eof => None,
@@ -1380,6 +1411,7 @@ impl Parser {
                         Token::RBracket => "',' or ']'",
                         Token::RBrace => "',' or '}'",
                         Token::Gt => "',' or '>'",
+                        Token::Pipe => "',' or '|'",
                         _ => "',' or ')'",
                     };
                     return Err(ParseErrorKind::Expected { what, found: other }.at(pos));
@@ -1639,6 +1671,10 @@ mod tests {
             }
             | ExprKind::Deref(operand)
             | ExprKind::Return(Some(operand)) => strip(operand),
+            ExprKind::Closure { params, body, .. } => {
+                params.iter_mut().for_each(|p| p.pos = NO_POS);
+                strip(body);
+            }
             ExprKind::Block(block) => strip_block(block),
             ExprKind::If {
                 cond,
@@ -2464,6 +2500,57 @@ mod tests {
         );
         // A call is located at the name of the function, or else at `(`.
         assert_eq!(parse_located("f(1)(2)").pos, Pos { line: 1, col: 5 });
+    }
+
+    #[test]
+    fn closures() {
+        let param = |name: &str, mutable, ty| Param {
+            name: name.to_string(),
+            mutable,
+            ty,
+            pos: NO_POS,
+        };
+        let closure = |params, ret, body| {
+            ExprKind::Closure {
+                params,
+                ret,
+                body: Box::new(body),
+            }
+            .at(NO_POS)
+        };
+        // The body takes in as much as it can.
+        assert_eq!(
+            parse("|x: int, mut y: str,| x + 1"),
+            Ok(closure(
+                vec![param("x", false, Type::Int), param("y", true, Type::Str)],
+                None,
+                bin(Add, var("x"), int(1))
+            ))
+        );
+        assert_eq!(
+            parse("f(|x: int| x, || -> int { 1 })"),
+            Ok(call(
+                "f",
+                vec![
+                    closure(vec![param("x", false, Type::Int)], None, var("x")),
+                    closure(vec![], Some(Type::Int), block(vec![], Some(int(1))))
+                ]
+            ))
+        );
+        assert_eq!(
+            parse("while c { || { return; }; }"),
+            Ok(while_expr(
+                var("c"),
+                block(
+                    vec![Stmt::Expr(closure(
+                        vec![],
+                        None,
+                        block(vec![Stmt::Expr(ret(None))], None)
+                    ))],
+                    None
+                )
+            ))
+        );
     }
 
     #[test]
@@ -5059,6 +5146,23 @@ mod tests {
         assert_eq!(
             parse("for (a, b in x {}"),
             Err(at(expected("',' or ')'", Token::In), 1, 11))
+        );
+    }
+
+    #[test]
+    fn closure_errors() {
+        assert_eq!(errors("|x| x")[0], "1:3: expected ':', found '|'");
+        assert_eq!(
+            errors("|x: int x")[0],
+            "1:9: expected ',' or '|', found 'x'"
+        );
+        assert_eq!(
+            errors("|x: int| -> int x")[0],
+            "1:17: expected '{', found 'x'"
+        );
+        assert_eq!(
+            errors("while c { || { break; }; }")[0],
+            "1:16: 'break' outside of a loop"
         );
     }
 }

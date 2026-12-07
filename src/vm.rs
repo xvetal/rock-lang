@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use crate::chunk::{Bytecode, Function, Op, Step, indexes};
 use crate::runtime::{MAX_CALL_DEPTH, RuntimeError, RuntimeErrorKind, binary, slice, unary};
-use crate::value::{Enum, Key, Place, Struct, Value};
+use crate::value::{Closure, Enum, Key, Place, Struct, Value};
 
 pub struct Vm<W: Write> {
     out: W,
@@ -91,16 +91,27 @@ impl<W: Write> Vm<W> {
                     let function = Rc::clone(&self.functions[index]);
                     self.stack.push(Value::Function(function));
                 }
+                Op::Closure { function, captures } => {
+                    let captures = self.stack.split_off(self.stack.len() - captures);
+                    let closure = Closure { function, captures };
+                    self.stack.push(Value::Closure(Rc::new(closure)));
+                }
                 Op::Call(argc) => {
                     let args = self.stack.len() - argc;
-                    let Value::Function(function) = &self.stack[args - 1] else {
-                        panic!("the checker only lets functions be called");
+                    let (function, captures) = match &self.stack[args - 1] {
+                        Value::Function(function) => (Rc::clone(function), None),
+                        Value::Closure(closure) => {
+                            (Rc::clone(&closure.function), Some(Rc::clone(closure)))
+                        }
+                        _ => panic!("the checker only lets functions be called"),
                     };
-                    let function = Rc::clone(function);
                     if self.frames.len() == MAX_CALL_DEPTH {
                         return Err(at(RuntimeErrorKind::StackOverflow));
                     }
                     let locals = self.locals.len();
+                    if let Some(closure) = captures {
+                        self.locals.extend(closure.captures.iter().cloned());
+                    }
                     self.locals.extend(self.stack.drain(args..));
                     self.pop();
                     let callee = Frame {
@@ -1862,6 +1873,36 @@ mod tests {
                  print((if false { inc } else { double })(4));"#
             ),
             "11\n11\n2\n4\n4\n8\n"
+        );
+    }
+
+    #[test]
+    fn closures() {
+        assert_eq!(
+            output(
+                r#"fn map(a: [int], f: fn(int) -> int) -> [int] {
+                     let mut out: [int] = [];
+                     for x in a { out.push(f(x)); }
+                     out
+                 }
+                 fn adder(n: int) -> fn(int) -> int { |x: int| x + n }
+                 let k = 10;
+                 print(map([1, 2, 3], |x: int| x * k));
+                 let fs = [adder(1), |x: int| x * x];
+                 print(fs[1](fs[0](2)));
+                 let sign = |n: int| -> str {
+                     if n < 0 { return "minus"; }
+                     if n == 0 { "zero" } else { "plus" }
+                 };
+                 print([sign(-3), sign(0), sign(7)]);
+                 let mut total = 0;
+                 let get = || total;
+                 total += 5;
+                 print([get(), total]);
+                 print((|a: int| |b: int| a * 100 + b)(1)(2));
+                 print(get);"#
+            ),
+            "[10, 20, 30]\n9\n[\"minus\", \"zero\", \"plus\"]\n[0, 5]\n102\n<closure>\n"
         );
     }
 

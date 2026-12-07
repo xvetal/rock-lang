@@ -66,6 +66,13 @@ pub enum ExprKind {
     Array(Vec<Expr>),
     // `(a, b)`, or `(a,)` with one item.
     Tuple(Vec<Expr>),
+    // `|x: int| x + n`, or `|x: int| -> int { x + n }` with the type of its
+    // value declared, in which case the body is a block.
+    Closure {
+        params: Vec<Param>,
+        ret: Option<Type>,
+        body: Box<Expr>,
+    },
     // `&a[i]` or `&mut a[i]`. Only a variable, its fields and elements can be
     // borrowed.
     Ref {
@@ -167,7 +174,8 @@ impl Expr {
                 target: operand, ..
             }
             | ExprKind::Deref(operand)
-            | ExprKind::Return(Some(operand)) => operand.mentions(name),
+            | ExprKind::Return(Some(operand))
+            | ExprKind::Closure { body: operand, .. } => operand.mentions(name),
             ExprKind::Array(items) | ExprKind::Tuple(items) => any(items),
             ExprKind::Struct { fields, .. } => fields.iter().any(|(_, _, e)| e.mentions(name)),
             ExprKind::Access { target, path } => {

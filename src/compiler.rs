@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use crate::ast::{
-    Access, Arm, BinaryOp, Block, Expr, ExprKind, FnDecl, Iterable, LogicalOp, Pattern,
+    Access, Arm, BinaryOp, Block, Expr, ExprKind, FnDecl, Iterable, LogicalOp, Param, Pattern,
     PatternKind, Program, Stmt, Type, qualified_name,
 };
 use crate::checker::{Method, Resolved};
@@ -469,6 +469,7 @@ impl<'a> Compiler<'a> {
                 let start = self.innermost_loop().start;
                 self.chunk.emit(Op::Jump(start), pos);
             }
+            ExprKind::Closure { params, body, .. } => self.closure(params, body, pos),
             ExprKind::Return(value) => {
                 match value {
                     Some(value) => self.expr(value),
@@ -595,6 +596,32 @@ impl<'a> Compiler<'a> {
         }
         self.chunk.emit(Op::DropLocals(1), pos);
         self.locals.pop();
+    }
+
+    // The captured variables go first among the locals of the closure,
+    // followed by its parameters.
+    fn closure(&mut self, params: &[Param], body: &Expr, pos: Pos) {
+        let captures = &self.resolved.closures[&pos];
+        for name in captures {
+            let op = self.lookup(name).expect(RESOLVED);
+            self.chunk.emit(op, pos);
+        }
+        let mut locals = captures.clone();
+        locals.extend(params.iter().map(|p| p.name.clone()));
+        let (functions, structs, enums) = (self.functions, self.structs, self.enums);
+        let mut compiler = Compiler::new(functions, structs, enums, self.resolved, locals);
+        compiler.refs = (0..params.len())
+            .filter(|&i| matches!(params[i].ty, Type::Ref { .. }))
+            .map(|i| captures.len() + i)
+            .collect();
+        compiler.expr(body);
+        compiler.chunk.emit(Op::Return, pos);
+        let function = Rc::new(Function {
+            name: "closure".to_string(),
+            chunk: compiler.chunk,
+        });
+        let captures = captures.len();
+        self.chunk.emit(Op::Closure { function, captures }, pos);
     }
 
     // Tries the ways to match `pattern` in turn on the value in `slot` and

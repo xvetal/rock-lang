@@ -29,3 +29,14 @@ print(words);
 for (i, word) in enumerate(words) {
     print(word + " is word " + ["one", "two"][i]);
 }
+
+// A closure sees the variables around it: here `step`.
+fn map(xs: [int], f: fn(int) -> int) -> [int] {
+    let mut out: [int] = [];
+    for x in xs {
+        out.push(f(x));
+    }
+    out
+}
+let step = 10;
+print(map(squares, |x: int| x + step));

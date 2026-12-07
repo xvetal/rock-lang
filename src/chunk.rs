@@ -21,6 +21,12 @@ pub enum Op {
     Jump(usize),
     JumpIfFalse(usize),
     Function(usize),
+    // Takes the values of the variables that the closure captures, which
+    // become the first locals of each of its calls.
+    Closure {
+        function: Rc<Function>,
+        captures: usize,
+    },
     Call(usize),
     Return,
     Print,
