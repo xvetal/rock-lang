@@ -87,6 +87,7 @@ pub enum CheckErrorKind {
     // The values that no arm matches, or none if only `_` could show them.
     NotExhaustive(Vec<String>),
     NotInEveryAlternative(String),
+    MutInSomeAlternatives(String),
     NoMethods(Type),
     RefAsValue,
     RefForTypeParam,
@@ -209,6 +210,9 @@ impl fmt::Display for CheckErrorKind {
             },
             CheckErrorKind::NotInEveryAlternative(name) => {
                 write!(f, "{name} is not bound in every alternative")
+            }
+            CheckErrorKind::MutInSomeAlternatives(name) => {
+                write!(f, "{name} is mut in only some alternatives")
             }
             CheckErrorKind::NoMethods(ty) => write!(f, "{ty} has no methods"),
             CheckErrorKind::RefForTypeParam => {
@@ -1542,7 +1546,7 @@ impl<'a> Checker<'a> {
         let pos = pattern.pos;
         let found = match &pattern.kind {
             PatternKind::Wildcard => return Pat::Any,
-            PatternKind::Bind(_) => {
+            PatternKind::Bind { .. } => {
                 self.bind(pattern, ty.clone());
                 return Pat::Any;
             }
@@ -1652,11 +1656,15 @@ impl<'a> Checker<'a> {
         for alternative in others {
             pats.push((self.pattern(alternative, ty), alternative.pos));
             let bound = self.locals.split_off(end);
-            let declared: Vec<(String, Type)> = (self.locals[start..].iter())
-                .map(|local| (local.name.clone(), local.ty.clone()))
+            let declared: Vec<(String, Type, bool)> = (self.locals[start..].iter())
+                .map(|local| (local.name.clone(), local.ty.clone(), local.mutable))
                 .collect();
-            for (name, ty) in &declared {
+            for (name, ty, mutable) in &declared {
                 match bound.iter().find(|local| &local.name == name) {
+                    Some(local) if local.mutable != *mutable => {
+                        let kind = CheckErrorKind::MutInSomeAlternatives(name.clone());
+                        self.error(kind, local.pos);
+                    }
                     Some(local) => self.expect(ty, &local.ty, local.pos),
                     None => {
                         let kind = CheckErrorKind::NotInEveryAlternative(name.clone());
@@ -1665,7 +1673,7 @@ impl<'a> Checker<'a> {
                 }
             }
             for local in &bound {
-                if !declared.iter().any(|(name, _)| name == &local.name) {
+                if !declared.iter().any(|(name, _, _)| name == &local.name) {
                     let kind = CheckErrorKind::NotInEveryAlternative(local.name.clone());
                     self.error(kind, first.pos);
                 }
@@ -1675,8 +1683,9 @@ impl<'a> Checker<'a> {
     }
 
     fn bind(&mut self, pattern: &Pattern, ty: Type) {
-        if let PatternKind::Bind(name) = &pattern.kind {
-            self.locals.push(Local::new(name, ty, false, pattern.pos));
+        if let PatternKind::Bind { name, mutable } = &pattern.kind {
+            self.locals
+                .push(Local::new(name, ty, *mutable, pattern.pos));
         }
     }
 
@@ -3707,6 +3716,10 @@ mod tests {
             "1:58: expected int, found str"
         );
         assert_eq!(
+            errors("match (1, 2) { (mut a, 1) | (a, 2) => a, _ => 0 }")[0],
+            "1:30: a is mut in only some alternatives"
+        );
+        assert_eq!(
             error("enum E { A(int) } match E::A(1) { E::A(\"a\" | 1) => 1, _ => 2 }"),
             "1:40: expected int, found str"
         );
@@ -3949,6 +3962,10 @@ mod tests {
         assert_eq!(
             error("let t = (1, 2); t.0 = 5; t"),
             "1:17: cannot assign to immutable variable: t"
+        );
+        assert_eq!(
+            errors("let (a, mut b) = (1, 2); a = b; b = a;")[0],
+            "1:26: cannot assign to immutable variable: a"
         );
         assert_eq!(error("struct S { t: (S, int) }"), "1:8: recursive type: S");
         assert_eq!(

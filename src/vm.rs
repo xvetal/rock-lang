@@ -1749,6 +1749,32 @@ mod tests {
     }
 
     #[test]
+    fn mut_patterns() {
+        assert_eq!(
+            output(
+                r#"let (mut a, b) = (1, 2);
+                 a += b;
+                 print(a);
+                 for (i, mut w) in enumerate(["x", "y"]) {
+                     w += "!";
+                     print(w);
+                 }
+                 match Option::Some(5) {
+                     Option::Some(mut n) => {
+                         n *= 2;
+                         print(n);
+                     }
+                     Option::None => {}
+                 }
+                 let o = Option::Some(1);
+                 if let Option::Some(mut n) = o { n += 1; print(n); }
+                 print(o);"#
+            ),
+            "3\nx!\ny!\n10\n2\nSome(1)\n"
+        );
+    }
+
+    #[test]
     fn functions_shadow_print() {
         assert_eq!(output("fn print(x: int) -> int { x } print(1);"), "");
     }

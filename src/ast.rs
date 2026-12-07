@@ -240,8 +240,9 @@ pub struct Pattern {
 pub enum PatternKind {
     // `_`, which matches anything.
     Wildcard,
-    // A name, which matches anything and holds the value in a variable.
-    Bind(String),
+    // A name, which matches anything and holds the value in a variable,
+    // which `mut` lets the program change.
+    Bind { name: String, mutable: bool },
     Int(i64),
     // `a..=b`, `a..b`, `a..`, `..=b` or `..b`, by the least and the greatest
     // of the ints that it matches.

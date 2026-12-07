@@ -163,7 +163,7 @@ struct Way<'p> {
 fn ways<'p>(pattern: &'p Pattern, path: &[usize], mut ways: Vec<Way<'p>>) -> Vec<Way<'p>> {
     match &pattern.kind {
         PatternKind::Wildcard => ways,
-        PatternKind::Bind(name) => {
+        PatternKind::Bind { name, .. } => {
             for way in &mut ways {
                 way.binds.push((path.to_vec(), name, pattern.pos));
             }

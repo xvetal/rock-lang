@@ -313,6 +313,7 @@ impl Parser {
         let pos = self.peek_pos();
         let kind = match self.advance() {
             Token::Ident(name) => binding_kind(name),
+            Token::Mut => self.mut_binding()?,
             Token::LParen => {
                 let first = self.nested(Self::tuple_binding)?;
                 let items = self.tuple_items(first, |p| p.nested(Self::tuple_binding))?;
@@ -323,7 +324,7 @@ impl Parser {
             }
             other => {
                 return Err(ParseErrorKind::Expected {
-                    what: "name, '_' or '('",
+                    what: "name, '_', 'mut' or '('",
                     found: other,
                 }
                 .at(pos));
@@ -1151,6 +1152,7 @@ impl Parser {
                 }
             }
             Token::Ident(name) => binding_kind(name),
+            Token::Mut => self.mut_binding()?,
             Token::LParen => {
                 let first = self.pattern()?;
                 let items = self.tuple_items(first, Self::pattern)?;
@@ -1168,6 +1170,23 @@ impl Parser {
             }
         };
         Ok(Pattern { kind, pos })
+    }
+
+    // The name after `mut` in a pattern, which `_` cannot be.
+    fn mut_binding(&mut self) -> Result<PatternKind, ParseError> {
+        let pos = self.peek_pos();
+        let name = self.ident("variable name after 'mut'")?;
+        if name == "_" {
+            return Err(ParseErrorKind::Expected {
+                what: "variable name after 'mut'",
+                found: Token::Ident(name),
+            }
+            .at(pos));
+        }
+        Ok(PatternKind::Bind {
+            name,
+            mutable: true,
+        })
     }
 
     // An int, or a range of them: `a..=b`, `a..b`, `a..`, `..=b` or `..b`.
@@ -1425,7 +1444,10 @@ fn binding_kind(name: String) -> PatternKind {
     if name == "_" {
         PatternKind::Wildcard
     } else {
-        PatternKind::Bind(name)
+        PatternKind::Bind {
+            name,
+            mutable: false,
+        }
     }
 }
 
@@ -2384,7 +2406,10 @@ mod tests {
     fn if_let() {
         let circle = PatternKind::Variant {
             name: "S::C".to_string(),
-            fields: vec![pattern(PatternKind::Bind("r".to_string()))],
+            fields: vec![pattern(PatternKind::Bind {
+                name: "r".to_string(),
+                mutable: false,
+            })],
         };
         let ExprKind::Block(then_branch) = block(vec![], Some(var("r"))).kind else {
             unreachable!();
@@ -2622,7 +2647,10 @@ mod tests {
     #[test]
     fn tuples() {
         let tuple = |items| ExprKind::Tuple(items).at(NO_POS);
-        let bind = |name: &str| PatternKind::Bind(name.to_string());
+        let bind = |name: &str| PatternKind::Bind {
+            name: name.to_string(),
+            mutable: false,
+        };
         let tuple_pattern =
             |items: Vec<PatternKind>| PatternKind::Tuple(items.into_iter().map(pattern).collect());
         assert_eq!(
@@ -2686,6 +2714,45 @@ mod tests {
                 var("x"),
                 block(vec![item, Stmt::Expr(var("a"))], None)
             ))
+        );
+    }
+
+    #[test]
+    fn mut_patterns() {
+        let bind = |name: &str, mutable| PatternKind::Bind {
+            name: name.to_string(),
+            mutable,
+        };
+        assert_eq!(
+            parse("match x { E::A(mut n) | E::B(n) => n }"),
+            Ok(match_expr(
+                var("x"),
+                vec![(
+                    PatternKind::Or(vec![
+                        pattern(PatternKind::Variant {
+                            name: "E::A".to_string(),
+                            fields: vec![pattern(bind("n", true))],
+                        }),
+                        pattern(PatternKind::Variant {
+                            name: "E::B".to_string(),
+                            fields: vec![pattern(bind("n", false))],
+                        }),
+                    ]),
+                    var("n")
+                )]
+            ))
+        );
+        let item = Stmt::LetTuple {
+            pattern: pattern(PatternKind::Tuple(vec![
+                pattern(bind("a", true)),
+                pattern(PatternKind::Wildcard),
+            ])),
+            ty: None,
+            value: var(FOR_ITEM),
+        };
+        assert_eq!(
+            parse("for (mut a, _) in x {}"),
+            Ok(for_in(FOR_ITEM, var("x"), block(vec![item], None)))
         );
     }
 
@@ -3038,7 +3105,10 @@ mod tests {
 
     #[test]
     fn match_expression() {
-        let bind = |name: &str| PatternKind::Bind(name.to_string());
+        let bind = |name: &str| PatternKind::Bind {
+            name: name.to_string(),
+            mutable: false,
+        };
         let rect = PatternKind::Variant {
             name: "Shape::Rect".to_string(),
             fields: vec![pattern(bind("w")), pattern(PatternKind::Wildcard)],
@@ -3097,7 +3167,10 @@ mod tests {
             "S::R",
             vec![
                 or(vec![PatternKind::Int(1), PatternKind::Int(2)]),
-                PatternKind::Bind("h".to_string()),
+                PatternKind::Bind {
+                    name: "h".to_string(),
+                    mutable: false,
+                },
             ],
         );
         let mut expected = match_expr(
@@ -3105,7 +3178,13 @@ mod tests {
             vec![
                 (or(vec![some_circle, variant("O::N", vec![])]), int(0)),
                 (rect, int(1)),
-                (PatternKind::Bind("m".to_string()), int(2)),
+                (
+                    PatternKind::Bind {
+                        name: "m".to_string(),
+                        mutable: false,
+                    },
+                    int(2),
+                ),
             ],
         );
         if let ExprKind::Match { arms, .. } = &mut expected.kind {
@@ -4664,11 +4743,19 @@ mod tests {
         );
         assert_eq!(
             parse_program("let (a, 1) = t;"),
-            Err(at(expected("name, '_' or '('", Token::Int(1)), 1, 9))
+            Err(at(expected("name, '_', 'mut' or '('", Token::Int(1)), 1, 9))
         );
         assert_eq!(
-            parse_program("let (mut a, b) = t;"),
-            Err(at(expected("name, '_' or '('", Token::Mut), 1, 6))
+            parse_program("let (mut _, b) = t;"),
+            Err(at(
+                expected("variable name after 'mut'", Token::Ident("_".to_string())),
+                1,
+                10
+            ))
+        );
+        assert_eq!(
+            errors("match x { mut 1 => 1 }")[0],
+            "1:15: expected variable name after 'mut', found '1'"
         );
         assert_eq!(
             parse("for (a, b in x {}"),
