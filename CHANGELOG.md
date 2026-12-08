@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- A closure takes the types of its parameters from the type that a function returns, as in `fn adder(n: int) -> fn(int) -> int { |x| x + n }`, and from the type of the closure that returns it, as in `|a| |b| a + b`. The type that a value goes to reaches it through blocks, `if`, `match` and `return`
+
 ## [0.21.0] - 2026-12-09
 
 ### Added

@@ -1940,6 +1940,22 @@ mod tests {
     }
 
     #[test]
+    fn closures_returned() {
+        assert_eq!(
+            output(
+                r#"fn adder(n: int) -> fn(int) -> int { |x| x + n }
+                 fn curry() -> fn(int) -> fn(int) -> int { |a| |b| a * 10 + b }
+                 fn op(c: str) -> fn(int, int) -> int {
+                     match c { "+" => |a, b| a + b, _ => |a, b| a * b }
+                 }
+                 let f: fn(int) -> int = if true { |x| -x } else { adder(1) };
+                 print([adder(2)(3), curry()(1)(2), op("*")(3, 4), f(5)]);"#
+            ),
+            "[5, 12, 12, -5]\n"
+        );
+    }
+
+    #[test]
     fn mutable_closures() {
         assert_eq!(
             output(

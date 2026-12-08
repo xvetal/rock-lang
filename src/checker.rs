@@ -997,7 +997,15 @@ fn fits(found: &Type, expected: &Type) -> bool {
                 ret,
                 mutable,
             },
-        ) => (*mutable || !found_mutable) && found == params && fits(found_ret, ret),
+        ) => {
+            let same = |(found, param): (&Type, &Type)| {
+                found == param || *found == Type::Error || *param == Type::Error
+            };
+            (*mutable || !found_mutable)
+                && found.len() == params.len()
+                && found.iter().zip(params).all(same)
+                && fits(found_ret, ret)
+        }
         // `&mut T` can be passed where `&T` is expected, not the other way.
         (
             Type::Ref {
@@ -1081,6 +1089,10 @@ struct Checker<'a> {
     // variables around it, and whether it changes one of them.
     captures: usize,
     changes_captures: bool,
+    // The type that the place where the next expression goes expects, which
+    // a closure takes the types of its parameters from. A block, `if` and
+    // `match` pass it on to their values.
+    hint: Option<Type>,
     diverges: bool,
     errors: Vec<CheckError>,
     warnings: Vec<Warning>,
@@ -1104,6 +1116,7 @@ impl<'a> Checker<'a> {
             infer_ret: false,
             captures: 0,
             changes_captures: false,
+            hint: None,
             diverges: false,
             errors: Vec::new(),
             warnings: Vec::new(),
@@ -1148,7 +1161,7 @@ impl<'a> Checker<'a> {
             params,
             ret.clone(),
         );
-        let ty = body.block(&decl.body);
+        let ty = body.block_for(&decl.body, Some(ret.clone()));
         body.expect(&ret, &ty, block_value_pos(&decl.body, decl.pos));
         body.end_scope(0);
         self.absorb(body);
@@ -1164,15 +1177,10 @@ impl<'a> Checker<'a> {
         (self.resolved.changing_calls).extend(body.resolved.changing_calls);
     }
 
-    // `expr` where a value of type `expected` goes, which a closure takes
-    // the types of the parameters it leaves out from.
+    // `expr` where a value of type `expected` goes.
     fn expr_for(&mut self, expr: &Expr, expected: &Type) -> Type {
-        match (&expr.kind, expected) {
-            (ExprKind::Closure { params, ret, body }, Type::Fn { params: hints, .. }) => {
-                self.closure(params, ret.as_ref(), body, expr.pos, hints)
-            }
-            _ => self.expr_or_ref(expr),
-        }
+        self.hint = Some(expected.clone());
+        self.expr_or_ref(expr)
     }
 
     // The body of a closure sees the variables around it, each through a
@@ -1187,8 +1195,12 @@ impl<'a> Checker<'a> {
         ret: Option<&Type>,
         body: &Expr,
         pos: Pos,
-        hints: &[Type],
+        hint: Option<Type>,
     ) -> Type {
+        let (hints, hinted_ret) = match hint {
+            Some(Type::Fn { params, ret, .. }) => (params, Some(*ret)),
+            _ => (Vec::new(), None),
+        };
         let outer = self.locals.len();
         let mut locals: Vec<Local> = (self.locals.iter())
             .map(|local| Local {
@@ -1217,6 +1229,7 @@ impl<'a> Checker<'a> {
         let mut inner = Checker::new(self.functions, self.methods, self.types, locals, first);
         inner.infer_ret = declared.is_none();
         inner.captures = outer;
+        inner.hint = declared.clone().or(hinted_ret);
         let found = inner.expr(body);
         let ret = match declared {
             Some(ret) => {
@@ -1268,12 +1281,8 @@ impl<'a> Checker<'a> {
                     value,
                     pos,
                 } => {
-                    let found = match (ty, &value.kind) {
-                        (Some(ty), ExprKind::Closure { .. }) => {
-                            self.expr_for(value, &resolve(ty, self.types))
-                        }
-                        _ => self.value(value),
-                    };
+                    self.hint = ty.as_ref().map(|ty| resolve(ty, self.types));
+                    let found = self.value(value);
                     let ty = self.let_type(ty.as_ref(), found, value);
                     let mut local = Local::new(name, ty, *mutable, *pos);
                     if matches!(local.ty, Type::Ref { .. })
@@ -1413,10 +1422,18 @@ impl<'a> Checker<'a> {
     }
 
     fn block(&mut self, block: &Block) -> Type {
+        self.block_for(block, None)
+    }
+
+    // A block whose value goes where `hint` is expected.
+    fn block_for(&mut self, block: &Block, hint: Option<Type>) -> Type {
         let outer = self.locals.len();
         self.stmts(&block.stmts, block.expr.as_deref(), outer);
         let ty = match &block.expr {
-            Some(value) => self.expr(value),
+            Some(value) => {
+                self.hint = hint;
+                self.expr(value)
+            }
             None if self.diverges => Type::Never,
             None => Type::Unit,
         };
@@ -1455,6 +1472,7 @@ impl<'a> Checker<'a> {
 
     fn expr_or_ref(&mut self, expr: &Expr) -> Type {
         let pos = expr.pos;
+        let hint = self.hint.take();
         match &expr.kind {
             ExprKind::Int(_) => Type::Int,
             ExprKind::Bool(_) => Type::Bool,
@@ -1559,7 +1577,7 @@ impl<'a> Checker<'a> {
                 };
                 self.access(ty, value_pos(target), path, receiver)
             }
-            ExprKind::Block(block) => self.block(block),
+            ExprKind::Block(block) => self.block_for(block, hint),
             ExprKind::If {
                 cond,
                 then_branch,
@@ -1568,8 +1586,9 @@ impl<'a> Checker<'a> {
                 let found = self.expr(cond);
                 self.expect(&Type::Bool, &found, value_pos(cond));
                 let diverges = self.diverges;
-                let then_ty = self.block(then_branch);
-                self.else_branch(then_branch, then_ty, else_branch.as_deref(), diverges, pos)
+                let then_ty = self.block_for(then_branch, hint.clone());
+                let else_branch = else_branch.as_deref();
+                self.else_branch(then_branch, then_ty, else_branch, diverges, pos, hint)
             }
             ExprKind::IfLet {
                 pattern,
@@ -1581,9 +1600,10 @@ impl<'a> Checker<'a> {
                 let diverges = self.diverges;
                 let outer = self.locals.len();
                 self.pattern(pattern, &ty);
-                let then_ty = self.block(then_branch);
+                let then_ty = self.block_for(then_branch, hint.clone());
                 self.end_scope(outer);
-                self.else_branch(then_branch, then_ty, else_branch.as_deref(), diverges, pos)
+                let else_branch = else_branch.as_deref();
+                self.else_branch(then_branch, then_ty, else_branch, diverges, pos, hint)
             }
             ExprKind::While { cond, body } => {
                 let found = self.expr(cond);
@@ -1626,11 +1646,14 @@ impl<'a> Checker<'a> {
                 Type::Unit
             }
             ExprKind::Closure { params, ret, body } => {
-                self.closure(params, ret.as_ref(), body, pos, &[])
+                self.closure(params, ret.as_ref(), body, pos, hint)
             }
             ExprKind::Return(value) => {
                 let (found, pos) = match value {
-                    Some(value) => (self.expr(value), value_pos(value)),
+                    Some(value) => {
+                        self.hint = (!self.infer_ret).then(|| self.ret.clone());
+                        (self.expr(value), value_pos(value))
+                    }
                     None => (Type::Unit, pos),
                 };
                 let ret = self.ret.clone();
@@ -1642,7 +1665,7 @@ impl<'a> Checker<'a> {
                 self.diverges = true;
                 Type::Never
             }
-            ExprKind::Match { scrutinee, arms } => self.match_expr(scrutinee, arms, pos),
+            ExprKind::Match { scrutinee, arms } => self.match_expr(scrutinee, arms, pos, hint),
             ExprKind::Assign {
                 name,
                 deref,
@@ -1683,11 +1706,13 @@ impl<'a> Checker<'a> {
         else_branch: Option<&Expr>,
         diverges: bool,
         pos: Pos,
+        hint: Option<Type>,
     ) -> Type {
         match else_branch {
             Some(else_branch) => {
                 let then_diverges = self.diverges;
                 self.diverges = diverges;
+                self.hint = hint;
                 let else_ty = self.expr(else_branch);
                 self.diverges = then_diverges && self.diverges;
                 self.join(then_ty, else_ty, value_pos(else_branch))
@@ -1706,7 +1731,7 @@ impl<'a> Checker<'a> {
         auto_deref(self.expr_or_ref(expr))
     }
 
-    fn match_expr(&mut self, scrutinee: &Expr, arms: &[Arm], pos: Pos) -> Type {
+    fn match_expr(&mut self, scrutinee: &Expr, arms: &[Arm], pos: Pos, hint: Option<Type>) -> Type {
         let ty = self.scrutinee(scrutinee);
         let types = self.types;
         let mut search = Search::new(|ty: &Type| cases(types, ty));
@@ -1736,6 +1761,7 @@ impl<'a> Checker<'a> {
                 }
                 None => pats.push(pat),
             }
+            self.hint = hint.clone();
             let body = self.expr(&arm.body);
             arms_diverge &= self.diverges;
             self.end_scope(outer);
@@ -4315,6 +4341,22 @@ mod tests {
             ),
             Vec::<String>::new()
         );
+        // The type that a function returns gives the closure it returns the
+        // types of its parameters, through blocks, `if`, `match` and
+        // `return`, and so does the type of a closure for the closure that
+        // it returns.
+        assert_eq!(
+            warnings(
+                "fn adder(n: int) -> fn(int) -> int { |x| x + n }
+                 fn curry() -> fn(int) -> fn(int) -> int { |a| |b| a + b }
+                 fn pick(c: str) -> fn(int, int) -> int {
+                     if c == \"-\" { return |a, b| a - b; }
+                     match c { \"+\" => |a, b| a + b, _ => { |a, b| a * b } }
+                 }
+                 adder(1)(2) + curry()(3)(4) + pick(\"+\")(5, 6)"
+            ),
+            Vec::<String>::new()
+        );
         // A parameter without its type takes it from where the closure goes,
         // after the arguments before it give the type arguments.
         assert_eq!(
@@ -4387,6 +4429,11 @@ mod tests {
         assert_eq!(
             error("let f = |x, y: int| y; f(1, 2)"),
             "1:10: type annotations needed for parameter x"
+        );
+        // A variable has no type before its value gives one.
+        assert_eq!(
+            error("fn h() -> fn(int) -> int { let f = |x| x; f }"),
+            "1:37: type annotations needed for parameter x"
         );
         // `T` is not known before the closure gives it.
         assert_eq!(

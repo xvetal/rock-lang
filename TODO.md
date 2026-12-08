@@ -22,7 +22,7 @@
 - [ ] Variants with named fields, such as `Rect { w: int, h: int }`
 
 ## Closures
-- [ ] Parameter types taken from the return type of a function or from the body, as in `fn adder(n: int) -> fn(int) -> int { |x| x + n }`
+- [ ] Parameter types taken from how the closure is used later, as in `let f = |x| x; f(1)`
 
 ## Generics
 - [ ] Passing a generic function as a value, as in `map(a, Option::Some)`, with its type arguments taken from where it goes
