@@ -1956,6 +1956,26 @@ mod tests {
     }
 
     #[test]
+    fn generic_functions_as_values() {
+        assert_eq!(
+            output(
+                r#"fn id<T>(x: T) -> T { x }
+                 fn same<T: Eq>(a: T, b: T) -> bool { a == b }
+                 fn ap(f: fn(int, int) -> bool) -> bool { f(1, 1) }
+                 print(map([1, 2], Option::Some));
+                 let r: [Result<int, str>] = map([1], Result::Ok);
+                 print(r);
+                 let fs: [fn(int) -> int] = [id, |x| x + 1];
+                 let t: (fn(str) -> Option<str>, bool) = (Option::Some, ap(same));
+                 print([fs[0](3), fs[1](3)]);
+                 print([(t.0)("a")]);
+                 print(t.1);"#
+            ),
+            "[Some(1), Some(2)]\n[Ok(1)]\n[3, 4]\n[Some(\"a\")]\ntrue\n"
+        );
+    }
+
+    #[test]
     fn mutable_closures() {
         assert_eq!(
             output(

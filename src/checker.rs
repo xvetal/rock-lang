@@ -1090,8 +1090,9 @@ struct Checker<'a> {
     captures: usize,
     changes_captures: bool,
     // The type that the place where the next expression goes expects, which
-    // a closure takes the types of its parameters from. A block, `if` and
-    // `match` pass it on to their values.
+    // a closure takes the types of its parameters from, and a generic
+    // function its type arguments. A block, `if` and `match` pass it on to
+    // their values, and arrays and tuples to their items.
     hint: Option<Type>,
     diverges: bool,
     errors: Vec<CheckError>,
@@ -1477,7 +1478,7 @@ impl<'a> Checker<'a> {
             ExprKind::Int(_) => Type::Int,
             ExprKind::Bool(_) => Type::Bool,
             ExprKind::Str(_) => Type::Str,
-            ExprKind::Var(name) => self.variable(name, &[], pos),
+            ExprKind::Var(name) => self.variable(name, &[], pos, hint),
             ExprKind::Call { callee, args } => {
                 let ExprKind::Var(name) = &callee.kind else {
                     let ty = self.expr(callee);
@@ -1548,15 +1549,29 @@ impl<'a> Checker<'a> {
                 let Some((first, rest)) = items.split_first() else {
                     return Type::Array(Box::new(Type::Never));
                 };
+                let element = match hint {
+                    Some(Type::Array(element)) => Some(*element),
+                    _ => None,
+                };
+                self.hint = element.clone();
                 let mut ty = self.expr(first);
                 for item in rest {
+                    self.hint = element.clone();
                     let found = self.expr(item);
                     ty = self.join(ty, found, value_pos(item));
                 }
                 Type::Array(Box::new(ty))
             }
             ExprKind::Tuple(items) => {
-                Type::Tuple(items.iter().map(|item| self.expr(item)).collect())
+                let parts = match hint {
+                    Some(Type::Tuple(parts)) if parts.len() == items.len() => parts,
+                    _ => Vec::new(),
+                };
+                let types = items.iter().enumerate().map(|(i, item)| {
+                    self.hint = parts.get(i).cloned();
+                    self.expr(item)
+                });
+                Type::Tuple(types.collect())
             }
             ExprKind::Struct { name, fields } => self.struct_literal(name, fields, pos),
             ExprKind::Ref { target, mutable } => self.borrow(target, *mutable, pos),
@@ -1567,7 +1582,7 @@ impl<'a> Checker<'a> {
             },
             ExprKind::Access { target, path } => {
                 let ty = match &target.kind {
-                    ExprKind::Var(name) => self.variable(name, path, target.pos),
+                    ExprKind::Var(name) => self.variable(name, path, target.pos, None),
                     _ => self.expr_or_ref(target),
                 };
                 let ty = auto_deref(ty);
@@ -2056,6 +2071,13 @@ impl<'a> Checker<'a> {
         for ((arg, param), found) in args.iter().zip(&params).zip(&found) {
             self.expect(&substitute(param, &bindings), found, value_pos(arg));
         }
+        self.check_bounds(bounds, &bindings, pos);
+        substitute(&ret, &bindings)
+    }
+
+    // The type arguments in `bindings` must satisfy the bounds of their
+    // parameters.
+    fn check_bounds(&mut self, bounds: &[(String, Bound)], bindings: &[(String, Type)], pos: Pos) {
         for (param, bound) in bounds {
             let Some((_, ty)) = bindings.iter().find(|(n, _)| n == param) else {
                 continue;
@@ -2069,7 +2091,6 @@ impl<'a> Checker<'a> {
                 self.error(kind, pos);
             }
         }
-        substitute(&ret, &bindings)
     }
 
     // A call of a `fn mut` changes it, so the variable that holds it must
@@ -2298,9 +2319,17 @@ impl<'a> Checker<'a> {
 
     // A variable read on its own or at the start of `a[i].x`. A method called
     // right on the place in it uses the place as its receiver instead.
-    // A generic function as a value leaves its type parameters unknown, as
-    // in `fn(_) -> _`.
-    fn variable(&mut self, name: &str, path: &[(Pos, Access)], pos: Pos) -> Type {
+    // A generic function as a value takes its type arguments from `hint`,
+    // as `Option::Some` is `fn(int) -> Option<int>` where a `fn(int) -> _`
+    // goes, and leaves unknown those that `hint` does not give, as in
+    // `fn(_) -> _`.
+    fn variable(
+        &mut self,
+        name: &str,
+        path: &[(Pos, Access)],
+        pos: Pos,
+        hint: Option<Type>,
+    ) -> Type {
         let Some((ty, declared)) = self.lookup(name) else {
             return self.undefined(
                 name,
@@ -2315,7 +2344,18 @@ impl<'a> Checker<'a> {
         if !matches!(path.get(end), Some((_, Access::Method { .. }))) {
             self.use_place(name, &path[..end], Use::Read, pos);
         }
-        if declared { substitute(&ty, &[]) } else { ty }
+        if !declared {
+            return ty;
+        }
+        let mut bindings = Vec::new();
+        if let Some(hint) = hint {
+            bind(&ty, &hint, &mut bindings);
+            bindings.retain(|(_, ty)| *ty != Type::Never && !has_unknown(ty));
+            let mut found = Vec::new();
+            bounds(&ty, &mut found);
+            self.check_bounds(&found, &bindings, pos);
+        }
+        substitute(&ty, &bindings)
     }
 
     // A name that is not declared. `kind` is the error for a name without
@@ -4135,9 +4175,22 @@ mod tests {
             error("fn f<T>(_a: T) -> T { 1 }"),
             "1:23: expected T, found int"
         );
+        // A generic function as a value takes its type arguments from
+        // where it goes, starting with its parameters.
         assert_eq!(
-            error("fn id<T>(x: T) -> T { x } let g: fn(int) -> int = id;"),
-            "1:51: expected fn(int) -> int, found fn(_) -> _"
+            error("fn id<T>(x: T) -> T { x } let g: fn(str) -> int = id;"),
+            "1:51: expected fn(str) -> int, found fn(str) -> str"
+        );
+        assert_eq!(
+            error("let a = [Option::Some];"),
+            "1:9: type annotations needed for [fn(_) -> Option<_>]"
+        );
+        assert_eq!(
+            error(
+                "fn same<T: Eq>(a: T, b: T) -> bool { a == b }
+                 let f: fn(fn(), fn()) -> bool = same;"
+            ),
+            "2:50: T: Eq is not satisfied, cannot compare values of type fn()"
         );
         assert_eq!(
             error("fn n<T>() -> [T] { [] } let a: [int] = n(); let b = n();"),

@@ -24,9 +24,6 @@
 ## Closures
 - [ ] Parameter types taken from how the closure is used later, as in `let f = |x| x; f(1)`
 
-## Generics
-- [ ] Passing a generic function as a value, as in `map(a, Option::Some)`, with its type arguments taken from where it goes
-
 ## References
 - [ ] Borrowing a value that is not in a variable, such as `&f()`, or `f().len2()` where `len2` takes `&self`
 - [ ] Copying a reference into another variable, `let s = r;`, pointing a variable at another place, `r = &mut b;`, and borrowing through a reference, `&mut *r`
