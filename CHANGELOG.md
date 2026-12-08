@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-09
+
 ### Added
 - Any expression that gives a function can be called, as in `fs[0](1)`, `make()(2)` and `(p.f)(3)`. `p.f(3)` still calls a method, and if `P` has no method `f` but a field `f` with a function, the error says to write `(value.f)(...)`
 - Closures: `|x: int| x * k` and `|x: int| -> int { x * k }`, whose return type comes from the body unless it is declared. A closure has the same type as a function, such as `fn(int) -> int`, and copies the variables it uses when it is made, so `let get = || total;` keeps the value that `total` had then. It cannot capture a variable that holds a reference. `return` in a closure leaves the closure
