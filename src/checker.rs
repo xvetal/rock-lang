@@ -499,6 +499,8 @@ pub struct Resolved {
     // The calls of a `fn mut` in a variable or a place in it, which keep the
     // copies that the call changes.
     pub changing_calls: HashSet<Pos>,
+    // The `for` loops over the characters of a string, at the string.
+    pub string_loops: HashSet<Pos>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -510,6 +512,7 @@ pub enum Method {
     Push,
     Pop,
     Bytes,
+    Chars,
 }
 
 #[derive(Debug)]
@@ -636,7 +639,7 @@ fn declare_types(program: &Program, env: &Env) -> (Vec<TypeInfo>, Vec<CheckError
             _ => continue,
         };
         let name = name.clone();
-        if ["int", "bool", "str"].contains(&name.as_str()) {
+        if ["int", "bool", "str", "char"].contains(&name.as_str()) {
             errors.push(CheckErrorKind::BuiltinType(name).at(pos));
         } else if types.iter().any(|s| s.name == name) {
             errors.push(CheckErrorKind::DuplicateType(name).at(pos));
@@ -1182,6 +1185,7 @@ impl<'a> Checker<'a> {
         self.resolved.methods.extend(body.resolved.methods);
         self.resolved.closures.extend(body.resolved.closures);
         (self.resolved.changing_calls).extend(body.resolved.changing_calls);
+        (self.resolved.string_loops).extend(body.resolved.string_loops);
     }
 
     // `expr` where a value of type `expected` goes.
@@ -1484,6 +1488,7 @@ impl<'a> Checker<'a> {
             ExprKind::Int(_) => Type::Int,
             ExprKind::Bool(_) => Type::Bool,
             ExprKind::Str(_) => Type::Str,
+            ExprKind::Char(_) => Type::Char,
             ExprKind::Var(name) => self.variable(name, &[], pos, hint),
             ExprKind::Call { callee, args } => {
                 let ExprKind::Var(name) = &callee.kind else {
@@ -1842,6 +1847,7 @@ impl<'a> Checker<'a> {
             PatternKind::Int(_) | PatternKind::Range(..) => Type::Int,
             PatternKind::Bool(_) => Type::Bool,
             PatternKind::Str(_) => Type::Str,
+            PatternKind::Char(_) => Type::Char,
         };
         self.expect(ty, &found, pos);
         match &pattern.kind {
@@ -1850,6 +1856,7 @@ impl<'a> Checker<'a> {
             PatternKind::Int(n) => Pat::Range(*n, *n),
             PatternKind::Range(least, greatest) => Pat::Range(*least, *greatest),
             PatternKind::Str(s) => Pat::Literal(format!("{s:?}")),
+            PatternKind::Char(c) => Pat::Literal(format!("{c:?}")),
             _ => unreachable!("only literals have a type of their own"),
         }
     }
@@ -2516,6 +2523,14 @@ impl<'a> Checker<'a> {
                 self.use_receiver(receiver, Use::Read, pos);
                 (Method::Bytes, vec![], Type::Array(Box::new(Type::Int)))
             }
+            (Type::Str, "chars") => {
+                self.use_receiver(receiver, Use::Read, pos);
+                (Method::Chars, vec![], Type::Array(Box::new(Type::Char)))
+            }
+            (Type::Str, "push") => {
+                self.use_receiver(receiver, Use::Borrow { mutable: true }, pos);
+                (Method::Push, vec![Type::Char], Type::Unit)
+            }
             (Type::Array(element), "push") => {
                 self.use_receiver(receiver, Use::Borrow { mutable: true }, pos);
                 (Method::Push, vec![(**element).clone()], Type::Unit)
@@ -2673,6 +2688,10 @@ impl<'a> Checker<'a> {
         }
         match ty {
             Type::Array(element) => *element,
+            Type::Str => {
+                self.resolved.string_loops.insert(array.pos);
+                Type::Char
+            }
             ty @ (Type::Error | Type::Never) => ty,
             other => self.error(CheckErrorKind::NotIterable(other), pos),
         }
@@ -3465,7 +3484,15 @@ mod tests {
             error("let mut a = [1]; a.push(true); a"),
             "1:25: expected int, found bool"
         );
-        assert_eq!(error(r#""a".push(1);"#), "1:5: no method push on str");
+        assert_eq!(error(r#""a".pop();"#), "1:5: no method pop on str");
+        assert_eq!(
+            error(r#"let mut s = "a"; s.push("b");"#),
+            "1:25: expected char, found str"
+        );
+        assert_eq!(
+            error(r#"let s = "a"; s.push('b');"#),
+            "1:14: cannot borrow immutable variable as mutable: s"
+        );
         assert_eq!(
             error("[1].push(2);"),
             "1:5: can only borrow a variable or an element of one"
@@ -3558,10 +3585,6 @@ mod tests {
         assert_eq!(
             error("for x in 5 {}"),
             "1:10: cannot iterate over a value of type int"
-        );
-        assert_eq!(
-            error(r#"for c in "ab" {}"#),
-            "1:10: cannot iterate over a value of type str"
         );
         assert_eq!(
             error("for x in [] {}"),
@@ -4088,6 +4111,10 @@ mod tests {
         );
         assert_eq!(
             error("match \"a\" { \"a\" => 1 }"),
+            "1:1: match is not exhaustive: add a _ arm"
+        );
+        assert_eq!(
+            error("match 'a' { 'a' => 1 }"),
             "1:1: match is not exhaustive: add a _ arm"
         );
         assert_eq!(

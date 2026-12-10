@@ -622,6 +622,7 @@ impl Parser {
                 "int" => Ok(Type::Int),
                 "bool" => Ok(Type::Bool),
                 "str" => Ok(Type::Str),
+                "char" => Ok(Type::Char),
                 _ => match self.type_params.iter().find(|(n, _)| *n == name) {
                     Some(&(_, bound)) => Ok(Type::Param { name, bound }),
                     None => self.named_type(name, pos),
@@ -950,6 +951,7 @@ impl Parser {
                 Ok(ExprKind::Int(value).at(pos))
             }
             Token::Str(s) => Ok(ExprKind::Str(s).at(pos)),
+            Token::Char(c) => Ok(ExprKind::Char(c).at(pos)),
             Token::True => Ok(ExprKind::Bool(true).at(pos)),
             Token::False => Ok(ExprKind::Bool(false).at(pos)),
             Token::SelfType => {
@@ -1213,6 +1215,7 @@ impl Parser {
         }
         let kind = match self.advance() {
             Token::Str(s) => PatternKind::Str(s),
+            Token::Char(c) => PatternKind::Char(c),
             Token::True => PatternKind::Bool(true),
             Token::False => PatternKind::Bool(false),
             Token::SelfType if self.peek() == &Token::ColonColon => {
@@ -1683,6 +1686,7 @@ mod tests {
             ExprKind::Int(_)
             | ExprKind::Bool(_)
             | ExprKind::Str(_)
+            | ExprKind::Char(_)
             | ExprKind::Var(_)
             | ExprKind::Return(None)
             | ExprKind::Break
@@ -2250,6 +2254,24 @@ mod tests {
         assert_eq!(
             parse(r#"f("hi")"#),
             Ok(call("f", vec![ExprKind::Str("hi".to_string()).at(NO_POS)]))
+        );
+    }
+
+    #[test]
+    fn char_literal() {
+        assert_eq!(
+            parse("f('a')"),
+            Ok(call("f", vec![ExprKind::Char('a').at(NO_POS)]))
+        );
+        assert_eq!(
+            parse("match c { 'a' => 1, _ => 2 }"),
+            Ok(match_expr(
+                var("c"),
+                vec![
+                    (PatternKind::Char('a'), int(1)),
+                    (PatternKind::Wildcard, int(2)),
+                ]
+            ))
         );
     }
 
@@ -3308,6 +3330,7 @@ mod tests {
         assert_eq!(parse_type("int"), Ok(Type::Int));
         assert_eq!(parse_type("bool"), Ok(Type::Bool));
         assert_eq!(parse_type("str"), Ok(Type::Str));
+        assert_eq!(parse_type("char"), Ok(Type::Char));
         assert_eq!(parse_type("()"), Ok(Type::Unit));
         assert_eq!(
             parse_type("[[int]]"),

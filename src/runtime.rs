@@ -155,6 +155,7 @@ fn checked(result: Option<i64>) -> Result<Value, RuntimeErrorKind> {
 fn order(l: &Value, r: &Value) -> Ordering {
     match (l, r) {
         (Value::Str(l), Value::Str(r)) => l.cmp(r),
+        (Value::Char(l), Value::Char(r)) => l.cmp(r),
         (Value::Bool(l), Value::Bool(r)) => l.cmp(r),
         (Value::Unit, Value::Unit) => Ordering::Equal,
         (Value::Array(l), Value::Array(r)) | (Value::Tuple(l), Value::Tuple(r)) => order_all(l, r),

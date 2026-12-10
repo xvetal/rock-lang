@@ -8,6 +8,7 @@ pub enum Value {
     Int(i64),
     Bool(bool),
     Str(Rc<str>),
+    Char(char),
     Array(Rc<Vec<Value>>),
     Tuple(Rc<Vec<Value>>),
     Struct(Rc<Struct>),
@@ -74,6 +75,7 @@ impl fmt::Display for Value {
             Value::Int(n) => write!(f, "{n}"),
             Value::Bool(b) => write!(f, "{b}"),
             Value::Str(s) => write!(f, "{s}"),
+            Value::Char(c) => write!(f, "{c}"),
             Value::Array(items) => {
                 write!(f, "[")?;
                 for (i, item) in items.iter().enumerate() {
@@ -133,10 +135,11 @@ impl fmt::Display for Value {
     }
 }
 
-// Quotes keep `["a, b"]` apart from `["a", "b"]`.
+// Quotes keep `["a, b"]` apart from `["a", "b"]`, and `['1']` from `[1]`.
 fn write_inner(f: &mut fmt::Formatter, value: &Value) -> fmt::Result {
     match value {
         Value::Str(s) => write!(f, "{s:?}"),
+        Value::Char(c) => write!(f, "{c:?}"),
         _ => write!(f, "{value}"),
     }
 }

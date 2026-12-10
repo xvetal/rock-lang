@@ -4,6 +4,7 @@ use std::{fmt, iter::Peekable, str::Chars};
 pub enum Token {
     Int(u64),
     Str(String),
+    Char(char),
     Ident(String),
     Let,
     Mut,
@@ -70,6 +71,7 @@ impl fmt::Display for Token {
         match self {
             Token::Int(n) => write!(f, "{n}"),
             Token::Str(s) => write!(f, "{s:?}"),
+            Token::Char(c) => write!(f, "{c:?}"),
             Token::Ident(name) => write!(f, "{name}"),
             Token::Let => write!(f, "let"),
             Token::Mut => write!(f, "mut"),
@@ -227,6 +229,7 @@ pub fn tokenize(input: &str) -> Result<Vec<Located>, String> {
             }
             '.' => Token::Dot,
             '"' => Token::Str(string(&mut chars, &mut pos, start)?),
+            '\'' => Token::Char(char_literal(&mut chars, &mut pos, start)?),
             '0'..='9' => {
                 let mut value = u64::from(c.to_digit(10).expect("c is an ASCII digit"));
                 while let Some(&d) = chars.peek() {
@@ -307,31 +310,57 @@ fn block_comment(chars: &mut Peekable<Chars>, pos: &mut Pos, start: Pos) -> Resu
 
 fn string(chars: &mut Peekable<Chars>, pos: &mut Pos, start: Pos) -> Result<String, String> {
     let mut value = String::new();
-    loop {
-        let at = *pos;
-        let Some(c) = chars.next() else {
-            return Err(format!("{start}: unterminated string"));
-        };
-        pos.advance(c);
-        if c == '"' {
-            return Ok(value);
-        }
-        if c != '\\' {
-            value.push(c);
-            continue;
-        }
-        let Some(escaped) = chars.next() else {
-            return Err(format!("{start}: unterminated string"));
-        };
-        pos.advance(escaped);
-        value.push(match escaped {
-            'n' => '\n',
-            't' => '\t',
-            '\\' => '\\',
-            '"' => '"',
-            _ => return Err(format!("{at}: unknown escape: \\{escaped}")),
-        });
+    while let Some(c) = quoted(chars, pos, '"', start, "string")? {
+        value.push(c);
     }
+    Ok(value)
+}
+
+fn char_literal(chars: &mut Peekable<Chars>, pos: &mut Pos, start: Pos) -> Result<char, String> {
+    let what = "char literal";
+    let Some(c) = quoted(chars, pos, '\'', start, what)? else {
+        return Err(format!("{start}: empty char literal"));
+    };
+    if eat(chars, pos, '\'') {
+        return Ok(c);
+    }
+    // `'ab'` holds too many characters, but `'a` on its own is not closed.
+    if chars.take_while(|&c| c != '\n').any(|c| c == '\'') {
+        Err(format!("{start}: a char literal holds one character"))
+    } else {
+        Err(format!("{start}: unterminated {what}"))
+    }
+}
+
+// The next character of a string or a char literal that starts at `start`,
+// with escapes such as `\n` replaced, or `None` at the `close` quote.
+fn quoted(
+    chars: &mut Peekable<Chars>,
+    pos: &mut Pos,
+    close: char,
+    start: Pos,
+    what: &str,
+) -> Result<Option<char>, String> {
+    let unterminated = || format!("{start}: unterminated {what}");
+    let at = *pos;
+    let c = chars.next().ok_or_else(unterminated)?;
+    pos.advance(c);
+    if c == close {
+        return Ok(None);
+    }
+    if c != '\\' {
+        return Ok(Some(c));
+    }
+    let escaped = chars.next().ok_or_else(unterminated)?;
+    pos.advance(escaped);
+    Ok(Some(match escaped {
+        'n' => '\n',
+        't' => '\t',
+        '\\' => '\\',
+        '"' => '"',
+        '\'' => '\'',
+        _ => return Err(format!("{at}: unknown escape: \\{escaped}")),
+    }))
 }
 
 fn eat(chars: &mut Peekable<Chars>, pos: &mut Pos, expected: char) -> bool {
@@ -849,6 +878,26 @@ mod tests {
     }
 
     #[test]
+    fn chars() {
+        assert_eq!(
+            tokens(r#"'a' 'ж' '\'' '\n' '"' '\"'"#),
+            Ok(vec![
+                Token::Char('a'),
+                Token::Char('ж'),
+                Token::Char('\''),
+                Token::Char('\n'),
+                Token::Char('"'),
+                Token::Char('"'),
+                Token::Eof
+            ])
+        );
+        assert_eq!(
+            tokens(r#""it's \'""#),
+            Ok(vec![Token::Str("it's '".to_string()), Token::Eof])
+        );
+    }
+
+    #[test]
     fn comment_in_string_is_text() {
         assert_eq!(
             tokens(r#""a // b""#),
@@ -955,6 +1004,27 @@ mod tests {
         assert_eq!(
             tokens(r#""a\qb""#),
             Err(r"1:3: unknown escape: \q".to_string())
+        );
+        assert_eq!(
+            tokens(r"x = '\q'"),
+            Err(r"1:6: unknown escape: \q".to_string())
+        );
+    }
+
+    #[test]
+    fn char_literal_errors() {
+        assert_eq!(tokens("''"), Err("1:1: empty char literal".to_string()));
+        assert_eq!(
+            tokens("x = 'ab'"),
+            Err("1:5: a char literal holds one character".to_string())
+        );
+        assert_eq!(
+            tokens("'a\n'"),
+            Err("1:1: unterminated char literal".to_string())
+        );
+        assert_eq!(
+            tokens(r"'\"),
+            Err("1:1: unterminated char literal".to_string())
         );
     }
 }

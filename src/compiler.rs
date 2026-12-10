@@ -196,7 +196,8 @@ fn ways<'p>(pattern: &'p Pattern, path: &[usize], mut ways: Vec<Way<'p>>) -> Vec
         PatternKind::Int(_)
         | PatternKind::Range(..)
         | PatternKind::Bool(_)
-        | PatternKind::Str(_) => {
+        | PatternKind::Str(_)
+        | PatternKind::Char(_) => {
             for way in &mut ways {
                 way.tests.push((path.to_vec(), pattern));
             }
@@ -317,6 +318,9 @@ impl<'a> Compiler<'a> {
             }
             ExprKind::Bool(b) => {
                 self.chunk.emit(Op::Bool(*b), pos);
+            }
+            ExprKind::Char(c) => {
+                self.chunk.emit(Op::Char(*c), pos);
             }
             ExprKind::Str(s) => {
                 self.chunk.emit(Op::Str(Rc::from(s.as_str())), pos);
@@ -679,6 +683,7 @@ impl<'a> Compiler<'a> {
                         let s = Op::Str(Rc::from(s.as_str()));
                         vec![vec![s, Op::Binary(BinaryOp::Eq)]]
                     }
+                    PatternKind::Char(c) => vec![vec![Op::Char(*c), Op::Binary(BinaryOp::Eq)]],
                     _ => unreachable!("only variants and literals are tested"),
                 };
                 for ops in checks {
@@ -743,6 +748,9 @@ impl<'a> Compiler<'a> {
             }
             Iterable::Array(array) => {
                 self.expr(array);
+                if self.resolved.string_loops.contains(&array.pos) {
+                    self.chunk.emit(Op::Chars, array.pos);
+                }
                 self.define_hidden(array.pos);
                 self.chunk.emit(Op::Int(0), pos);
                 self.define_hidden(pos);
@@ -958,6 +966,10 @@ impl<'a> Compiler<'a> {
             Method::Bytes => {
                 self.access(target, path);
                 Op::Bytes
+            }
+            Method::Chars => {
+                self.access(target, path);
+                Op::Chars
             }
         };
         self.chunk.emit(op, pos);

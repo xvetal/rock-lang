@@ -40,6 +40,7 @@ pub enum ExprKind {
     Int(i64),
     Bool(bool),
     Str(String),
+    Char(char),
     Var(String),
     // `f(x)`, or a call of any expression that gives a function, as in
     // `fs[0](x)` or `(p.f)(x)`. It is located at the name of `f`, and
@@ -160,6 +161,7 @@ impl Expr {
             ExprKind::Int(_)
             | ExprKind::Bool(_)
             | ExprKind::Str(_)
+            | ExprKind::Char(_)
             | ExprKind::Return(None)
             | ExprKind::Break
             | ExprKind::Continue => false,
@@ -270,6 +272,7 @@ pub enum PatternKind {
     Range(i64, i64),
     Bool(bool),
     Str(String),
+    Char(char),
     // `Shape::Rect(w, _)`, with the qualified name of the variant.
     Variant {
         name: String,
@@ -352,6 +355,7 @@ pub enum Type {
     Int,
     Bool,
     Str,
+    Char,
     Unit,
     // The type of `return`, `break` and `continue`; programs cannot write it.
     // It also stands for a part of a type that is not known yet, as the
@@ -391,6 +395,7 @@ impl fmt::Display for Type {
             Type::Int => write!(f, "int"),
             Type::Bool => write!(f, "bool"),
             Type::Str => write!(f, "str"),
+            Type::Char => write!(f, "char"),
             Type::Unit => write!(f, "()"),
             Type::Never => write!(f, "_"),
             Type::Error => write!(f, "{{error}}"),

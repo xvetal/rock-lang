@@ -10,6 +10,7 @@ pub enum Op {
     Int(i64),
     Bool(bool),
     Str(Rc<str>),
+    Char(char),
     Unit,
     Pop,
     DefineLocal,
@@ -32,6 +33,8 @@ pub enum Op {
     Print,
     Len,
     Bytes,
+    // Replaces a string with the array of its characters.
+    Chars,
     Array(usize),
     Tuple(usize),
     // Takes the field values in the order of the literal; `fields` gives

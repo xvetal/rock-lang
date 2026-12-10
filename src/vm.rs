@@ -65,6 +65,7 @@ impl<W: Write> Vm<W> {
                 Op::Int(n) => self.stack.push(Value::Int(n)),
                 Op::Bool(b) => self.stack.push(Value::Bool(b)),
                 Op::Str(s) => self.stack.push(Value::Str(s)),
+                Op::Char(c) => self.stack.push(Value::Char(c)),
                 Op::Unit => self.stack.push(Value::Unit),
                 Op::Pop => {
                     self.pop();
@@ -168,6 +169,13 @@ impl<W: Write> Vm<W> {
                     let bytes = s.bytes().map(|b| Value::Int(i64::from(b))).collect();
                     self.stack.push(Value::Array(Rc::new(bytes)));
                 }
+                Op::Chars => {
+                    let Value::Str(s) = self.pop() else {
+                        panic!("the checker only lets chars take a string");
+                    };
+                    let chars = s.chars().map(Value::Char).collect();
+                    self.stack.push(Value::Array(Rc::new(chars)));
+                }
                 Op::Array(count) => {
                     let items = self.stack.split_off(self.stack.len() - count);
                     self.stack.push(Value::Array(Rc::new(items)));
@@ -256,10 +264,11 @@ impl<W: Write> Vm<W> {
                 Op::Push { slot, path } => {
                     let value = self.pop();
                     let place = self.resolve(frame.locals + slot, &path);
-                    let Value::Array(items) = self.place(&place).map_err(at)? else {
-                        panic!("the checker only lets push change an array");
-                    };
-                    Rc::make_mut(items).push(value);
+                    match (self.place(&place).map_err(at)?, value) {
+                        (Value::Array(items), value) => Rc::make_mut(items).push(value),
+                        (Value::Str(s), Value::Char(c)) => *s = format!("{s}{c}").into(),
+                        _ => panic!("the checker only lets push change an array or a string"),
+                    }
                     self.stack.push(Value::Unit);
                 }
                 Op::ArrayPop { slot, path, option } => {
@@ -2040,6 +2049,33 @@ mod tests {
                  print([i, counter()(), counter()()]);"#
             ),
             "[1, 2, 3]\n[4, 5, 4]\n[5, 6]\n[1, 2, 1, 2]\n[(1, \"a\"), (2, \"b\")]\n[0, 1, 1]\n"
+        );
+    }
+
+    #[test]
+    fn chars() {
+        assert_eq!(
+            output(
+                r#"print(['a', '\'', 'ж']);
+                 print('a');
+                 print(['a' < 'b', 'я' > 'z', 'a' == 'a']);
+                 print("héllo".chars());
+                 let mut out = "";
+                 for c in "héllo" {
+                     if c != 'l' { out.push(c); }
+                 }
+                 print(out);
+                 fn kind(c: char) -> str {
+                     match c { ' ' | '\t' => "space", '0' => "zero", _ => "other" }
+                 }
+                 print(map(" 0x".chars(), kind));"#
+            ),
+            "['a', '\\'', 'ж']\na\n[true, true, true]\n['h', 'é', 'l', 'l', 'o']\nhéo\n[\"space\", \"zero\", \"other\"]\n"
+        );
+        // `push` changes a copy, as with arrays.
+        assert_eq!(
+            output(r#"let mut s = "a"; let t = s; s.push('b'); print([s, t]);"#),
+            "[\"ab\", \"a\"]\n"
         );
     }
 

@@ -6,9 +6,6 @@
 ## Ranges
 - [ ] Ranges as values, such as `let r = 0..n;`, with their own type, printing and slicing with `s[r]`
 
-## Strings
-- [ ] Iterating over the characters of a string, once there is a `char` type
-
 ## Structs
 - [ ] Nested `fn` and `struct` declarations, visible in their whole block
 

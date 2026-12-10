@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- The type `char` of Unicode characters, with literals such as `'a'` and `'\''`, comparison, `match` patterns, `for c in s` over the characters of a string, `s.chars()` and `s.push(c)`
+
 ## [0.22.0] - 2026-12-11
 
 ### Added
