@@ -81,10 +81,12 @@ pub enum ExprKind {
     },
     Deref(Box<Expr>),
     // `Point { x: 1, y: 2 }`, located at the struct name. Each field keeps
-    // the position of its name.
+    // the position of its name. `Point { x: 1, ..p }` takes the other
+    // fields from `base`.
     Struct {
         name: String,
         fields: Vec<(String, Pos, Expr)>,
+        base: Option<Box<Expr>>,
     },
     // `a[i].x` is one node, for the same reason as `Binary`. Each step keeps
     // the position of its `[` or of the field name.
@@ -177,7 +179,10 @@ impl Expr {
             | ExprKind::Return(Some(operand))
             | ExprKind::Closure { body: operand, .. } => operand.mentions(name),
             ExprKind::Array(items) | ExprKind::Tuple(items) => any(items),
-            ExprKind::Struct { fields, .. } => fields.iter().any(|(_, _, e)| e.mentions(name)),
+            ExprKind::Struct { fields, base, .. } => {
+                fields.iter().any(|(_, _, e)| e.mentions(name))
+                    || base.as_ref().is_some_and(|base| base.mentions(name))
+            }
             ExprKind::Access { target, path } => {
                 target.mentions(name) || path.iter().any(|(_, step)| step.mentions(name))
             }

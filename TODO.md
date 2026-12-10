@@ -10,7 +10,6 @@
 - [ ] Iterating over the characters of a string, once there is a `char` type
 
 ## Structs
-- [ ] Field shorthand `Point { x, y }` and update syntax `Point { x: 1, ..p }`
 - [ ] Nested `fn` and `struct` declarations, visible in their whole block
 
 ## Enums

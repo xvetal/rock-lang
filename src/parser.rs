@@ -107,6 +107,8 @@ impl fmt::Display for ParseErrorKind {
 // The parser, checker and compiler handle nesting recursively, so it is limited.
 const MAX_DEPTH: usize = 256;
 
+type StructFields = (Vec<(String, Pos, Expr)>, Option<Box<Expr>>);
+
 pub struct Parser {
     tokens: Vec<Located>,
     pos: usize,
@@ -997,11 +999,41 @@ impl Parser {
         }
     }
 
+    // `x: value`, or just `x` for `x: x`.
     fn field_value(&mut self) -> Result<(String, Pos, Expr), ParseError> {
         let pos = self.peek_pos();
         let name = self.ident("field name")?;
-        self.expect(Token::Colon, "':'")?;
+        if self.peek() != &Token::Colon {
+            let value = ExprKind::Var(name.clone()).at(pos);
+            return Ok((name, pos, value));
+        }
+        self.advance();
         Ok((name, pos, self.expr()?))
+    }
+
+    // The fields of a struct literal after its `{`, and the value after
+    // `..` that gives the rest of them, which comes last without a comma
+    // after it.
+    fn struct_fields(&mut self) -> Result<StructFields, ParseError> {
+        let mut fields = Vec::new();
+        loop {
+            match self.peek() {
+                Token::RBrace => break,
+                Token::DotDot => {
+                    self.advance();
+                    let base = self.expr()?;
+                    self.expect(Token::RBrace, "'}'")?;
+                    return Ok((fields, Some(Box::new(base))));
+                }
+                _ => fields.push(self.field_value()?),
+            }
+            if self.peek() != &Token::Comma {
+                break;
+            }
+            self.advance();
+        }
+        self.expect(Token::RBrace, "',' or '}'")?;
+        Ok((fields, None))
     }
 
     fn if_expr(&mut self, pos: Pos) -> Result<Expr, ParseError> {
@@ -1450,8 +1482,8 @@ impl Parser {
         }
         if self.peek() == &Token::LBrace && self.struct_literals && !path {
             self.advance();
-            let fields = self.list(Token::RBrace, Self::field_value)?;
-            Ok(ExprKind::Struct { name, fields }.at(pos))
+            let (fields, base) = self.struct_fields()?;
+            Ok(ExprKind::Struct { name, fields, base }.at(pos))
         } else {
             Ok(ExprKind::Var(name).at(pos))
         }
@@ -1660,10 +1692,13 @@ mod tests {
                 args.iter_mut().for_each(strip)
             }
             ExprKind::Array(args) | ExprKind::Tuple(args) => args.iter_mut().for_each(strip),
-            ExprKind::Struct { fields, .. } => {
+            ExprKind::Struct { fields, base, .. } => {
                 for (_, pos, value) in fields {
                     *pos = NO_POS;
                     strip(value);
+                }
+                if let Some(base) = base {
+                    strip(base);
                 }
             }
             ExprKind::Access { target, path } => {
@@ -1906,6 +1941,7 @@ mod tests {
         ExprKind::Struct {
             name: name.to_string(),
             fields,
+            base: None,
         }
         .at(NO_POS)
     }
@@ -3834,6 +3870,16 @@ mod tests {
                 ]
             ))
         );
+        // `x` alone is `x: x`, and `..p` gives the fields left out.
+        let mut update = literal("P", vec![("x", var("x")), ("y", int(1))]);
+        if let ExprKind::Struct { base, .. } = &mut update.kind {
+            *base = Some(Box::new(call("f", vec![])));
+        }
+        assert_eq!(parse("P { x, y: 1, ..f() }"), Ok(update));
+        let ExprKind::Struct { base, .. } = parse("P { ..p }").unwrap().kind else {
+            panic!("expected a struct literal");
+        };
+        assert_eq!(base, Some(Box::new(var("p"))));
     }
 
     #[test]
@@ -4857,6 +4903,12 @@ mod tests {
         assert_eq!(
             parse_program("if p == P { x: 1 } {}"),
             Err(at(expected("'}'", Token::Colon), 1, 14))
+        );
+        // `..p` comes last, with no comma after it.
+        assert_eq!(errors("P { ..p, x: 1 }")[0], "1:8: expected '}', found ','");
+        assert_eq!(
+            parse_program("P { .. }"),
+            Err(at(expected("expression", Token::RBrace), 1, 8))
         );
     }
 

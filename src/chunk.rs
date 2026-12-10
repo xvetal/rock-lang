@@ -40,6 +40,9 @@ pub enum Op {
         def: Rc<StructDef>,
         fields: Vec<usize>,
     },
+    // Takes the field values as `Struct` does, followed by the struct that
+    // the other fields come from.
+    StructUpdate(Vec<usize>),
     // Takes the fields of the variant.
     Enum {
         def: Rc<EnumDef>,

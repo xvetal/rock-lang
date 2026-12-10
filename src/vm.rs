@@ -188,6 +188,17 @@ impl<W: Write> Vm<W> {
                     };
                     self.stack.push(Value::Struct(Rc::new(value)));
                 }
+                Op::StructUpdate(fields) => {
+                    let Value::Struct(mut base) = self.pop() else {
+                        panic!("the checker only lets a struct give the other fields");
+                    };
+                    let values = self.stack.split_off(self.stack.len() - fields.len());
+                    let updated = Rc::make_mut(&mut base);
+                    for (value, place) in values.into_iter().zip(fields) {
+                        updated.fields[place] = value;
+                    }
+                    self.stack.push(Value::Struct(base));
+                }
                 Op::Enum { def, variant } => {
                     let count = def.variants[variant].1;
                     let fields = self.stack.split_off(self.stack.len() - count);
@@ -1092,6 +1103,34 @@ mod tests {
         assert_eq!(
             output("struct P { x: int } for p in [P { x: 1 }, P { x: 2 }] { print(p); }"),
             "P { x: 1 }\nP { x: 2 }\n"
+        );
+    }
+
+    #[test]
+    fn struct_shorthand_and_update() {
+        assert_eq!(
+            output(
+                r#"struct P { x: int, y: int, name: str }
+                 let x = 1;
+                 let y = 2;
+                 let p = P { x, y, name: "p" };
+                 let q = P { y: 5, ..p };
+                 print([p, q]);
+                 print(P { name: "r", ..P { x: 9, ..q } });
+                 struct Pair<A, B> { a: A, b: B }
+                 let s = Pair { a: 1, b: "s" };
+                 print(Pair { a: 2, ..s });
+                 // A literal makes a new value, which `p` does not see.
+                 let mut t = P { ..p };
+                 t.x = 100;
+                 print([p.x, t.x]);"#
+            ),
+            concat!(
+                "[P { x: 1, y: 2, name: \"p\" }, P { x: 1, y: 5, name: \"p\" }]\n",
+                "P { x: 9, y: 5, name: \"r\" }\n",
+                "Pair { a: 2, b: \"s\" }\n",
+                "[1, 100]\n"
+            )
         );
     }
 

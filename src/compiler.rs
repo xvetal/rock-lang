@@ -391,7 +391,7 @@ impl<'a> Compiler<'a> {
                 };
                 self.chunk.emit(op, pos);
             }
-            ExprKind::Struct { name, fields } => {
+            ExprKind::Struct { name, fields, base } => {
                 let def = self
                     .structs
                     .iter()
@@ -405,9 +405,17 @@ impl<'a> Compiler<'a> {
                     places.push(place.expect(RESOLVED));
                 }
                 self.temps -= fields.len();
-                let op = Op::Struct {
-                    def: Rc::clone(def),
-                    fields: places,
+                let op = match base {
+                    Some(base) => {
+                        self.temps += fields.len();
+                        self.expr(base);
+                        self.temps -= fields.len();
+                        Op::StructUpdate(places)
+                    }
+                    None => Op::Struct {
+                        def: Rc::clone(def),
+                        fields: places,
+                    },
                 };
                 self.chunk.emit(op, pos);
             }

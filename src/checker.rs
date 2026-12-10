@@ -1573,7 +1573,9 @@ impl<'a> Checker<'a> {
                 });
                 Type::Tuple(types.collect())
             }
-            ExprKind::Struct { name, fields } => self.struct_literal(name, fields, pos),
+            ExprKind::Struct { name, fields, base } => {
+                self.struct_literal(name, fields, base.as_deref(), pos)
+            }
             ExprKind::Ref { target, mutable } => self.borrow(target, *mutable, pos),
             ExprKind::Deref(operand) => match self.expr_or_ref(operand) {
                 Type::Ref { target, .. } => *target,
@@ -1950,7 +1952,15 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn struct_literal(&mut self, name: &str, fields: &[(String, Pos, Expr)], pos: Pos) -> Type {
+    // The fields that the literal leaves out come from `base`, which must be
+    // a value of the same struct.
+    fn struct_literal(
+        &mut self,
+        name: &str,
+        fields: &[(String, Pos, Expr)],
+        base: Option<&Expr>,
+        pos: Pos,
+    ) -> Type {
         let types = self.types;
         let info = types.iter().find(|s| s.name == name);
         let Some(TypeKind::Struct(declared)) = info.map(|info| &info.kind) else {
@@ -1961,6 +1971,9 @@ impl<'a> Checker<'a> {
             self.error(kind, pos);
             for (_, _, value) in fields {
                 self.expr(value);
+            }
+            if let Some(base) = base {
+                self.expr(base);
             }
             return Type::Error;
         };
@@ -1975,6 +1988,15 @@ impl<'a> Checker<'a> {
                 bind(ty, found, &mut bindings);
             }
         }
+        let generic = Type::Named(
+            name.to_string(),
+            info.params.iter().map(|p| param(p)).collect(),
+        );
+        let base = base.map(|base| {
+            let found = self.expr(base);
+            bind(&generic, &found, &mut bindings);
+            (found, value_pos(base))
+        });
         for (i, (field, field_pos, value)) in fields.iter().enumerate() {
             if fields[..i].iter().any(|(other, _, _)| other == field) {
                 self.error(CheckErrorKind::DuplicateField(field.clone()), *field_pos);
@@ -1988,8 +2010,11 @@ impl<'a> Checker<'a> {
                 self.error(kind, *field_pos);
             }
         }
+        if let Some((found, base_pos)) = &base {
+            self.expect(&substitute(&generic, &bindings), found, *base_pos);
+        }
         for (field, _) in declared {
-            if !fields.iter().any(|(given, _, _)| given == field) {
+            if base.is_none() && !fields.iter().any(|(given, _, _)| given == field) {
                 let kind = CheckErrorKind::MissingField {
                     field: field.clone(),
                     name: name.to_string(),
@@ -3601,6 +3626,23 @@ mod tests {
         assert_eq!(
             error("struct P { x: int } let p: P = 1; p"),
             "1:32: expected P, found int"
+        );
+        assert_eq!(
+            error("struct P { x: int } let x = \"s\"; P { x }"),
+            "1:38: expected int, found str"
+        );
+        assert_eq!(
+            error("struct P { x: int } struct Q { x: int } let q = Q { x: 1 }; P { ..q }"),
+            "1:67: expected P, found Q"
+        );
+        // The value after `..` has the type of the whole literal.
+        assert_eq!(
+            error(
+                "struct Pair<A, B> { a: A, b: B }
+                 let s = Pair { a: 1, b: \"s\" };
+                 Pair { a: \"x\", ..s }"
+            ),
+            "3:35: expected Pair<str, str>, found Pair<int, str>"
         );
     }
 
