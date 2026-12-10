@@ -566,21 +566,42 @@ impl Parser {
     fn variant(&mut self) -> Result<Variant, ParseError> {
         let pos = self.peek_pos();
         let name = self.ident("variant name")?;
-        let fields = if self.peek() == &Token::LParen {
-            self.advance();
-            // `A()` would be a function that makes `A`, unlike `A`.
-            if self.peek() == &Token::RParen {
-                return Err(ParseErrorKind::Expected {
-                    what: "type",
-                    found: Token::RParen,
+        let (fields, names) = match self.peek() {
+            Token::LParen => {
+                self.advance();
+                // `A()` would be a function that makes `A`, unlike `A`.
+                if self.peek() == &Token::RParen {
+                    return Err(ParseErrorKind::Expected {
+                        what: "type",
+                        found: Token::RParen,
+                    }
+                    .at(self.peek_pos()));
                 }
-                .at(self.peek_pos()));
+                (self.list(Token::RParen, Self::ty)?, Vec::new())
             }
-            self.list(Token::RParen, Self::ty)?
-        } else {
-            Vec::new()
+            Token::LBrace => {
+                self.advance();
+                // Without fields, `A {}` would be `A` written another way.
+                if self.peek() == &Token::RBrace {
+                    return Err(ParseErrorKind::Expected {
+                        what: "field name",
+                        found: Token::RBrace,
+                    }
+                    .at(self.peek_pos()));
+                }
+                let fields = self.list(Token::RBrace, Self::field)?;
+                (fields.into_iter())
+                    .map(|field| (field.ty, (field.name, field.pos)))
+                    .unzip()
+            }
+            _ => (Vec::new(), Vec::new()),
         };
-        Ok(Variant { name, pos, fields })
+        Ok(Variant {
+            name,
+            pos,
+            fields,
+            names,
+        })
     }
 
     fn field(&mut self) -> Result<Field, ParseError> {
@@ -1272,10 +1293,14 @@ impl Parser {
         Ok(Pattern { kind, pos })
     }
 
-    // `::A` or `::A(x, _)` after the name of an enum in a pattern.
+    // `::A`, `::A(x, _)` or `::A { x, .. }` after the name of an enum in a
+    // pattern.
     fn variant_pattern(&mut self, name: String) -> Result<PatternKind, ParseError> {
         self.advance();
         let variant = self.ident("variant name after '::'")?;
+        if self.peek() == &Token::LBrace {
+            return self.struct_pattern(qualified_name(&name, &variant), Self::pattern);
+        }
         let fields = if self.peek() == &Token::LParen {
             self.advance();
             self.list(Token::RParen, Self::pattern)?
@@ -1549,7 +1574,8 @@ impl Parser {
     }
 
     // A variable, a function such as `P::new`, a variant such as `E::A`, or
-    // a struct literal such as `P { x: 1 }`, starting with `name`.
+    // a literal of a struct or a variant with named fields, such as
+    // `P { x: 1 }` or `E::A { x: 1 }`, starting with `name`.
     fn named(&mut self, mut name: String, pos: Pos) -> Result<Expr, ParseError> {
         let path = self.peek() == &Token::ColonColon;
         if path {
@@ -1557,7 +1583,7 @@ impl Parser {
             let item = self.ident("name after '::'")?;
             name = qualified_name(&name, &item);
         }
-        if self.peek() == &Token::LBrace && self.struct_literals && !path {
+        if self.peek() == &Token::LBrace && self.struct_literals {
             self.advance();
             let (fields, base) = self.struct_fields()?;
             Ok(ExprKind::Struct { name, fields, base }.at(pos))
@@ -1937,7 +1963,10 @@ mod tests {
             }
             Stmt::Enum(decl) => {
                 decl.pos = NO_POS;
-                decl.variants.iter_mut().for_each(|v| v.pos = NO_POS);
+                for variant in &mut decl.variants {
+                    variant.pos = NO_POS;
+                    variant.names.iter_mut().for_each(|(_, pos)| *pos = NO_POS);
+                }
             }
         }
     }
@@ -3548,6 +3577,7 @@ mod tests {
             name: name.to_string(),
             pos: NO_POS,
             fields,
+            names: Vec::new(),
         };
         let shape = named("Shape");
         assert_eq!(
@@ -3577,6 +3607,35 @@ mod tests {
                 call("Shape::Circle", vec![int(1)]),
                 var("Shape::Empty")
             ))
+        );
+    }
+
+    #[test]
+    fn named_variant_fields() {
+        let Stmt::Enum(decl) = &parse_program("enum E { A { x: int, y: str } }")
+            .unwrap()
+            .stmts[0]
+        else {
+            panic!("expected an enum");
+        };
+        let a = &decl.variants[0];
+        assert_eq!(a.fields, [Type::Int, Type::Str]);
+        assert_eq!(
+            a.names,
+            [("x".to_string(), NO_POS), ("y".to_string(), NO_POS)]
+        );
+        assert_eq!(
+            parse("E::A { x: 1, y }"),
+            Ok(literal("E::A", vec![("x", int(1)), ("y", var("y"))]))
+        );
+        let kind = PatternKind::Struct {
+            name: "E::A".to_string(),
+            fields: vec![("x".to_string(), NO_POS, pattern(PatternKind::Int(0)))],
+            rest: true,
+        };
+        assert_eq!(
+            parse("match e { E::A { x: 0, .. } => 1 }"),
+            Ok(match_expr(var("e"), vec![(kind, int(1))]))
         );
     }
 
@@ -5136,10 +5195,6 @@ mod tests {
             parse_program("P::f = 1;"),
             Err(at(ParseErrorKind::Unexpected(Token::Eq), 1, 6))
         );
-        assert_eq!(
-            parse_program("let x = P::f {};"),
-            Err(at(expected("';'", Token::LBrace), 1, 14))
-        );
     }
 
     #[test]
@@ -5253,6 +5308,14 @@ mod tests {
         assert_eq!(
             parse_program("fn f() { enum E { A } }"),
             Err(at(ParseErrorKind::NestedEnum, 1, 10))
+        );
+        assert_eq!(
+            errors("enum E { A {} }")[0],
+            "1:13: expected field name, found '}'"
+        );
+        assert_eq!(
+            errors("enum E { A { x } }")[0],
+            "1:16: expected ':', found '}'"
         );
     }
 

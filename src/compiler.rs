@@ -32,12 +32,17 @@ pub fn compile(program: &Program, resolved: &Resolved, scope: &Scope) -> Bytecod
             variants: decl
                 .variants
                 .iter()
-                .map(|v| (v.name.clone(), v.fields.len()))
+                .map(|v| {
+                    (
+                        v.name.clone(),
+                        v.names.iter().map(|(n, _)| n.clone()).collect(),
+                    )
+                })
                 .collect(),
         });
         for (i, variant) in decl.variants.iter().enumerate() {
-            if !variant.fields.is_empty() {
-                constructors.push(constructor(&def, i, variant.pos));
+            if !variant.fields.is_empty() && variant.names.is_empty() {
+                constructors.push(constructor(&def, i, variant.fields.len(), variant.pos));
             }
         }
         enums.push(def);
@@ -107,15 +112,16 @@ fn function(
 
 // A variant with fields is also a function that makes it, as in
 // `let f = Shape::Circle;`.
-fn constructor(def: &Rc<EnumDef>, variant: usize, pos: Pos) -> Rc<Function> {
-    let (name, count) = &def.variants[variant];
+fn constructor(def: &Rc<EnumDef>, variant: usize, count: usize, pos: Pos) -> Rc<Function> {
+    let (name, _) = &def.variants[variant];
     let mut chunk = Chunk::default();
-    for slot in 0..*count {
+    for slot in 0..count {
         chunk.emit(Op::GetLocal(slot), pos);
     }
     let op = Op::Enum {
         def: Rc::clone(def),
         variant,
+        fields: (0..count).collect(),
     };
     chunk.emit(op, pos);
     chunk.emit(Op::Return, pos);
@@ -200,10 +206,18 @@ fn ways<'p>(
             }
             ways
         }
-        // Likewise any struct of the type has the fields.
+        // Likewise any struct of the type has the fields, but a variant is
+        // tested first.
         PatternKind::Struct {
-            fields: patterns, ..
+            name,
+            fields: patterns,
+            ..
         } => {
+            if name.contains("::") {
+                for way in &mut ways {
+                    way.tests.push((path.to_vec(), pattern));
+                }
+            }
             for (_, pos, field) in patterns {
                 let place = *fields.get(pos).expect(RESOLVED);
                 ways = self::ways(field, &[path, &[place]].concat(), ways, fields);
@@ -316,11 +330,12 @@ impl<'a> Compiler<'a> {
         Some(Op::Enum {
             def: Rc::clone(def),
             variant,
+            fields: Vec::new(),
         })
     }
 
     // The enum of a variant such as `Shape::Circle`, and its place there.
-    fn variant(&self, name: &str) -> Option<(&Rc<EnumDef>, usize)> {
+    fn variant(&self, name: &str) -> Option<(&'a Rc<EnumDef>, usize)> {
         let (ty, name) = name.split_once("::")?;
         let def = self.enums.iter().find(|def| def.name == ty)?;
         let variant = def.variants.iter().position(|(v, _)| v == name)?;
@@ -413,28 +428,34 @@ impl<'a> Compiler<'a> {
                 self.chunk.emit(op, pos);
             }
             ExprKind::Struct { name, fields, base } => {
-                let def = self
-                    .structs
-                    .iter()
-                    .find(|def| &def.name == name)
-                    .expect(RESOLVED);
+                let variant = self.variant(name);
+                let def = self.structs.iter().find(|def| &def.name == name);
+                let names = match variant {
+                    Some((def, variant)) => &def.variants[variant].1,
+                    None => &def.expect(RESOLVED).fields,
+                };
                 let mut places = Vec::new();
                 for (field, _, value) in fields {
                     self.expr(value);
                     self.temps += 1;
-                    let place = def.fields.iter().position(|f| f == field);
+                    let place = names.iter().position(|f| f == field);
                     places.push(place.expect(RESOLVED));
                 }
                 self.temps -= fields.len();
-                let op = match base {
-                    Some(base) => {
+                let op = match (base, variant) {
+                    (Some(base), _) => {
                         self.temps += fields.len();
                         self.expr(base);
                         self.temps -= fields.len();
                         Op::StructUpdate(places)
                     }
-                    None => Op::Struct {
+                    (None, Some((def, variant))) => Op::Enum {
                         def: Rc::clone(def),
+                        variant,
+                        fields: places,
+                    },
+                    (None, None) => Op::Struct {
+                        def: Rc::clone(def.expect(RESOLVED)),
                         fields: places,
                     },
                 };
@@ -680,7 +701,7 @@ impl<'a> Compiler<'a> {
             }
             for (path, test) in &way.tests {
                 let checks = match &test.kind {
-                    PatternKind::Variant { name, .. } => {
+                    PatternKind::Variant { name, .. } | PatternKind::Struct { name, .. } => {
                         let (_, variant) = self.variant(name).expect(RESOLVED);
                         vec![vec![Op::IsVariant(variant)]]
                     }
@@ -1832,7 +1853,7 @@ mod tests {
     fn pop_compiles_to_instruction() {
         let option = EnumDef {
             name: "Option".to_string(),
-            variants: vec![("None".to_string(), 0), ("Some".to_string(), 1)],
+            variants: vec![("None".to_string(), vec![]), ("Some".to_string(), vec![])],
         };
         assert_eq!(
             code("enum Option<T> { None, Some(T) } let mut a = [[1]]; a[0].pop();"),

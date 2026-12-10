@@ -11,7 +11,6 @@
 
 ## Enums
 - [ ] Other patterns that match any value in `let` and `for`, such as the variant of an enum that has only one
-- [ ] Variants with named fields, such as `Rect { w: int, h: int }`
 
 ## Closures
 - [ ] Parameter types taken from how the closure is used later, as in `let f = |x| x; f(1)`

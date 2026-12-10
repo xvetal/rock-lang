@@ -62,11 +62,12 @@ pub struct Enum {
     pub fields: Vec<Value>,
 }
 
-// The names of the variants, each with its number of fields.
+// The names of the variants, each with the names of its fields if they
+// have them.
 #[derive(Debug, PartialEq)]
 pub struct EnumDef {
     pub name: String,
-    pub variants: Vec<(String, usize)>,
+    pub variants: Vec<(String, Vec<String>)>,
 }
 
 impl fmt::Display for Value {
@@ -100,21 +101,14 @@ impl fmt::Display for Value {
                 write!(f, ")")
             }
             Value::Struct(value) => {
-                write!(f, "{} {{", value.def.name)?;
-                for (i, (name, field)) in value.def.fields.iter().zip(&value.fields).enumerate() {
-                    if i > 0 {
-                        write!(f, ",")?;
-                    }
-                    write!(f, " {name}: ")?;
-                    write_inner(f, field)?;
-                }
-                if !value.fields.is_empty() {
-                    write!(f, " ")?;
-                }
-                write!(f, "}}")
+                write_named(f, &value.def.name, &value.def.fields, &value.fields)
             }
             Value::Enum(value) => {
-                write!(f, "{}", value.def.variants[value.variant].0)?;
+                let (name, names) = &value.def.variants[value.variant];
+                if !names.is_empty() {
+                    return write_named(f, name, names, &value.fields);
+                }
+                write!(f, "{name}")?;
                 if value.fields.is_empty() {
                     return Ok(());
                 }
@@ -133,6 +127,27 @@ impl fmt::Display for Value {
             Value::Ref(_) => write!(f, "<ref>"),
         }
     }
+}
+
+// `P { x: 1, y: 2 }`, or `P {}` without fields.
+fn write_named(
+    f: &mut fmt::Formatter,
+    name: &str,
+    names: &[String],
+    fields: &[Value],
+) -> fmt::Result {
+    write!(f, "{name} {{")?;
+    for (i, (name, field)) in names.iter().zip(fields).enumerate() {
+        if i > 0 {
+            write!(f, ",")?;
+        }
+        write!(f, " {name}: ")?;
+        write_inner(f, field)?;
+    }
+    if !fields.is_empty() {
+        write!(f, " ")?;
+    }
+    write!(f, "}}")
 }
 
 // Quotes keep `["a, b"]` apart from `["a", "b"]`, and `['1']` from `[1]`.

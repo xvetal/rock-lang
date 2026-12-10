@@ -521,8 +521,10 @@ pub struct EnumDecl {
 pub struct Variant {
     pub name: String,
     pub pos: Pos,
-    // The types of its fields, which have no names.
     pub fields: Vec<Type>,
+    // The names of the fields, as in `Rect { w: int, h: int }`, or none, as
+    // in `Circle(int)`.
+    pub names: Vec<(String, Pos)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

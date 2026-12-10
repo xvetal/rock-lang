@@ -86,6 +86,9 @@ pub enum CheckErrorKind {
     },
     NotAStruct(String),
     NotAVariant(String),
+    NamedFields(String),
+    UnnamedFields(String),
+    UpdateVariant(String),
     PatternFields {
         name: String,
         expected: usize,
@@ -205,6 +208,13 @@ impl fmt::Display for CheckErrorKind {
             }
             CheckErrorKind::NotAStruct(name) => write!(f, "{name} is not a struct"),
             CheckErrorKind::NotAVariant(name) => write!(f, "{name} is not a variant"),
+            CheckErrorKind::NamedFields(name) => {
+                write!(f, "{name} has named fields: write {name} {{ ... }}")
+            }
+            CheckErrorKind::UnnamedFields(name) => write!(f, "{name} has no named fields"),
+            CheckErrorKind::UpdateVariant(name) => {
+                write!(f, "only a struct takes fields with .., not {name}")
+            }
             CheckErrorKind::PatternFields {
                 name,
                 expected,
@@ -363,8 +373,15 @@ struct TypeInfo {
 #[derive(Debug, Clone)]
 enum TypeKind {
     Struct(Vec<(String, Type)>),
-    // Each variant with the types of its fields.
-    Enum(Vec<(String, Vec<Type>)>),
+    Enum(Vec<VariantInfo>),
+}
+
+#[derive(Debug, Clone)]
+struct VariantInfo {
+    name: String,
+    fields: Vec<Type>,
+    // Empty if the fields have no names, as in `Circle(int)`.
+    names: Vec<String>,
 }
 
 impl TypeInfo {
@@ -385,7 +402,7 @@ impl TypeInfo {
     fn parts(&self) -> Vec<&Type> {
         match &self.kind {
             TypeKind::Struct(fields) => fields.iter().map(|(_, ty)| ty).collect(),
-            TypeKind::Enum(variants) => variants.iter().flat_map(|(_, fields)| fields).collect(),
+            TypeKind::Enum(variants) => variants.iter().flat_map(|v| &v.fields).collect(),
         }
     }
 
@@ -400,9 +417,11 @@ impl TypeInfo {
             TypeKind::Enum(variants) => TypeKind::Enum(
                 variants
                     .iter()
-                    .map(|(name, fields)| {
-                        let fields = fields.iter().map(|ty| resolve(ty, types)).collect();
-                        (name.clone(), fields)
+                    .map(|variant| VariantInfo {
+                        fields: (variant.fields.iter())
+                            .map(|ty| resolve(ty, types))
+                            .collect(),
+                        ..variant.clone()
                     })
                     .collect(),
             ),
@@ -410,8 +429,9 @@ impl TypeInfo {
     }
 
     // The type of each variant that a function makes, such as
-    // `fn(int) -> Shape` for `Shape::Circle`, and of each other one, which
-    // is a value, such as `Shape` for `Shape::Empty`.
+    // `fn(int) -> Shape` for `Shape::Circle`, and of each one without fields,
+    // which is a value, such as `Shape` for `Shape::Empty`. A variant with
+    // named fields is made only with a literal.
     fn variants(&self) -> Vec<(String, Type)> {
         let TypeKind::Enum(variants) = &self.kind else {
             return Vec::new();
@@ -420,12 +440,13 @@ impl TypeInfo {
         let ty = Type::Named(self.name.clone(), args);
         variants
             .iter()
-            .map(|(variant, fields)| {
-                let name = qualified_name(&self.name, variant);
-                if fields.is_empty() {
+            .filter(|variant| variant.names.is_empty())
+            .map(|variant| {
+                let name = qualified_name(&self.name, &variant.name);
+                if variant.fields.is_empty() {
                     (name, ty.clone())
                 } else {
-                    let params = fields.clone();
+                    let params = variant.fields.clone();
                     let ret = Box::new(ty.clone());
                     let mutable = false;
                     (
@@ -623,11 +644,21 @@ fn declare_types(program: &Program, env: &Env) -> (Vec<TypeInfo>, Vec<CheckError
                         let kind = CheckErrorKind::DuplicateVariant(variant.name.clone());
                         errors.push(kind.at(variant.pos));
                     }
+                    for (j, (field, field_pos)) in variant.names.iter().enumerate() {
+                        if variant.names[..j].iter().any(|(other, _)| other == field) {
+                            let kind = CheckErrorKind::DuplicateField(field.clone());
+                            errors.push(kind.at(*field_pos));
+                        }
+                    }
                 }
                 let variants = decl
                     .variants
                     .iter()
-                    .map(|variant| (variant.name.clone(), variant.fields.clone()))
+                    .map(|variant| VariantInfo {
+                        name: variant.name.clone(),
+                        fields: variant.fields.clone(),
+                        names: variant.names.iter().map(|(name, _)| name.clone()).collect(),
+                    })
                     .collect();
                 (
                     &decl.name,
@@ -978,9 +1009,12 @@ fn cases(types: &[TypeInfo], ty: &Type) -> Option<Cases> {
                     Some(vec![only])
                 }
                 TypeKind::Enum(variants) => {
-                    let cases = variants.iter().map(|(variant, fields)| {
-                        let fields = fields.iter().map(|ty| info.part(ty, args)).collect();
-                        case(qualified_name(name, variant), fields)
+                    let cases = variants.iter().map(|variant| Case {
+                        name: qualified_name(name, &variant.name),
+                        fields: (variant.fields.iter())
+                            .map(|ty| info.part(ty, args))
+                            .collect(),
+                        names: variant.names.clone(),
                     });
                     Some(cases.collect())
                 }
@@ -1897,9 +1931,12 @@ impl<'a> Checker<'a> {
             None => Err(CheckErrorKind::UnknownType(enum_name.to_string())),
         };
         let found = variants.and_then(|variants| {
-            let index = variants.iter().position(|(v, _)| v == variant);
+            let index = variants.iter().position(|v| v.name == variant);
             let index = index.ok_or_else(|| CheckErrorKind::NotAVariant(name.to_string()))?;
-            Ok((index, &variants[index].1))
+            if !variants[index].names.is_empty() {
+                return Err(CheckErrorKind::NamedFields(name.to_string()));
+            }
+            Ok((index, &variants[index].fields))
         });
         let (index, declared) = match found {
             Ok(found) => found,
@@ -1942,7 +1979,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    // A struct has one case, with its fields in the order of the declaration.
+    // A struct pattern such as `P { x, .. }` or `Shape::Rect { w, .. }`.
     fn struct_pattern(
         &mut self,
         name: &str,
@@ -1951,24 +1988,20 @@ impl<'a> Checker<'a> {
         ty: &Type,
         pos: Pos,
     ) -> Pat {
-        let types = self.types;
-        let info = types.iter().find(|s| s.name == name);
-        let Some(TypeKind::Struct(declared)) = info.map(|info| &info.kind) else {
-            let kind = match info {
-                Some(_) => CheckErrorKind::NotAStruct(name.to_string()),
-                None => CheckErrorKind::UnknownType(name.to_string()),
-            };
-            self.error(kind, pos);
-            for (_, _, field) in fields {
-                self.pattern(field, &Type::Error);
+        let (info, case, declared) = match self.named_fields(name) {
+            Ok(found) => found,
+            Err(kind) => {
+                self.error(kind, pos);
+                for (_, _, field) in fields {
+                    self.pattern(field, &Type::Error);
+                }
+                return Pat::NOTHING;
             }
-            return Pat::NOTHING;
         };
-        let info = info.expect("a struct is declared");
         // The fields of a value of another type are not known, and its
         // error is reported once.
         let (is_struct, args) = match ty {
-            Type::Named(ty, args) if ty == name => (true, args.clone()),
+            Type::Named(ty, args) if *ty == info.name => (true, args.clone()),
             _ => (false, vec![Type::Error; info.params.len()]),
         };
         let mut pats = vec![Pat::Any; declared.len()];
@@ -1989,7 +2022,7 @@ impl<'a> Checker<'a> {
                 self.error(kind, *field_pos);
             }
         }
-        for (field, _) in declared {
+        for (field, _) in &declared {
             if !rest && !fields.iter().any(|(given, _, _)| given == field) {
                 let kind = CheckErrorKind::MissingField {
                     field: field.clone(),
@@ -1999,9 +2032,9 @@ impl<'a> Checker<'a> {
             }
         }
         if is_struct {
-            Pat::Case(0, pats)
+            Pat::Case(case, pats)
         } else {
-            let expected = Type::Named(name.to_string(), vec![Type::Never; args.len()]);
+            let expected = Type::Named(info.name.clone(), vec![Type::Never; args.len()]);
             self.expect(ty, &expected, pos);
             Pat::NOTHING
         }
@@ -2078,23 +2111,24 @@ impl<'a> Checker<'a> {
         base: Option<&Expr>,
         pos: Pos,
     ) -> Type {
-        let types = self.types;
-        let info = types.iter().find(|s| s.name == name);
-        let Some(TypeKind::Struct(declared)) = info.map(|info| &info.kind) else {
-            let kind = match info {
-                Some(_) => CheckErrorKind::NotAStruct(name.to_string()),
-                None => CheckErrorKind::UnknownType(name.to_string()),
-            };
-            self.error(kind, pos);
-            for (_, _, value) in fields {
-                self.expr(value);
+        let (info, _, declared) = match self.named_fields(name) {
+            Ok(found) => found,
+            Err(kind) => {
+                self.error(kind, pos);
+                for (_, _, value) in fields {
+                    self.expr(value);
+                }
+                if let Some(base) = base {
+                    self.expr(base);
+                }
+                return Type::Error;
             }
-            if let Some(base) = base {
-                self.expr(base);
-            }
-            return Type::Error;
         };
-        let info = info.expect("a struct is declared");
+        if let Some(base) = base
+            && name.contains("::")
+        {
+            self.error(CheckErrorKind::UpdateVariant(name.to_string()), base.pos);
+        }
         let found: Vec<Type> = fields
             .iter()
             .map(|(_, _, value)| self.expr(value))
@@ -2106,7 +2140,7 @@ impl<'a> Checker<'a> {
             }
         }
         let generic = Type::Named(
-            name.to_string(),
+            info.name.clone(),
             info.params.iter().map(|p| param(p)).collect(),
         );
         let base = base.map(|base| {
@@ -2130,7 +2164,7 @@ impl<'a> Checker<'a> {
         if let Some((found, base_pos)) = &base {
             self.expect(&substitute(&generic, &bindings), found, *base_pos);
         }
-        for (field, _) in declared {
+        for (field, _) in &declared {
             if base.is_none() && !fields.iter().any(|(given, _, _)| given == field) {
                 let kind = CheckErrorKind::MissingField {
                     field: field.clone(),
@@ -2143,7 +2177,43 @@ impl<'a> Checker<'a> {
             .params
             .iter()
             .map(|name| substitute(&param(name), &bindings));
-        Type::Named(name.to_string(), args.collect())
+        Type::Named(info.name.clone(), args.collect())
+    }
+
+    // The type that a literal or a pattern such as `P { .. }` or
+    // `Shape::Rect { .. }` names, the case of it that `Pat` gives, and its
+    // fields in the order of the declaration.
+    #[allow(clippy::type_complexity)]
+    fn named_fields(
+        &self,
+        name: &str,
+    ) -> Result<(&'a TypeInfo, usize, Vec<(String, Type)>), CheckErrorKind> {
+        let (ty, variant) = match name.split_once("::") {
+            Some((ty, variant)) => (ty, Some(variant)),
+            None => (name, None),
+        };
+        let types = self.types;
+        let info = (types.iter().find(|s| s.name == ty))
+            .ok_or_else(|| CheckErrorKind::UnknownType(ty.to_string()))?;
+        match (&info.kind, variant) {
+            (TypeKind::Struct(fields), None) => Ok((info, 0, fields.clone())),
+            (TypeKind::Enum(_), None) => Err(CheckErrorKind::NotAStruct(name.to_string())),
+            (TypeKind::Struct(_), Some(_)) => Err(CheckErrorKind::NotAVariant(name.to_string())),
+            (TypeKind::Enum(variants), Some(variant)) => {
+                let index = (variants.iter().position(|v| v.name == variant)).ok_or_else(|| {
+                    CheckErrorKind::UnknownVariant {
+                        variant: variant.to_string(),
+                        name: ty.to_string(),
+                    }
+                })?;
+                let variant = &variants[index];
+                if variant.names.is_empty() {
+                    return Err(CheckErrorKind::UnnamedFields(name.to_string()));
+                }
+                let fields = variant.names.iter().cloned().zip(variant.fields.clone());
+                Ok((info, index, fields.collect()))
+            }
+        }
     }
 
     // `bindings` are the types known for the type parameters of a declared
@@ -2513,6 +2583,10 @@ impl<'a> Checker<'a> {
                 function: item,
                 name,
             },
+            // Only a variant with named fields is not a value.
+            Some(TypeKind::Enum(variants)) if variants.iter().any(|v| v.name == item) => {
+                CheckErrorKind::NamedFields(qualified_name(&name, &item))
+            }
             Some(TypeKind::Enum(_)) => CheckErrorKind::UnknownVariant {
                 variant: item,
                 name,
@@ -4321,6 +4395,62 @@ mod tests {
         assert_eq!(
             error(&format!("{e}while let E::A(x) = E::B {{ x; }} x")),
             "1:54: undefined variable: x"
+        );
+    }
+
+    #[test]
+    fn named_variant_errors() {
+        let s = "enum S { C(int), R { w: int, h: int }, E } ";
+        assert_eq!(
+            error(&format!("{s}S::R(1, 2);")),
+            "1:44: S::R has named fields: write S::R { ... }"
+        );
+        assert_eq!(
+            error(&format!("{s}let f = S::R;")),
+            "1:52: S::R has named fields: write S::R { ... }"
+        );
+        assert_eq!(
+            error(&format!("{s}S::R {{ w: 1 }};")),
+            "1:44: missing field h in S::R"
+        );
+        assert_eq!(
+            error(&format!("{s}S::R {{ w: 1, h: true }};")),
+            "1:60: expected int, found bool"
+        );
+        assert_eq!(
+            error(&format!("{s}S::C {{ w: 1 }};")),
+            "1:44: S::C has no named fields"
+        );
+        assert_eq!(
+            error(&format!("{s}S::X {{ w: 1 }};")),
+            "1:44: no variant or function X on S"
+        );
+        assert_eq!(
+            error(&format!("{s}let r = S::E; S::R {{ w: 2, ..r }};")),
+            "1:73: only a struct takes fields with .., not S::R"
+        );
+        assert_eq!(
+            error(&format!("{s}match S::E {{ S::R(a, b) => 1, _ => 2 }};")),
+            "1:57: S::R has named fields: write S::R { ... }"
+        );
+        assert_eq!(
+            error(&format!("{s}match S::E {{ S::C {{ w }} => 1, _ => 2 }};")),
+            "1:57: S::C has no named fields"
+        );
+        assert_eq!(
+            error(&format!(
+                "{s}match S::E {{ S::R {{ w: 0, .. }} => 1, S::C(_) | S::E => 2 }};"
+            )),
+            "1:44: match is not exhaustive: S::R { w: ..=-1, h: _ }, S::R { w: 1.., h: _ } are not covered"
+        );
+        assert_eq!(
+            error("enum T { A { x: int, x: int } }"),
+            "1:22: duplicate field: x"
+        );
+        assert_eq!(error("enum T { A { x: T } }"), "1:6: recursive type: T");
+        assert_eq!(
+            error("struct P { x: int } P::x { x: 1 };"),
+            "1:21: P::x is not a variant"
         );
     }
 

@@ -185,15 +185,8 @@ impl<W: Write> Vm<W> {
                     self.stack.push(Value::Tuple(Rc::new(items)));
                 }
                 Op::Struct { def, fields } => {
-                    let values = self.stack.split_off(self.stack.len() - fields.len());
-                    let mut ordered = vec![Value::Unit; fields.len()];
-                    for (value, place) in values.into_iter().zip(fields) {
-                        ordered[place] = value;
-                    }
-                    let value = Struct {
-                        def,
-                        fields: ordered,
-                    };
+                    let fields = self.fields(&fields);
+                    let value = Struct { def, fields };
                     self.stack.push(Value::Struct(Rc::new(value)));
                 }
                 Op::StructUpdate(fields) => {
@@ -207,9 +200,12 @@ impl<W: Write> Vm<W> {
                     }
                     self.stack.push(Value::Struct(base));
                 }
-                Op::Enum { def, variant } => {
-                    let count = def.variants[variant].1;
-                    let fields = self.stack.split_off(self.stack.len() - count);
+                Op::Enum {
+                    def,
+                    variant,
+                    fields,
+                } => {
+                    let fields = self.fields(&fields);
                     let value = Enum {
                         def,
                         variant,
@@ -357,6 +353,17 @@ impl<W: Write> Vm<W> {
         self.stack
             .pop()
             .expect("the compiler keeps the stack balanced")
+    }
+
+    // Takes the values of fields in the order of a literal, where `places`
+    // gives the place of each one in the struct or the variant.
+    fn fields(&mut self, places: &[usize]) -> Vec<Value> {
+        let values = self.stack.split_off(self.stack.len() - places.len());
+        let mut fields = vec![Value::Unit; places.len()];
+        for (value, &place) in values.into_iter().zip(places) {
+            fields[place] = value;
+        }
+        fields
     }
 }
 
@@ -2115,6 +2122,40 @@ mod tests {
                  print(p.sum());"#
             ),
             "[1, 2, 12, 2]\n[\"origin\", \"axis\", \"first\", \"other\"]\n(\"s\", 1, true)\n3\n3\n"
+        );
+    }
+
+    #[test]
+    fn named_variant_fields() {
+        assert_eq!(
+            output(
+                r#"enum Shape { Circle(int), Rect { w: int, h: int }, Empty }
+                 let r = Shape::Rect { h: 2, w: 3 };
+                 print([Shape::Circle(1), r, Shape::Empty]);
+                 fn area(s: Shape) -> int {
+                     match s {
+                         Shape::Circle(r) => 3 * r * r,
+                         Shape::Rect { h: 0, .. } => 0,
+                         Shape::Rect { w, h } => w * h,
+                         Shape::Empty => 0,
+                     }
+                 }
+                 print(map([Shape::Circle(1), r, Shape::Rect { w: 5, h: 0 }, Shape::Empty], area));
+                 if let Shape::Rect { w, .. } = r { print(w); }
+                 let w = 7;
+                 let s = Shape::Rect { w, h: 1 };
+                 print([s == Shape::Rect { w: 7, h: 1 }, r < s]);
+                 enum Tree<T> { Leaf, Node { left: [Tree<T>], value: T } }
+                 print(Tree::Node { left: [Tree::Leaf], value: "x" });
+                 impl Shape {
+                     fn square(n: int) -> Self { Self::Rect { w: n, h: n } }
+                     fn wide(self) -> bool {
+                         match self { Self::Rect { w, h } => w > h, _ => false }
+                     }
+                 }
+                 print([Shape::square(2).wide(), r.wide()]);"#
+            ),
+            "[Circle(1), Rect { w: 3, h: 2 }, Empty]\n[3, 6, 0, 0]\n3\n[true, true]\nNode { left: [Leaf], value: \"x\" }\n[false, true]\n"
         );
     }
 
