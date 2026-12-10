@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-11
+
 ### Added
 - Block comments `/* ... */`, which can span lines and nest, so `/* a /* b */ c */` is one comment
 - Struct literals can write `Point { x, y }` for `Point { x: x, y: y }`, and `Point { x: 1, ..p }` takes the fields it leaves out from `p`, a value of the same type
