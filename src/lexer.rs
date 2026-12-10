@@ -186,6 +186,10 @@ pub fn tokenize(input: &str) -> Result<Vec<Located>, String> {
                 }
                 continue;
             }
+            '/' if eat(&mut chars, &mut pos, '*') => {
+                block_comment(&mut chars, &mut pos, start)?;
+                continue;
+            }
             '/' if eat(&mut chars, &mut pos, '=') => Token::SlashEq,
             '/' => Token::Slash,
             '%' if eat(&mut chars, &mut pos, '=') => Token::PercentEq,
@@ -281,6 +285,24 @@ pub fn tokenize(input: &str) -> Result<Vec<Located>, String> {
         pos: end,
     });
     Ok(tokens)
+}
+
+// Skips a comment after its `/*`. Comments nest, so `/* a /* b */ c */`
+// is one comment, and one can be put around code that has them.
+fn block_comment(chars: &mut Peekable<Chars>, pos: &mut Pos, start: Pos) -> Result<(), String> {
+    let mut depth = 1;
+    while depth > 0 {
+        let Some(c) = chars.next() else {
+            return Err(format!("{start}: unterminated comment"));
+        };
+        pos.advance(c);
+        if c == '/' && eat(chars, pos, '*') {
+            depth += 1;
+        } else if c == '*' && eat(chars, pos, '/') {
+            depth -= 1;
+        }
+    }
+    Ok(())
 }
 
 fn string(chars: &mut Peekable<Chars>, pos: &mut Pos, start: Pos) -> Result<String, String> {
@@ -405,6 +427,31 @@ mod tests {
             tokens("1 / 2 // 3"),
             Ok(vec![Token::Int(1), Token::Slash, Token::Int(2), Token::Eof])
         );
+    }
+
+    #[test]
+    fn skips_block_comments() {
+        assert_eq!(
+            tokens("1 /* one\n two */ + /**/ 2 /* a /* b */ c */ * 3 /*/ x */"),
+            Ok(vec![
+                Token::Int(1),
+                Token::Plus,
+                Token::Int(2),
+                Token::Star,
+                Token::Int(3),
+                Token::Eof
+            ])
+        );
+        assert_eq!(
+            tokens("1 /***/ / 2"),
+            Ok(vec![Token::Int(1), Token::Slash, Token::Int(2), Token::Eof])
+        );
+        let positions: Vec<String> = tokenize("/* x\n y */ 1")
+            .unwrap()
+            .iter()
+            .map(|t| t.pos.to_string())
+            .collect();
+        assert_eq!(positions, ["2:7", "2:8"]);
     }
 
     #[test]
@@ -892,6 +939,15 @@ mod tests {
             tokens("\"abc\\"),
             Err("1:1: unterminated string".to_string())
         );
+    }
+
+    #[test]
+    fn unterminated_comment() {
+        assert_eq!(
+            tokens("1 /* a /* b */"),
+            Err("1:3: unterminated comment".to_string())
+        );
+        assert_eq!(tokens("/*/"), Err("1:1: unterminated comment".to_string()));
     }
 
     #[test]
