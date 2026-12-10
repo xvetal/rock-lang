@@ -278,6 +278,13 @@ pub enum PatternKind {
         name: String,
         fields: Vec<Pattern>,
     },
+    // `P { x, y: 0, .. }`, with the patterns of the fields given and whether
+    // `..` leaves out the others. `x` alone is `x: x`.
+    Struct {
+        name: String,
+        fields: Vec<(String, Pos, Pattern)>,
+        rest: bool,
+    },
     // `(a, _)`, or `(a,)` with one item.
     Tuple(Vec<Pattern>),
     // `a | b`, which matches what any of the alternatives does.

@@ -2080,6 +2080,45 @@ mod tests {
     }
 
     #[test]
+    fn struct_patterns() {
+        assert_eq!(
+            output(
+                r#"struct P { x: int, y: int }
+                 struct Pair<A, B> { a: A, b: B }
+                 let p = P { x: 1, y: 2 };
+                 let P { x, y } = p;
+                 let P { y: mut b, .. } = p;
+                 b += 10;
+                 print([x, y, b, p.y]);
+                 fn quadrant(p: P) -> str {
+                     match p {
+                         P { x: 0, y: 0 } => "origin",
+                         P { x: 0, .. } | P { y: 0, .. } => "axis",
+                         P { x, y } if x > 0 && y > 0 => "first",
+                         _ => "other",
+                     }
+                 }
+                 let ps = [P { x: 0, y: 0 }, P { x: 0, y: 5 }, P { x: 1, y: 1 }, P { x: -1, y: 1 }];
+                 print(map(ps, quadrant));
+                 for Pair { a, b: (c, d) } in [Pair { a: "s", b: (1, true) }] {
+                     print((a, c, d));
+                 }
+                 if let Pair { a: Option::Some(n), .. } = (Pair { a: Option::Some(3), b: 0 }) {
+                     print(n);
+                 }
+                 impl P {
+                     fn sum(self) -> int {
+                         let Self { x, y } = self;
+                         x + y
+                     }
+                 }
+                 print(p.sum());"#
+            ),
+            "[1, 2, 12, 2]\n[\"origin\", \"axis\", \"first\", \"other\"]\n(\"s\", 1, true)\n3\n3\n"
+        );
+    }
+
+    #[test]
     fn functions_shadow_print() {
         assert_eq!(output("fn print(x: int) -> int { x } print(1);"), "");
     }

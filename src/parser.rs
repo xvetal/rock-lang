@@ -276,7 +276,7 @@ impl Parser {
 
     fn let_stmt(&mut self) -> Result<Stmt, ParseError> {
         self.advance();
-        if self.peek() == &Token::LParen {
+        if self.peek() == &Token::LParen || self.struct_ahead() {
             return self.let_tuple();
         }
         let mutable = self.mutable();
@@ -314,11 +314,24 @@ impl Parser {
         Ok(Stmt::LetTuple { pattern, ty, value })
     }
 
+    // Whether a struct pattern such as `P { x, y }` comes next.
+    fn struct_ahead(&self) -> bool {
+        matches!(self.peek(), Token::Ident(_) | Token::SelfType)
+            && self.tokens.get(self.pos + 1).map(|t| &t.token) == Some(&Token::LBrace)
+    }
+
     // A pattern that matches any value of its type: a name, `_`, or a tuple
-    // of such patterns, as in `(a, (b, _))`.
+    // or a struct of such patterns, as in `(a, P { x, y: (b, _) })`.
     fn tuple_binding(&mut self) -> Result<Pattern, ParseError> {
         let pos = self.peek_pos();
         let kind = match self.advance() {
+            Token::SelfType if self.peek() == &Token::LBrace => {
+                let name = self.self_name(pos)?;
+                self.nested(|p| p.struct_pattern(name, Self::tuple_binding))?
+            }
+            Token::Ident(name) if self.peek() == &Token::LBrace => {
+                self.nested(|p| p.struct_pattern(name, Self::tuple_binding))?
+            }
             Token::Ident(name) => {
                 let kind = binding_kind(name);
                 self.subpattern(kind, |p| p.nested(Self::tuple_binding))?
@@ -1112,6 +1125,7 @@ impl Parser {
         let var_pos = self.peek_pos();
         let pattern = match self.peek() {
             Token::LParen => Some(self.tuple_binding()?),
+            _ if self.struct_ahead() => Some(self.tuple_binding()?),
             _ => None,
         };
         let var = match pattern {
@@ -1222,6 +1236,13 @@ impl Parser {
                 let name = self.self_name(pos)?;
                 self.variant_pattern(name)?
             }
+            Token::SelfType if self.peek() == &Token::LBrace => {
+                let name = self.self_name(pos)?;
+                self.struct_pattern(name, Self::pattern)?
+            }
+            Token::Ident(name) if self.peek() == &Token::LBrace => {
+                self.struct_pattern(name, Self::pattern)?
+            }
             Token::Ident(name) if self.peek() == &Token::ColonColon => {
                 self.variant_pattern(name)?
             }
@@ -1265,6 +1286,59 @@ impl Parser {
             name: qualified_name(&name, &variant),
             fields,
         })
+    }
+
+    // `{ x, y: 0, .. }` after the name of a struct in a pattern, where
+    // `field` parses the patterns of the fields. `..` comes last without a
+    // comma after it, as in a struct literal.
+    fn struct_pattern(
+        &mut self,
+        name: String,
+        mut field: impl FnMut(&mut Self) -> Result<Pattern, ParseError>,
+    ) -> Result<PatternKind, ParseError> {
+        self.advance();
+        let mut fields = Vec::new();
+        let mut rest = false;
+        loop {
+            match self.peek() {
+                Token::RBrace => break,
+                Token::DotDot => {
+                    self.advance();
+                    rest = true;
+                    break;
+                }
+                _ => fields.push(self.field_pattern(&mut field)?),
+            }
+            if self.peek() != &Token::Comma {
+                break;
+            }
+            self.advance();
+        }
+        let what = if rest { "'}'" } else { "',' or '}'" };
+        self.expect(Token::RBrace, what)?;
+        Ok(PatternKind::Struct { name, fields, rest })
+    }
+
+    fn field_pattern(
+        &mut self,
+        field: impl FnOnce(&mut Self) -> Result<Pattern, ParseError>,
+    ) -> Result<(String, Pos, Pattern), ParseError> {
+        let pos = self.peek_pos();
+        if self.peek() == &Token::Mut {
+            self.advance();
+            let kind = self.mut_binding()?;
+            let PatternKind::Bind { name, .. } = &kind else {
+                unreachable!("mut_binding gives a binding");
+            };
+            return Ok((name.clone(), pos, Pattern { kind, pos }));
+        }
+        let name = self.ident("field name")?;
+        if self.peek() != &Token::Colon {
+            let kind = binding_kind(name.clone());
+            return Ok((name, pos, Pattern { kind, pos }));
+        }
+        self.advance();
+        Ok((name, pos, field(self)?))
     }
 
     // `@ pattern` after a name that `kind` binds, if there is one. `parse`
@@ -1810,6 +1884,12 @@ mod tests {
                 fields.iter_mut().for_each(strip_pattern)
             }
             PatternKind::Or(alternatives) => alternatives.iter_mut().for_each(strip_pattern),
+            PatternKind::Struct { fields, .. } => {
+                for (_, pos, field) in fields {
+                    *pos = NO_POS;
+                    strip_pattern(field);
+                }
+            }
             PatternKind::Bind {
                 subpattern: Some(subpattern),
                 ..
@@ -3624,6 +3704,44 @@ mod tests {
     }
 
     #[test]
+    fn struct_patterns() {
+        let field = |name: &str, kind| (name.to_string(), NO_POS, pattern(kind));
+        let bind = |name: &str, mutable| PatternKind::Bind {
+            name: name.to_string(),
+            mutable,
+            subpattern: None,
+        };
+        let kind = PatternKind::Struct {
+            name: "P".to_string(),
+            fields: vec![
+                field("x", bind("x", false)),
+                field("y", PatternKind::Int(0)),
+                field("z", bind("z", true)),
+            ],
+            rest: true,
+        };
+        assert_eq!(
+            parse("match p { P { x, y: 0, mut z, .. } => 1 }"),
+            Ok(match_expr(var("p"), vec![(kind, int(1))]))
+        );
+        // `let` and `for` take struct patterns that match any value.
+        let tuple = PatternKind::Tuple(vec![
+            pattern(bind("a", false)),
+            pattern(PatternKind::Wildcard),
+        ]);
+        let kind = PatternKind::Struct {
+            name: "P".to_string(),
+            fields: vec![field("x", bind("x", false)), field("y", tuple)],
+            rest: false,
+        };
+        let program = parse_program("let P { x, y: (a, _) } = p;").unwrap();
+        assert!(
+            matches!(&program.stmts[..], [Stmt::LetTuple { pattern, .. }] if pattern.kind == kind)
+        );
+        assert!(parse("for P { x, .. } in ps { x; }").is_ok());
+    }
+
+    #[test]
     fn qualified_names() {
         assert_eq!(parse("P::new(1)"), Ok(call("P::new", vec![int(1)])));
         assert_eq!(parse("P::new"), Ok(var("P::new")));
@@ -5198,6 +5316,26 @@ mod tests {
         assert_eq!(
             errors("while let x = P { a: 1 } {}")[0],
             "1:20: expected '}', found ':'"
+        );
+    }
+
+    #[test]
+    fn struct_pattern_errors() {
+        assert_eq!(
+            errors("let P { x: 0 } = p;")[0],
+            "1:12: expected name, '_', 'mut' or '(', found '0'"
+        );
+        assert_eq!(
+            errors("match p { P { .., x } => 1 }")[0],
+            "1:17: expected '}', found ','"
+        );
+        assert_eq!(
+            errors("match p { P { x y } => 1 }")[0],
+            "1:17: expected ',' or '}', found 'y'"
+        );
+        assert_eq!(
+            errors("match p { P { 0 } => 1 }")[0],
+            "1:15: expected field name, found '0'"
         );
     }
 

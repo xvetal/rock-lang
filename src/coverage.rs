@@ -31,15 +31,23 @@ impl Pat {
 #[derive(Debug, Clone)]
 pub enum Witness {
     Any,
-    Case(String, Vec<Witness>),
+    // A case with the names of its fields, if they have them, and what is
+    // in the fields.
+    Case(String, Vec<String>, Vec<Witness>),
 }
 
 impl fmt::Display for Witness {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Witness::Any => write!(f, "_"),
-            Witness::Case(name, fields) if fields.is_empty() => write!(f, "{name}"),
-            Witness::Case(name, fields) => {
+            Witness::Case(name, _, fields) if fields.is_empty() => write!(f, "{name}"),
+            Witness::Case(name, names, fields) if !names.is_empty() => {
+                let fields: Vec<String> = (names.iter().zip(fields))
+                    .map(|(name, field)| format!("{name}: {field}"))
+                    .collect();
+                write!(f, "{name} {{ {} }}", fields.join(", "))
+            }
+            Witness::Case(name, _, fields) => {
                 let fields: Vec<String> = fields.iter().map(ToString::to_string).collect();
                 // A tuple, whose case has no name, keeps the comma of `(x,)`.
                 let comma = if name.is_empty() && fields.len() == 1 {
@@ -54,8 +62,17 @@ impl fmt::Display for Witness {
 }
 
 // The values of a type that has few of them, with the types of their
-// fields: the variants of an enum, and `false` and `true`.
-pub type Cases = Vec<(String, Vec<Type>)>;
+// fields: the variants of an enum, `false` and `true`, and the only case of
+// a struct or a tuple.
+pub type Cases = Vec<Case>;
+
+#[derive(Debug, Clone)]
+pub struct Case {
+    pub name: String,
+    pub fields: Vec<Type>,
+    // Empty if the fields have no names.
+    pub names: Vec<String>,
+}
 
 // Looks for values that rows of patterns leave out. Each row has a pattern
 // for each value in a list of them, and `match` starts with one value.
@@ -130,16 +147,16 @@ impl<F: Fn(&Type) -> Option<Cases>> Search<F> {
             Pat::Or(alternatives) => self.alternatives(rows, alternatives, tail, types, top),
             Pat::Case(case, fields) => {
                 let cases = (self.cases)(ty).expect("a case of a type with cases");
-                let (name, field_types) = &cases[*case];
+                let case = &cases[*case];
                 let rows = specialize(&rows, head, fields.len());
                 let row = [fields, tail].concat();
-                let found = self.witnesses(&rows, &row, &[field_types, rest].concat(), false);
-                rebuild(found, name, fields.len())
+                let found = self.witnesses(&rows, &row, &[&case.fields, rest].concat(), false);
+                rebuild(found, &case.name, &case.names, fields.len())
             }
             Pat::Range(least, greatest) => self.range(&rows, *least, *greatest, tail, types),
             Pat::Literal(text) => {
                 let rows = specialize(&rows, head, 0);
-                rebuild(self.witnesses(&rows, tail, rest, false), text, 0)
+                rebuild(self.witnesses(&rows, tail, rest, false), text, &[], 0)
             }
             Pat::Any => self.any(&rows, tail, types, top),
         }
@@ -220,13 +237,15 @@ impl<F: Fn(&Type) -> Option<Cases>> Search<F> {
         if !top && !(0..cases.len()).any(used) {
             return prepend(&Witness::Any, others);
         }
-        for (case, (name, fields)) in cases.iter().enumerate() {
-            if used(case) {
-                let head = Pat::Case(case, vec![Pat::Any; fields.len()]);
+        for (i, case) in cases.iter().enumerate() {
+            let arity = case.fields.len();
+            if used(i) {
+                let head = Pat::Case(i, vec![Pat::Any; arity]);
                 let row = [&[head], tail].concat();
                 found.extend(self.witnesses(rows, &row, types, top));
             } else {
-                let head = Witness::Case(name.clone(), vec![Witness::Any; fields.len()]);
+                let fields = vec![Witness::Any; arity];
+                let head = Witness::Case(case.name.clone(), case.names.clone(), fields);
                 found.extend(prepend(&head, others.clone()));
             }
         }
@@ -264,7 +283,7 @@ impl<F: Fn(&Type) -> Option<Cases>> Search<F> {
             if (start, end) == (i64::MIN, i64::MAX) {
                 found.extend(prepend(&Witness::Any, witnesses));
             } else {
-                found.extend(rebuild(witnesses, &range_text(start, end), 0));
+                found.extend(rebuild(witnesses, &range_text(start, end), &[], 0));
             }
         }
         found
@@ -323,11 +342,17 @@ fn prepend(head: &Witness, found: Vec<Vec<Witness>>) -> Vec<Vec<Witness>> {
 }
 
 // Puts the first `arity` values of each of `found` together as the fields
-// of `name`.
-fn rebuild(found: Vec<Vec<Witness>>, name: &str, arity: usize) -> Vec<Vec<Witness>> {
+// of `name`, which have `names` if they have names.
+fn rebuild(
+    found: Vec<Vec<Witness>>,
+    name: &str,
+    names: &[String],
+    arity: usize,
+) -> Vec<Vec<Witness>> {
     let rebuilt = found.into_iter().map(|mut fields| {
         let rest = fields.split_off(arity);
-        [vec![Witness::Case(name.to_string(), fields)], rest].concat()
+        let case = Witness::Case(name.to_string(), names.to_vec(), fields);
+        [vec![case], rest].concat()
     });
     rebuilt.collect()
 }

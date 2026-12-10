@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::ast::{
@@ -160,7 +161,13 @@ struct Way<'p> {
 // Adds to each of `ways` what `pattern` needs of the part of the value that
 // `path` leads to. Each alternative of `|` makes copies of the ways, so `|`
 // inside fields multiplies their number.
-fn ways<'p>(pattern: &'p Pattern, path: &[usize], mut ways: Vec<Way<'p>>) -> Vec<Way<'p>> {
+// `fields` gives the place of each field of a struct pattern.
+fn ways<'p>(
+    pattern: &'p Pattern,
+    path: &[usize],
+    mut ways: Vec<Way<'p>>,
+    fields: &HashMap<Pos, usize>,
+) -> Vec<Way<'p>> {
     match &pattern.kind {
         PatternKind::Wildcard => ways,
         PatternKind::Bind {
@@ -170,26 +177,36 @@ fn ways<'p>(pattern: &'p Pattern, path: &[usize], mut ways: Vec<Way<'p>>) -> Vec
                 way.binds.push((path.to_vec(), name, pattern.pos));
             }
             match subpattern {
-                Some(subpattern) => self::ways(subpattern, path, ways),
+                Some(subpattern) => self::ways(subpattern, path, ways, fields),
                 None => ways,
             }
         }
         PatternKind::Or(alternatives) => (alternatives.iter())
-            .flat_map(|alternative| self::ways(alternative, path, ways.clone()))
+            .flat_map(|alternative| self::ways(alternative, path, ways.clone(), fields))
             .collect(),
-        PatternKind::Variant { fields, .. } => {
+        PatternKind::Variant { fields: items, .. } => {
             for way in &mut ways {
                 way.tests.push((path.to_vec(), pattern));
             }
-            for (i, field) in fields.iter().enumerate() {
-                ways = self::ways(field, &[path, &[i]].concat(), ways);
+            for (i, field) in items.iter().enumerate() {
+                ways = self::ways(field, &[path, &[i]].concat(), ways, fields);
             }
             ways
         }
         // Any tuple of the type has the items, so only they are tested.
         PatternKind::Tuple(items) => {
             for (i, item) in items.iter().enumerate() {
-                ways = self::ways(item, &[path, &[i]].concat(), ways);
+                ways = self::ways(item, &[path, &[i]].concat(), ways, fields);
+            }
+            ways
+        }
+        // Likewise any struct of the type has the fields.
+        PatternKind::Struct {
+            fields: patterns, ..
+        } => {
+            for (_, pos, field) in patterns {
+                let place = *fields.get(pos).expect(RESOLVED);
+                ways = self::ways(field, &[path, &[place]].concat(), ways, fields);
             }
             ways
         }
@@ -646,7 +663,7 @@ impl<'a> Compiler<'a> {
     // binds the names of the first one that fits. Gives the jumps to patch
     // to where the next arm starts.
     fn pattern(&mut self, slot: usize, pattern: &Pattern) -> Vec<usize> {
-        let ways = ways(pattern, &[], vec![Way::default()]);
+        let ways = ways(pattern, &[], vec![Way::default()], &self.resolved.fields);
         // Every way binds the same names, and binds them in this order, so
         // the variables take the same slots whichever way fits.
         let mut names: Vec<&str> = Vec::new();

@@ -5,7 +5,7 @@ use crate::ast::{
     Access, Arm, BinaryOp, Block, Bound, Expr, ExprKind, FnDecl, Iterable, Param, Pattern,
     PatternKind, Program, Stmt, Type, UnaryOp, qualified_name,
 };
-use crate::coverage::{Cases, Pat, Search, Witness};
+use crate::coverage::{Case, Cases, Pat, Search, Witness};
 use crate::lexer::Pos;
 use crate::prelude::OPTION;
 
@@ -957,24 +957,45 @@ fn block_value_pos(block: &Block, fallback: Pos) -> Pos {
 fn cases(types: &[TypeInfo], ty: &Type) -> Option<Cases> {
     match ty {
         Type::Bool => Some(vec![
-            ("false".to_string(), Vec::new()),
-            ("true".to_string(), Vec::new()),
+            case("false".to_string(), Vec::new()),
+            case("true".to_string(), Vec::new()),
         ]),
         // The name of the only case is left out when it is shown, as in
         // `(true, _)`.
-        Type::Tuple(parts) => Some(vec![(String::new(), parts.clone())]),
+        Type::Tuple(parts) => Some(vec![case(String::new(), parts.clone())]),
         Type::Named(name, args) => {
             let info = types.iter().find(|info| &info.name == name)?;
-            let TypeKind::Enum(variants) = &info.kind else {
-                return None;
-            };
-            let cases = variants.iter().map(|(variant, fields)| {
-                let fields = fields.iter().map(|ty| info.part(ty, args)).collect();
-                (qualified_name(name, variant), fields)
-            });
-            Some(cases.collect())
+            match &info.kind {
+                TypeKind::Struct(fields) => {
+                    let (names, fields): (Vec<String>, Vec<Type>) = (fields.iter())
+                        .map(|(field, ty)| (field.clone(), info.part(ty, args)))
+                        .unzip();
+                    let only = Case {
+                        name: name.clone(),
+                        fields,
+                        names,
+                    };
+                    Some(vec![only])
+                }
+                TypeKind::Enum(variants) => {
+                    let cases = variants.iter().map(|(variant, fields)| {
+                        let fields = fields.iter().map(|ty| info.part(ty, args)).collect();
+                        case(qualified_name(name, variant), fields)
+                    });
+                    Some(cases.collect())
+                }
+            }
         }
         _ => None,
+    }
+}
+
+// A case whose fields have no names.
+fn case(name: String, fields: Vec<Type>) -> Case {
+    Case {
+        name,
+        fields,
+        names: Vec::new(),
     }
 }
 
@@ -1844,6 +1865,9 @@ impl<'a> Checker<'a> {
             }
             PatternKind::Or(alternatives) => return self.alternatives(alternatives, ty),
             PatternKind::Tuple(items) => return self.tuple_pattern(items, ty, pos),
+            PatternKind::Struct { name, fields, rest } => {
+                return self.struct_pattern(name, fields, *rest, ty, pos);
+            }
             PatternKind::Int(_) | PatternKind::Range(..) => Type::Int,
             PatternKind::Bool(_) => Type::Bool,
             PatternKind::Str(_) => Type::Str,
@@ -1913,6 +1937,71 @@ impl<'a> Checker<'a> {
             Pat::Case(index, pats)
         } else {
             let expected = Type::Named(enum_name.to_string(), vec![Type::Never; args.len()]);
+            self.expect(ty, &expected, pos);
+            Pat::NOTHING
+        }
+    }
+
+    // A struct has one case, with its fields in the order of the declaration.
+    fn struct_pattern(
+        &mut self,
+        name: &str,
+        fields: &[(String, Pos, Pattern)],
+        rest: bool,
+        ty: &Type,
+        pos: Pos,
+    ) -> Pat {
+        let types = self.types;
+        let info = types.iter().find(|s| s.name == name);
+        let Some(TypeKind::Struct(declared)) = info.map(|info| &info.kind) else {
+            let kind = match info {
+                Some(_) => CheckErrorKind::NotAStruct(name.to_string()),
+                None => CheckErrorKind::UnknownType(name.to_string()),
+            };
+            self.error(kind, pos);
+            for (_, _, field) in fields {
+                self.pattern(field, &Type::Error);
+            }
+            return Pat::NOTHING;
+        };
+        let info = info.expect("a struct is declared");
+        // The fields of a value of another type are not known, and its
+        // error is reported once.
+        let (is_struct, args) = match ty {
+            Type::Named(ty, args) if ty == name => (true, args.clone()),
+            _ => (false, vec![Type::Error; info.params.len()]),
+        };
+        let mut pats = vec![Pat::Any; declared.len()];
+        for (i, (field, field_pos, pattern)) in fields.iter().enumerate() {
+            let place = declared.iter().position(|(n, _)| n == field);
+            let field_ty = place.map_or(Type::Error, |place| info.part(&declared[place].1, &args));
+            let pat = self.pattern(pattern, &field_ty);
+            if fields[..i].iter().any(|(other, _, _)| other == field) {
+                self.error(CheckErrorKind::DuplicateField(field.clone()), *field_pos);
+            } else if let Some(place) = place {
+                self.resolved.fields.insert(*field_pos, place);
+                pats[place] = pat;
+            } else {
+                let kind = CheckErrorKind::UnknownField {
+                    field: field.clone(),
+                    name: name.to_string(),
+                };
+                self.error(kind, *field_pos);
+            }
+        }
+        for (field, _) in declared {
+            if !rest && !fields.iter().any(|(given, _, _)| given == field) {
+                let kind = CheckErrorKind::MissingField {
+                    field: field.clone(),
+                    name: name.to_string(),
+                };
+                self.error(kind, pos);
+            }
+        }
+        if is_struct {
+            Pat::Case(0, pats)
+        } else {
+            let expected = Type::Named(name.to_string(), vec![Type::Never; args.len()]);
             self.expect(ty, &expected, pos);
             Pat::NOTHING
         }
@@ -4232,6 +4321,47 @@ mod tests {
         assert_eq!(
             error(&format!("{e}while let E::A(x) = E::B {{ x; }} x")),
             "1:54: undefined variable: x"
+        );
+    }
+
+    #[test]
+    fn struct_pattern_errors() {
+        let p = "struct P { x: int, y: bool } let p = P { x: 1, y: true }; ";
+        assert_eq!(
+            error(&format!("{p}let P {{ x: _ }} = p;")),
+            "1:63: missing field y in P"
+        );
+        assert_eq!(
+            error(&format!("{p}let P {{ z, .. }} = p;")),
+            "1:67: unknown field z in P"
+        );
+        assert_eq!(
+            error(&format!("{p}let P {{ x: _, x: _, .. }} = p;")),
+            "1:73: duplicate field: x"
+        );
+        assert_eq!(
+            error(&format!("{p}if let P {{ x: true, .. }} = p {{}}")),
+            "1:73: expected int, found bool"
+        );
+        assert_eq!(
+            error(&format!("{p}let Q {{ .. }} = p;")),
+            "1:63: unknown type: Q"
+        );
+        assert_eq!(
+            error("enum E { A } let E { .. } = E::A;"),
+            "1:18: E is not a struct"
+        );
+        assert_eq!(
+            error(&format!("{p}struct Q {{ x: int }} let Q {{ .. }} = p;")),
+            "1:83: expected P, found Q"
+        );
+        assert_eq!(
+            error(&format!("{p}match p {{ P {{ x: 0, .. }} => 1 }}")),
+            "1:59: match is not exhaustive: P { x: ..=-1, y: _ }, P { x: 1.., y: _ } are not covered"
+        );
+        assert_eq!(
+            error(&format!("{p}match p {{ P {{ y: true, .. }} => 1 }}")),
+            "1:59: match is not exhaustive: P { x: _, y: false } is not covered"
         );
     }
 
