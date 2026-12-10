@@ -13,7 +13,6 @@
 - [ ] Nested `fn` and `struct` declarations, visible in their whole block
 
 ## Enums
-- [ ] A warning for an `if let` or `while let` pattern that matches every value
 - [ ] Other patterns that match any value in `let` and `for`, such as the variant of an enum that has only one
 - [ ] Variants with named fields, such as `Rect { w: int, h: int }`
 

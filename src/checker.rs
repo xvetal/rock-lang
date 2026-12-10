@@ -316,6 +316,9 @@ pub enum WarningKind {
     UnusedVariable(String),
     UnusedMut(String),
     UnreachablePattern,
+    // A pattern of `if let` or `while let`, named here, that matches every
+    // value, so the `else` never runs or the loop never ends by it.
+    IrrefutablePattern(&'static str),
 }
 
 impl WarningKind {
@@ -332,6 +335,9 @@ impl fmt::Display for WarningKind {
                 write!(f, "variable does not need to be mutable: {name}")
             }
             WarningKind::UnreachablePattern => write!(f, "unreachable pattern"),
+            WarningKind::IrrefutablePattern(what) => {
+                write!(f, "the pattern of {what} matches every value")
+            }
         }
     }
 }
@@ -1616,7 +1622,7 @@ impl<'a> Checker<'a> {
                 let ty = self.scrutinee(value);
                 let diverges = self.diverges;
                 let outer = self.locals.len();
-                self.pattern(pattern, &ty);
+                self.refutable(pattern, &ty, "if let");
                 let then_ty = self.block_for(then_branch, hint.clone());
                 self.end_scope(outer);
                 let else_branch = else_branch.as_deref();
@@ -1639,7 +1645,7 @@ impl<'a> Checker<'a> {
                 let ty = self.scrutinee(value);
                 let diverges = self.diverges;
                 let outer = self.locals.len();
-                self.pattern(pattern, &ty);
+                self.refutable(pattern, &ty, "while let");
                 let body_ty = self.block(body);
                 self.expect(&Type::Unit, &body_ty, block_value_pos(body, pos));
                 self.end_scope(outer);
@@ -1798,6 +1804,21 @@ impl<'a> Checker<'a> {
             self.error(CheckErrorKind::NotExhaustive(shown), pos);
         }
         result
+    }
+
+    // The pattern of `what`, which is expected to leave some values out.
+    fn refutable(&mut self, pattern: &Pattern, ty: &Type, what: &'static str) {
+        let errors = self.errors.len();
+        let pat = self.pattern(pattern, ty);
+        if self.errors.len() != errors || matches!(ty, Type::Error | Type::Never) {
+            return;
+        }
+        let types = self.types;
+        let mut search = Search::new(|ty: &Type| cases(types, ty));
+        if search.missing(&[pat], ty).is_empty() {
+            let warning = WarningKind::IrrefutablePattern(what);
+            self.warnings.push(warning.at(pattern.pos));
+        }
     }
 
     // Checks `pattern` against the type of the value that it matches,
@@ -3006,6 +3027,31 @@ mod tests {
             ["1:21: unused variable: x"]
         );
         assert_eq!(warnings("for x in [1] {}"), ["1:5: unused variable: x"]);
+    }
+
+    #[test]
+    fn irrefutable_pattern_warnings() {
+        assert_eq!(
+            warnings("if let (a, _) = (1, 2) { a } else { 0 };"),
+            ["1:8: the pattern of if let matches every value"]
+        );
+        assert_eq!(
+            warnings("enum E { A(int) } if let E::A(n) | E::A(n) = E::A(3) { n } else { 0 };"),
+            ["1:26: the pattern of if let matches every value"]
+        );
+        assert_eq!(
+            warnings("while let _ = 1 { break; }"),
+            ["1:11: the pattern of while let matches every value"]
+        );
+        // A pattern that leaves a value out, or has an error, is not reported.
+        assert_eq!(
+            warnings("if let n @ 0..=9 = 3 { n } else { 0 };"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            errors("if let (a, true) = 1 { a } else { 0 };"),
+            ["1:8: expected int, found (_, _)"]
+        );
     }
 
     #[test]
