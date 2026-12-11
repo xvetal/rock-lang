@@ -93,6 +93,42 @@ pub fn binary(op: &BinaryOp, l: Value, r: Value) -> Result<Value, RuntimeErrorKi
     }
 }
 
+// The first and the last int in a range. An empty range gives a first int
+// greater than the last, which for `start..i64::MIN` takes another pair.
+pub fn bounds(start: i64, end: i64, inclusive: bool) -> (i64, i64) {
+    match (inclusive, end.checked_sub(1)) {
+        (true, _) => (start, end),
+        (false, Some(last)) => (start, last),
+        (false, None) => (1, 0),
+    }
+}
+
+// How many ints a range holds.
+pub fn range_len(start: i64, end: i64, inclusive: bool) -> Result<i64, RuntimeErrorKind> {
+    let (first, last) = bounds(start, end, inclusive);
+    if first > last {
+        return Ok(0);
+    }
+    let len = i128::from(last) - i128::from(first) + 1;
+    i64::try_from(len).map_err(|_| RuntimeErrorKind::IntegerOverflow)
+}
+
+// A slice by a range of indexes, as `value[start..end]` takes. The end of
+// `a..=i64::MAX` is past any string or array.
+pub fn slice_by(
+    value: Value,
+    start: i64,
+    end: i64,
+    inclusive: bool,
+) -> Result<Value, RuntimeErrorKind> {
+    let end = if inclusive {
+        end.saturating_add(1)
+    } else {
+        end
+    };
+    slice(value, Some(start), Some(end))
+}
+
 // A string is sliced by bytes, but only between characters.
 pub fn slice(
     value: Value,

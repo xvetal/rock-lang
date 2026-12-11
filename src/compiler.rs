@@ -2,10 +2,10 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::ast::{
-    Access, Arm, BinaryOp, Block, Expr, ExprKind, FnDecl, Iterable, LogicalOp, Param, Pattern,
-    PatternKind, Program, Stmt, Type, qualified_name,
+    Access, Arm, BinaryOp, Block, Expr, ExprKind, FnDecl, LogicalOp, Param, Pattern, PatternKind,
+    Program, Stmt, Type, qualified_name,
 };
-use crate::checker::{Method, Resolved};
+use crate::checker::{Iteration, Method, Resolved};
 use crate::chunk::{Bytecode, Chunk, Function, Op, Step, indexes};
 use crate::lexer::Pos;
 use crate::prelude::OPTION;
@@ -409,6 +409,17 @@ impl<'a> Compiler<'a> {
                     self.chunk.emit(Op::Binary(op.clone()), *pos);
                 }
             }
+            ExprKind::Range {
+                start,
+                end,
+                inclusive,
+            } => {
+                self.expr(start);
+                self.temps += 1;
+                self.expr(end);
+                self.temps -= 1;
+                self.chunk.emit(Op::Range(*inclusive), expr.pos);
+            }
             ExprKind::Logical { left, rest } => {
                 self.expr(left);
                 for (op, pos, right) in rest {
@@ -767,36 +778,30 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    // Runs as `let counter = start; let end = end;` and then
-    // `while counter < end { let var = counter; body; counter = counter + 1; }`.
-    // An array goes into a local before them, the counter runs from 0 to its
-    // length, and `var` is `array[counter]`.
+    // A range runs as `let counter = first; let last = last;` and then
+    // `while counter <= last { let var = counter; body; counter = counter + 1; }`.
+    // An array goes into a local before them, the counter runs from 0 up to
+    // its length, but not to it, and `var` is `array[counter]`.
     // These locals have no name, so no program can reach them. The increment
     // comes before the condition and is skipped on entry, so `continue` jumps
-    // back to it, as in `while`. It runs only after `counter < end`, so it
-    // cannot overflow. With `..=` the condition is `counter <= end`, so the
-    // increment also checks `counter < end` first, in case `end` is the
-    // greatest int.
-    fn for_loop(&mut self, var: &str, iter: &Iterable, body: &Block, pos: Pos) {
+    // back to it, as in `while`. For a range it checks `counter < last`
+    // first, in case `last` is the greatest int; an array needs no check, as
+    // the increment runs only after `counter < len`.
+    fn for_loop(&mut self, var: &str, iter: &Expr, body: &Block, pos: Pos) {
         let outer = self.locals.len();
-        let (array, inclusive) = match iter {
-            Iterable::Range {
-                start,
-                end,
-                inclusive,
-            } => {
-                self.expr(start);
-                self.define_hidden(start.pos);
-                self.expr(end);
-                self.define_hidden(end.pos);
-                (None, *inclusive)
+        self.expr(iter);
+        let (array, inclusive) = match self.resolved.loops.get(&iter.pos).expect(RESOLVED) {
+            Iteration::Range => {
+                self.chunk.emit(Op::Bounds, iter.pos);
+                self.define_hidden(iter.pos);
+                self.define_hidden(iter.pos);
+                (None, true)
             }
-            Iterable::Array(array) => {
-                self.expr(array);
-                if self.resolved.string_loops.contains(&array.pos) {
-                    self.chunk.emit(Op::Chars, array.pos);
+            iteration @ (Iteration::Array | Iteration::Str) => {
+                if *iteration == Iteration::Str {
+                    self.chunk.emit(Op::Chars, iter.pos);
                 }
-                self.define_hidden(array.pos);
+                self.define_hidden(iter.pos);
                 self.chunk.emit(Op::Int(0), pos);
                 self.define_hidden(pos);
                 self.chunk.emit(Op::GetLocal(outer), pos);
@@ -937,7 +942,11 @@ impl<'a> Compiler<'a> {
             let op = match step {
                 Access::Index(index) => {
                     self.expr(index);
-                    Op::Index
+                    if self.resolved.slices.contains(pos) {
+                        Op::SliceBy
+                    } else {
+                        Op::Index
+                    }
                 }
                 Access::Slice { start, end } => {
                     let bounds: Vec<&Expr> = step.exprs().collect();
@@ -1018,6 +1027,15 @@ impl<'a> Compiler<'a> {
                     Method::IsSpace => Op::IsSpace,
                     Method::ToInt => Op::ToInt,
                     Method::ToChar => Op::ToChar(self.option()),
+                    Method::Contains => {
+                        let [value] = args else {
+                            panic!("the checker gives contains one argument");
+                        };
+                        self.temps += 1;
+                        self.expr(value);
+                        self.temps -= 1;
+                        Op::Contains
+                    }
                     Method::User { .. } | Method::Push | Method::Pop => unreachable!(),
                 }
             }
@@ -1496,50 +1514,24 @@ mod tests {
         );
     }
 
+    // The counter goes up to the last int of the range, which `..` and `..=`
+    // both give, and checks that it is below it before the increment.
     #[test]
-    fn for_keeps_counter_and_end_in_locals() {
+    fn for_keeps_counter_and_last_in_locals() {
         assert_eq!(
             code("for _ in 0..3 {}"),
             [
                 Op::Int(0),
-                Op::DefineLocal,
                 Op::Int(3),
+                Op::Range(false),
+                Op::Bounds,
                 Op::DefineLocal,
-                Op::Jump(9),
-                Op::GetLocal(0),
-                Op::Int(1),
-                Op::Binary(Add),
-                Op::SetLocal(0),
+                Op::DefineLocal,
+                Op::Jump(15),
                 Op::GetLocal(0),
                 Op::GetLocal(1),
                 Op::Binary(Lt),
-                Op::JumpIfFalse(19),
-                Op::GetLocal(0),
-                Op::DefineLocal,
-                Op::Unit,
-                Op::Pop,
-                Op::DropLocals(1),
-                Op::Jump(5),
-                Op::DropLocals(2),
-                Op::Unit,
-            ]
-        );
-    }
-
-    #[test]
-    fn inclusive_for_checks_end_before_increment() {
-        assert_eq!(
-            code("for _ in 0..=3 {}"),
-            [
-                Op::Int(0),
-                Op::DefineLocal,
-                Op::Int(3),
-                Op::DefineLocal,
-                Op::Jump(13),
-                Op::GetLocal(0),
-                Op::GetLocal(1),
-                Op::Binary(Lt),
-                Op::JumpIfFalse(23),
+                Op::JumpIfFalse(25),
                 Op::GetLocal(0),
                 Op::Int(1),
                 Op::Binary(Add),
@@ -1547,17 +1539,20 @@ mod tests {
                 Op::GetLocal(0),
                 Op::GetLocal(1),
                 Op::Binary(BinaryOp::Le),
-                Op::JumpIfFalse(23),
+                Op::JumpIfFalse(25),
                 Op::GetLocal(0),
                 Op::DefineLocal,
                 Op::Unit,
                 Op::Pop,
                 Op::DropLocals(1),
-                Op::Jump(5),
+                Op::Jump(7),
                 Op::DropLocals(2),
                 Op::Unit,
             ]
         );
+        let mut inclusive = code("for _ in 0..3 {}");
+        inclusive[2] = Op::Range(true);
+        assert_eq!(code("for _ in 0..=3 {}"), inclusive);
     }
 
     #[test]
@@ -1566,27 +1561,33 @@ mod tests {
             code("for _ in 0..3 { continue; }"),
             [
                 Op::Int(0),
-                Op::DefineLocal,
                 Op::Int(3),
+                Op::Range(false),
+                Op::Bounds,
                 Op::DefineLocal,
-                Op::Jump(9),
+                Op::DefineLocal,
+                Op::Jump(15),
+                Op::GetLocal(0),
+                Op::GetLocal(1),
+                Op::Binary(Lt),
+                Op::JumpIfFalse(28),
                 Op::GetLocal(0),
                 Op::Int(1),
                 Op::Binary(Add),
                 Op::SetLocal(0),
                 Op::GetLocal(0),
                 Op::GetLocal(1),
-                Op::Binary(Lt),
-                Op::JumpIfFalse(22),
+                Op::Binary(BinaryOp::Le),
+                Op::JumpIfFalse(28),
                 Op::GetLocal(0),
                 Op::DefineLocal,
                 Op::DropLocals(1),
-                Op::Jump(5),
+                Op::Jump(7),
                 Op::Pop,
                 Op::Unit,
                 Op::Pop,
                 Op::DropLocals(1),
-                Op::Jump(5),
+                Op::Jump(7),
                 Op::DropLocals(2),
                 Op::Unit,
             ]
@@ -1937,6 +1938,31 @@ mod tests {
         let ops = code("'a'.is_alpha(); 'a'.to_int()");
         assert!(ops.contains(&Op::IsAlpha));
         assert!(ops.contains(&Op::ToInt));
+    }
+
+    #[test]
+    fn indexing_by_a_range_slices() {
+        assert_eq!(
+            code("[1][0..=1]"),
+            [
+                Op::Int(1),
+                Op::Array(1),
+                Op::Int(0),
+                Op::Int(1),
+                Op::Range(true),
+                Op::SliceBy
+            ]
+        );
+        assert_eq!(
+            code("(0..3).contains(1)"),
+            [
+                Op::Int(0),
+                Op::Int(3),
+                Op::Range(false),
+                Op::Int(1),
+                Op::Contains
+            ]
+        );
     }
 
     #[test]

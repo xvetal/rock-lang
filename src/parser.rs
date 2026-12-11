@@ -2,8 +2,8 @@ use std::fmt;
 
 use crate::ast::{
     Access, Arm, BinaryOp, Block, Bound, EnumDecl, Expr, ExprKind, Field, FnDecl, ImplDecl,
-    Iterable, LogicalOp, Param, Pattern, PatternKind, Program, Stmt, StructDecl, Type, UnaryOp,
-    Variant, has_method, qualified_name,
+    LogicalOp, Param, Pattern, PatternKind, Program, Stmt, StructDecl, Type, UnaryOp, Variant,
+    has_method, qualified_name,
 };
 use crate::lexer::{Located, Pos, Token};
 
@@ -617,6 +617,7 @@ impl Parser {
                 "bool" => Ok(Type::Bool),
                 "str" => Ok(Type::Str),
                 "char" => Ok(Type::Char),
+                "Range" => Ok(Type::Range),
                 _ => match self.type_params.iter().find(|(n, _)| *n == name) {
                     Some(&(_, bound)) => Ok(Type::Param { name, bound }),
                     None => self.named_type(name, pos),
@@ -717,7 +718,7 @@ impl Parser {
     }
 
     fn expr(&mut self) -> Result<Expr, ParseError> {
-        let target = self.or()?;
+        let target = self.range()?;
         let op = match self.peek() {
             Token::Eq => None,
             Token::PlusEq => Some(BinaryOp::Add),
@@ -728,6 +729,35 @@ impl Parser {
             _ => return Ok(target),
         };
         self.assign(target, op)
+    }
+
+    // `start..end` or `start..=end`. In `a[i..]` the end is left out, which
+    // only a slice allows, so `index` takes that `..` itself.
+    fn range(&mut self) -> Result<Expr, ParseError> {
+        let start = self.or()?;
+        let next = self.tokens.get(self.pos + 1).map(|t| &t.token);
+        let inclusive = match self.peek() {
+            Token::DotDot if next != Some(&Token::RBracket) => false,
+            Token::DotDotEq => true,
+            _ => return Ok(start),
+        };
+        self.advance();
+        // In `for i in 0.. {}` the body would otherwise be taken for the end.
+        if self.peek() == &Token::LBrace {
+            return Err(ParseErrorKind::Expected {
+                what: "end of range",
+                found: Token::LBrace,
+            }
+            .at(self.peek_pos()));
+        }
+        let end = self.or()?;
+        let pos = start.pos;
+        Ok(ExprKind::Range {
+            start: Box::new(start),
+            end: Box::new(end),
+            inclusive,
+        }
+        .at(pos))
     }
 
     fn or(&mut self) -> Result<Expr, ParseError> {
@@ -922,7 +952,8 @@ impl Parser {
             Token::DotDot => None,
             _ => {
                 let index = self.expr()?;
-                if self.peek() != &Token::DotDot {
+                // A range in brackets, as in `a[1..3]`, is an index too.
+                if self.peek() != &Token::DotDot || matches!(index.kind, ExprKind::Range { .. }) {
                     return Ok(Access::Index(index));
                 }
                 Some(index)
@@ -931,7 +962,7 @@ impl Parser {
         self.advance();
         let end = match self.peek() {
             Token::RBracket => None,
-            _ => Some(self.expr()?),
+            _ => Some(self.or()?),
         };
         Ok(Access::Slice { start, end })
     }
@@ -1114,7 +1145,7 @@ impl Parser {
             None => self.ident("variable name after 'for'")?,
         };
         self.expect(Token::In, "'in'")?;
-        let iter = self.with_struct_literals(false, Self::iterable)?;
+        let iter = Box::new(self.with_struct_literals(false, Self::expr)?);
         let mut body = self.loop_body()?;
         if let Some(pattern) = pattern {
             let value = ExprKind::Var(var.clone()).at(var_pos);
@@ -1415,30 +1446,6 @@ impl Parser {
             }
             .at(pos)),
         }
-    }
-
-    fn iterable(&mut self) -> Result<Iterable, ParseError> {
-        let start = self.expr()?;
-        let inclusive = match self.peek() {
-            Token::DotDot => false,
-            Token::DotDotEq => true,
-            _ => return Ok(Iterable::Array(Box::new(start))),
-        };
-        self.advance();
-        // In `for i in 0.. {}` the body would otherwise be taken for the end.
-        if self.peek() == &Token::LBrace {
-            return Err(ParseErrorKind::Expected {
-                what: "end of range",
-                found: Token::LBrace,
-            }
-            .at(self.peek_pos()));
-        }
-        let end = self.expr()?;
-        Ok(Iterable::Range {
-            start: Box::new(start),
-            end: Box::new(end),
-            inclusive,
-        })
     }
 
     fn loop_body(&mut self) -> Result<Block, ParseError> {
@@ -1770,6 +1777,10 @@ mod tests {
                     strip(right);
                 }
             }
+            ExprKind::Range { start, end, .. } => {
+                strip(start);
+                strip(end);
+            }
             ExprKind::Unary { operand, .. }
             | ExprKind::Ref {
                 target: operand, ..
@@ -1821,13 +1832,7 @@ mod tests {
                 ..
             } => {
                 *var_pos = NO_POS;
-                match iter {
-                    Iterable::Range { start, end, .. } => {
-                        strip(start);
-                        strip(end);
-                    }
-                    Iterable::Array(array) => strip(array),
-                }
+                strip(iter);
                 strip_block(body);
             }
             ExprKind::Match { scrutinee, arms } => {
@@ -2123,27 +2128,27 @@ mod tests {
         .at(NO_POS)
     }
 
-    fn for_expr(var: &str, start: Expr, end: Expr, body: Expr) -> Expr {
-        let iter = Iterable::Range {
+    fn range(start: Expr, end: Expr, inclusive: bool) -> Expr {
+        ExprKind::Range {
             start: Box::new(start),
             end: Box::new(end),
-            inclusive: false,
-        };
-        for_node(var, iter, body)
+            inclusive,
+        }
+        .at(NO_POS)
     }
 
-    fn for_in(var: &str, array: Expr, body: Expr) -> Expr {
-        for_node(var, Iterable::Array(Box::new(array)), body)
+    fn for_expr(var: &str, start: Expr, end: Expr, body: Expr) -> Expr {
+        for_in(var, range(start, end, false), body)
     }
 
-    fn for_node(var: &str, iter: Iterable, body: Expr) -> Expr {
+    fn for_in(var: &str, iter: Expr, body: Expr) -> Expr {
         let ExprKind::Block(body) = body.kind else {
             panic!("loop body must be a block");
         };
         ExprKind::For {
             var: var.to_string(),
             var_pos: NO_POS,
-            iter,
+            iter: Box::new(iter),
             body,
         }
         .at(NO_POS)
@@ -2361,7 +2366,7 @@ mod tests {
     fn slicing() {
         assert_eq!(
             parse("s[1..3]"),
-            Ok(accessed(var("s"), vec![slice(Some(int(1)), Some(int(3)))]))
+            Ok(index(var("s"), vec![range(int(1), int(3), false)]))
         );
         assert_eq!(
             parse("s[i + 1..]"),
@@ -2459,11 +2464,12 @@ mod tests {
         );
         assert_eq!(
             parse("s[p.x..p.y]"),
-            Ok(accessed(
+            Ok(index(
                 var("s"),
-                vec![slice(
-                    Some(accessed(var("p"), vec![field("x")])),
-                    Some(accessed(var("p"), vec![field("y")]))
+                vec![range(
+                    accessed(var("p"), vec![field("x")]),
+                    accessed(var("p"), vec![field("y")]),
+                    false
                 )]
             ))
         );
@@ -3240,15 +3246,33 @@ mod tests {
 
     #[test]
     fn inclusive_for_loop() {
-        let mut expected = for_expr("i", int(0), var("n"), block(vec![], None));
-        if let ExprKind::For {
-            iter: Iterable::Range { inclusive, .. },
-            ..
-        } = &mut expected.kind
-        {
-            *inclusive = true;
-        }
-        assert_eq!(parse("for i in 0..=n {}"), Ok(expected));
+        let iter = range(int(0), var("n"), true);
+        assert_eq!(
+            parse("for i in 0..=n {}"),
+            Ok(for_in("i", iter, block(vec![], None)))
+        );
+    }
+
+    #[test]
+    fn ranges() {
+        assert_eq!(parse("0..n"), Ok(range(int(0), var("n"), false)));
+        // `..` binds looser than arithmetic and comparison, as in Rust.
+        assert_eq!(
+            parse("a + 1..=b * 2"),
+            Ok(range(
+                bin(Add, var("a"), int(1)),
+                bin(Mul, var("b"), int(2)),
+                true
+            ))
+        );
+        assert_eq!(
+            parse("[0..1, 2..3]"),
+            Ok(array(vec![
+                range(int(0), int(1), false),
+                range(int(2), int(3), false)
+            ]))
+        );
+        assert!(parse_program("let r: Range = 0..n;").is_ok());
     }
 
     #[test]
@@ -4955,22 +4979,6 @@ mod tests {
     }
 
     #[test]
-    fn range_outside_brackets() {
-        assert_eq!(
-            parse("1..2"),
-            Err(at(ParseErrorKind::Unexpected(Token::DotDot), 1, 2))
-        );
-        assert_eq!(
-            parse_program("let r = 0..n;"),
-            Err(at(expected("';'", Token::DotDot), 1, 10))
-        );
-        assert_eq!(
-            parse("[1..2]"),
-            Err(at(expected("',' or ']'", Token::DotDot), 1, 3))
-        );
-    }
-
-    #[test]
     fn bad_slices() {
         assert_eq!(
             parse("a[1..2..3]"),
@@ -4979,6 +4987,26 @@ mod tests {
         assert_eq!(
             parse("a[1.."),
             Err(at(expected("expression", Token::Eof), 1, 6))
+        );
+        assert_eq!(
+            parse("a[..1..2]"),
+            Err(at(expected("']'", Token::DotDot), 1, 6))
+        );
+    }
+
+    #[test]
+    fn range_errors() {
+        assert_eq!(
+            parse_program("let r = 0..1..2;"),
+            Err(at(expected("';'", Token::DotDot), 1, 13))
+        );
+        assert_eq!(
+            parse_program("let r = 0..;"),
+            Err(at(expected("expression", Token::Semicolon), 1, 12))
+        );
+        assert_eq!(
+            parse_program("let r = ..1;"),
+            Err(at(expected("expression", Token::DotDot), 1, 9))
         );
     }
 

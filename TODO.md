@@ -3,9 +3,6 @@
 ## Parser
 - [ ] Switch to a Pratt parser when more precedence levels appear
 
-## Ranges
-- [ ] Ranges as values, such as `let r = 0..n;`, with their own type, printing and slicing with `s[r]`
-
 ## Structs
 - [ ] Nested `fn` and `struct` declarations, visible in their whole block
 

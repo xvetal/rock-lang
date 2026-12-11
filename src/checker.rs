@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::ast::{
-    Access, Arm, BinaryOp, Block, Bound, Expr, ExprKind, FnDecl, Iterable, Param, Pattern,
-    PatternKind, Program, Stmt, Type, UnaryOp, qualified_name,
+    Access, Arm, BinaryOp, Block, Bound, Expr, ExprKind, FnDecl, Param, Pattern, PatternKind,
+    Program, Stmt, Type, UnaryOp, qualified_name,
 };
 use crate::coverage::{Case, Cases, Pat, Search, Witness};
 use crate::lexer::Pos;
@@ -531,8 +531,18 @@ pub struct Resolved {
     // The calls of a `fn mut` in a variable or a place in it, which keep the
     // copies that the call changes.
     pub changing_calls: HashSet<Pos>,
-    // The `for` loops over the characters of a string, at the string.
-    pub string_loops: HashSet<Pos>,
+    // What each `for` loop goes over, at the value after `in`.
+    pub loops: HashMap<Pos, Iteration>,
+    // The indexes by a range, as in `a[r]`, which take a slice.
+    pub slices: HashSet<Pos>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Iteration {
+    Array,
+    // The characters of a string.
+    Str,
+    Range,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -550,6 +560,7 @@ pub enum Method {
     IsSpace,
     ToInt,
     ToChar,
+    Contains,
 }
 
 #[derive(Debug)]
@@ -686,7 +697,7 @@ fn declare_types(program: &Program, env: &Env) -> (Vec<TypeInfo>, Vec<CheckError
             _ => continue,
         };
         let name = name.clone();
-        if ["int", "bool", "str", "char"].contains(&name.as_str()) {
+        if ["int", "bool", "str", "char", "Range"].contains(&name.as_str()) {
             errors.push(CheckErrorKind::BuiltinType(name).at(pos));
         } else if types.iter().any(|s| s.name == name) {
             errors.push(CheckErrorKind::DuplicateType(name).at(pos));
@@ -1139,7 +1150,7 @@ fn satisfies(ty: &Type, bound: Bound, types: &[TypeInfo], seen: &mut Vec<String>
             Bound::Eq => declared.is_some(),
             Bound::Ord => *declared == Some(Bound::Ord),
         },
-        Type::Ref { .. } => bound == Bound::Eq,
+        Type::Ref { .. } | Type::Range => bound == Bound::Eq,
         Type::Array(element) => satisfies(element, bound, types, seen),
         Type::Tuple(parts) => parts.iter().all(|part| satisfies(part, bound, types, seen)),
         Type::Named(name, args) => {
@@ -1264,7 +1275,8 @@ impl<'a> Checker<'a> {
         self.resolved.methods.extend(body.resolved.methods);
         self.resolved.closures.extend(body.resolved.closures);
         (self.resolved.changing_calls).extend(body.resolved.changing_calls);
-        (self.resolved.string_loops).extend(body.resolved.string_loops);
+        self.resolved.loops.extend(body.resolved.loops);
+        self.resolved.slices.extend(body.resolved.slices);
     }
 
     // `expr` where a value of type `expected` goes.
@@ -1623,6 +1635,13 @@ impl<'a> Checker<'a> {
                     ty_pos = *pos;
                 }
                 ty
+            }
+            ExprKind::Range { start, end, .. } => {
+                for bound in [start, end] {
+                    let found = self.expr(bound);
+                    self.expect(&Type::Int, &found, value_pos(bound));
+                }
+                Type::Range
             }
             ExprKind::Logical { left, rest } => {
                 let found = self.expr(left);
@@ -2468,14 +2487,23 @@ impl<'a> Checker<'a> {
         path: &[(Pos, Access)],
         receiver: Option<(&str, Pos)>,
     ) -> Type {
+        // Whether the steps so far lead to a place in the variable, which a
+        // slice does not.
+        let mut place = true;
         for (i, (step_pos, step)) in path.iter().enumerate() {
-            let place = path[..i]
-                .iter()
-                .all(|(_, step)| matches!(step, Access::Index(_) | Access::Field(_)));
             let receiver = receiver
                 .filter(|_| place)
                 .map(|(name, var_pos)| (name, var_pos, &path[..i]));
+            let index = match step {
+                Access::Index(index) => Some((self.expr(index), value_pos(index))),
+                _ => None,
+            };
+            let by_range = matches!(index, Some((Type::Range, _)));
             ty = match (ty, step) {
+                (ty @ (Type::Str | Type::Array(_)), Access::Index(_)) if by_range => {
+                    self.resolved.slices.insert(*step_pos);
+                    ty
+                }
                 (Type::Array(element), Access::Index(_)) => *element,
                 (ty @ (Type::Str | Type::Array(_)), Access::Slice { .. }) => ty,
                 (Type::Named(name, type_args), Access::Field(field)) => {
@@ -2488,10 +2516,13 @@ impl<'a> Checker<'a> {
                     self.method(ty, method, args, receiver, *step_pos)
                 }
                 (
-                    ty @ (Type::Str | Type::Array(_) | Type::Char | Type::Int),
+                    ty @ (Type::Str | Type::Array(_) | Type::Char | Type::Int | Type::Range),
                     Access::Method { name: method, args },
                 ) => self.builtin_method(ty, method, args, receiver, *step_pos),
                 (ty @ (Type::Error | Type::Never), _) => ty,
+                (other, Access::Index(_)) if by_range => {
+                    self.error(CheckErrorKind::NotSliceable(other), pos)
+                }
                 (other, Access::Index(_)) => self.error(CheckErrorKind::NotIndexable(other), pos),
                 (other, Access::Slice { .. }) => {
                     self.error(CheckErrorKind::NotSliceable(other), pos)
@@ -2502,10 +2533,19 @@ impl<'a> Checker<'a> {
                     self.error(CheckErrorKind::NoMethods(other), *step_pos)
                 }
             };
-            for bound in step.exprs() {
-                let found = self.expr(bound);
-                self.expect(&Type::Int, &found, value_pos(bound));
+            match (index, step) {
+                (Some((found, index_pos)), _) if !by_range => {
+                    self.expect(&Type::Int, &found, index_pos);
+                }
+                (_, Access::Slice { .. }) => {
+                    for bound in step.exprs() {
+                        let found = self.expr(bound);
+                        self.expect(&Type::Int, &found, value_pos(bound));
+                    }
+                }
+                _ => {}
             }
+            place = place && !by_range && matches!(step, Access::Index(_) | Access::Field(_));
             pos = *step_pos;
         }
         ty
@@ -2715,7 +2755,7 @@ impl<'a> Checker<'a> {
         pos: Pos,
     ) -> Type {
         let (resolved, params, ret) = match (&ty, method) {
-            (Type::Str | Type::Array(_), "len") => {
+            (Type::Str | Type::Array(_) | Type::Range, "len") => {
                 self.use_receiver(receiver, Use::Read, pos);
                 (Method::Len, vec![], Type::Int)
             }
@@ -2749,6 +2789,10 @@ impl<'a> Checker<'a> {
                     _ => (Method::ToInt, vec![], Type::Int),
                 }
             }
+            (Type::Range, "contains") => {
+                self.use_receiver(receiver, Use::Read, pos);
+                (Method::Contains, vec![Type::Int], Type::Bool)
+            }
             (Type::Int, "to_char") => {
                 self.use_receiver(receiver, Use::Read, pos);
                 let ret = Type::Named(OPTION.to_string(), vec![Type::Char]);
@@ -2774,7 +2818,6 @@ impl<'a> Checker<'a> {
 
     // The type of a variable, possibly followed by indexes and fields, that is
     // about to change.
-    // A slice is a new value, so a change to it would be lost.
     fn place(
         &mut self,
         name: &str,
@@ -2798,13 +2841,15 @@ impl<'a> Checker<'a> {
         } else {
             ty
         };
-        let slice = path
-            .iter()
-            .find(|(_, step)| matches!(step, Access::Slice { .. }));
-        if let Some((bracket, _)) = slice {
-            self.error(CheckErrorKind::AssignToSlice, *bracket);
-        }
         self.access(ty, pos, path, None)
+    }
+
+    // Where `path`, already checked, takes a slice, if it does.
+    fn slice_in(&self, path: &[(Pos, Access)]) -> Option<Pos> {
+        let slice = path.iter().find(|(pos, step)| {
+            matches!(step, Access::Slice { .. }) || self.resolved.slices.contains(pos)
+        });
+        slice.map(|(pos, _)| *pos)
     }
 
     // `name = v`, `*name = v` or `name.x = v`. A variable that holds a
@@ -2821,7 +2866,12 @@ impl<'a> Checker<'a> {
             return self.error(CheckErrorKind::ReassignRef(name.to_string()), pos);
         }
         self.use_place(name, path, Use::Write, pos);
-        self.place(name, deref, path, pos, CheckErrorKind::AssignToImmutable)
+        let ty = self.place(name, deref, path, pos, CheckErrorKind::AssignToImmutable);
+        // A slice is a new value, so a change to it would be lost.
+        if let Some(bracket) = self.slice_in(path) {
+            self.error(CheckErrorKind::AssignToSlice, bracket);
+        }
+        ty
     }
 
     // The type of a variable that is about to change. A `&mut` reference can
@@ -2854,7 +2904,7 @@ impl<'a> Checker<'a> {
         let ty = match place {
             Some((name, path)) => {
                 self.use_place(name, path, Use::Borrow { mutable }, pos);
-                if mutable {
+                let ty = if mutable {
                     let kind = CheckErrorKind::BorrowImmutable;
                     let ty = self.place(name, false, path, target.pos, kind);
                     if let Some(local) = self.local(name) {
@@ -2865,7 +2915,12 @@ impl<'a> Checker<'a> {
                     let (ty, _) = self.lookup(name).expect("only a local is borrowed");
                     let ty = if path.is_empty() { ty } else { auto_deref(ty) };
                     self.access(ty, target.pos, path, None)
+                };
+                // `a[r]` with a range `r` is a slice, so it is not a place.
+                if self.slice_in(path).is_some() {
+                    return self.error(CheckErrorKind::BorrowValue, value_pos(target));
                 }
+                ty
             }
             None => {
                 if self.expr(target) == Type::Error {
@@ -2884,31 +2939,21 @@ impl<'a> Checker<'a> {
     }
 
     // The type of the loop variable.
-    fn iterable(&mut self, iter: &Iterable) -> Type {
-        let array = match iter {
-            Iterable::Range { start, end, .. } => {
-                for bound in [start, end] {
-                    let found = self.expr(bound);
-                    self.expect(&Type::Int, &found, value_pos(bound));
-                }
-                return Type::Int;
-            }
-            Iterable::Array(array) => array,
-        };
-        let ty = self.expr(array);
-        let pos = value_pos(array);
+    fn iterable(&mut self, iter: &Expr) -> Type {
+        let ty = self.expr(iter);
+        let pos = value_pos(iter);
         if has_unknown(&ty) {
             return self.error(CheckErrorKind::CannotInfer(ty), pos);
         }
-        match ty {
-            Type::Array(element) => *element,
-            Type::Str => {
-                self.resolved.string_loops.insert(array.pos);
-                Type::Char
-            }
-            ty @ (Type::Error | Type::Never) => ty,
-            other => self.error(CheckErrorKind::NotIterable(other), pos),
-        }
+        let (iteration, item) = match ty {
+            Type::Array(element) => (Iteration::Array, *element),
+            Type::Str => (Iteration::Str, Type::Char),
+            Type::Range => (Iteration::Range, Type::Int),
+            ty @ (Type::Error | Type::Never) => return ty,
+            other => return self.error(CheckErrorKind::NotIterable(other), pos),
+        };
+        self.resolved.loops.insert(iter.pos, iteration);
+        item
     }
 
     fn print(&mut self, args: &[Expr], pos: Pos) -> Type {
@@ -4492,6 +4537,39 @@ mod tests {
         assert_eq!(
             error("let n: bool = 'a'.to_int();"),
             "1:19: expected bool, found int"
+        );
+    }
+
+    #[test]
+    fn range_errors() {
+        assert_eq!(error("let r = 0..true;"), "1:12: expected int, found bool");
+        assert_eq!(
+            error("let x: int = 0..1;"),
+            "1:14: expected int, found Range"
+        );
+        assert_eq!(
+            error("(0..1) < (1..2);"),
+            "1:8: cannot order values of type Range"
+        );
+        assert_eq!(
+            error("let r = 0..1; r.contains(true);"),
+            "1:26: expected int, found bool"
+        );
+        assert_eq!(error("1[0..1];"), "1:1: cannot slice a value of type int");
+        assert_eq!(error("struct Range {}"), "1:8: Range is a built-in type");
+        // `a[r]` with a range `r` is a new value, as `a[0..1]` is.
+        let a = "let mut a = [1, 2]; let r = 0..1; ";
+        assert_eq!(
+            error(&format!("{a}a[r] = [5];")),
+            "1:36: cannot assign to a slice"
+        );
+        assert_eq!(
+            error(&format!("{a}let b = &a[r];")),
+            "1:45: can only borrow a variable or an element of one"
+        );
+        assert_eq!(
+            error(&format!("{a}a[r].push(3);")),
+            "1:40: can only borrow a variable or an element of one"
         );
     }
 

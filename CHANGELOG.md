@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- Ranges as values: `let r = 0..n;` and `0..=n` have the type `Range`, print as `0..3`, compare with `==`, have methods `r.len()` and `r.contains(i)`, and work in `for i in r` and slices `s[r]`; slices also take `s[a..=b]`
+
 ## [0.23.0] - 2026-12-11
 
 ### Added

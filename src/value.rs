@@ -9,6 +9,12 @@ pub enum Value {
     Bool(bool),
     Str(Rc<str>),
     Char(char),
+    // `start..end`, or `start..=end` with `inclusive`.
+    Range {
+        start: i64,
+        end: i64,
+        inclusive: bool,
+    },
     Array(Rc<Vec<Value>>),
     Tuple(Rc<Vec<Value>>),
     Struct(Rc<Struct>),
@@ -77,6 +83,14 @@ impl fmt::Display for Value {
             Value::Bool(b) => write!(f, "{b}"),
             Value::Str(s) => write!(f, "{s}"),
             Value::Char(c) => write!(f, "{c}"),
+            Value::Range {
+                start,
+                end,
+                inclusive,
+            } => {
+                let op = if *inclusive { "..=" } else { ".." };
+                write!(f, "{start}{op}{end}")
+            }
             Value::Array(items) => {
                 write!(f, "[")?;
                 for (i, item) in items.iter().enumerate() {
@@ -165,6 +179,18 @@ impl Value {
         match self {
             Value::Int(n) => *n,
             other => panic!("expected int, found {other}"),
+        }
+    }
+
+    // The start, the end and whether the end is in the range.
+    pub fn as_range(&self) -> (i64, i64, bool) {
+        match *self {
+            Value::Range {
+                start,
+                end,
+                inclusive,
+            } => (start, end, inclusive),
+            ref other => panic!("expected range, found {other}"),
         }
     }
 

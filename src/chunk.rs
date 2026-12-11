@@ -47,6 +47,15 @@ pub enum Op {
     ToChar(Rc<EnumDef>),
     Array(usize),
     Tuple(usize),
+    // Takes the start and the end of a range; the flag tells whether the
+    // end is in it.
+    Range(bool),
+    // Replaces a range with the last int in it and then the first, so that
+    // the first is on top. An empty range gives a first int greater than
+    // the last.
+    Bounds,
+    // Takes a range and an int and tells whether the int is in it.
+    Contains,
     // Takes the field values in the order of the literal; `fields` gives
     // the place of each one in the struct.
     Struct {
@@ -63,6 +72,8 @@ pub enum Op {
         fields: Vec<usize>,
     },
     Index,
+    // Takes a string or an array and a range of indexes, and gives the slice.
+    SliceBy,
     // Takes the field at this place in the struct or the variant.
     Field(usize),
     // Takes an enum value and tells whether it is this variant.

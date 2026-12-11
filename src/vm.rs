@@ -3,7 +3,10 @@ use std::mem;
 use std::rc::Rc;
 
 use crate::chunk::{Bytecode, Function, Op, Step, indexes};
-use crate::runtime::{MAX_CALL_DEPTH, RuntimeError, RuntimeErrorKind, binary, slice, unary};
+use crate::runtime::{
+    MAX_CALL_DEPTH, RuntimeError, RuntimeErrorKind, binary, bounds, range_len, slice, slice_by,
+    unary,
+};
 use crate::value::{Closure, Enum, EnumDef, Key, Place, Struct, Value};
 
 pub struct Vm<W: Write> {
@@ -156,11 +159,16 @@ impl<W: Write> Vm<W> {
                 }
                 Op::Len => {
                     let len = match self.pop() {
-                        Value::Str(s) => s.len(),
-                        Value::Array(items) => items.len(),
+                        Value::Str(s) => s.len() as i64,
+                        Value::Array(items) => items.len() as i64,
+                        Value::Range {
+                            start,
+                            end,
+                            inclusive,
+                        } => range_len(start, end, inclusive).map_err(at)?,
                         other => panic!("the checker rejects len of {other}"),
                     };
-                    self.stack.push(Value::Int(len as i64));
+                    self.stack.push(Value::Int(len));
                 }
                 Op::Bytes => {
                     let Value::Str(s) = self.pop() else {
@@ -193,6 +201,27 @@ impl<W: Write> Vm<W> {
                     };
                     let c = u32::try_from(n).ok().and_then(char::from_u32);
                     self.stack.push(option_value(option, c.map(Value::Char)));
+                }
+                Op::Range(inclusive) => {
+                    let end = self.pop().as_int();
+                    let start = self.pop().as_int();
+                    self.stack.push(Value::Range {
+                        start,
+                        end,
+                        inclusive,
+                    });
+                }
+                Op::Bounds => {
+                    let (start, end, inclusive) = self.pop().as_range();
+                    let (first, last) = bounds(start, end, inclusive);
+                    self.stack.push(Value::Int(last));
+                    self.stack.push(Value::Int(first));
+                }
+                Op::Contains => {
+                    let n = self.pop().as_int();
+                    let (start, end, inclusive) = self.pop().as_range();
+                    let below = if inclusive { n <= end } else { n < end };
+                    self.stack.push(Value::Bool(start <= n && below));
                 }
                 Op::Array(count) => {
                     let items = self.stack.split_off(self.stack.len() - count);
@@ -246,6 +275,12 @@ impl<W: Write> Vm<W> {
                             })
                         })?;
                     self.stack.push(item.clone());
+                }
+                Op::SliceBy => {
+                    let (start, end, inclusive) = self.pop().as_range();
+                    let value = self.pop();
+                    let slice = slice_by(value, start, end, inclusive).map_err(at)?;
+                    self.stack.push(slice);
                 }
                 Op::Field(place) => {
                     let field = match self.pop() {
@@ -2228,6 +2263,44 @@ mod tests {
     }
 
     #[test]
+    fn range_values() {
+        assert_eq!(
+            output(
+                r#"let r = 1..4;
+                 print([r, 0..=2, 5..1]);
+                 for i in r { print(i); }
+                 print([r.len(), (0..=3).len(), (5..1).len()]);
+                 print([r.contains(1), r.contains(4), (1..=4).contains(4)]);
+                 let a = [10, 20, 30, 40];
+                 print([a[r], a[1..=2]]);
+                 print("héllo"[0..3]);
+                 fn sum(r: Range) -> int {
+                     let mut t = 0;
+                     for i in r { t += i; }
+                     t
+                 }
+                 print(sum(1..=10));
+                 print([r == (1..4), r == (1..=4)]);
+                 print(map([1, 2], |k| 0..k));"#
+            ),
+            "[1..4, 0..=2, 5..1]\n1\n2\n3\n[3, 4, 0]\n[true, false, true]\n\
+             [[20, 30, 40], [20, 30]]\nhé\n55\n[true, false]\n[0..1, 0..2]\n"
+        );
+        // The counter stops at the greatest int, and an end at the least
+        // one leaves nothing.
+        assert_eq!(
+            output(
+                "let n = 9223372036854775807;
+                 let mut c = 0;
+                 for _ in n - 2..=n { c += 1; }
+                 for _ in 0..-n - 1 { c += 10; }
+                 print(c);"
+            ),
+            "3\n"
+        );
+    }
+
+    #[test]
     fn functions_shadow_print() {
         assert_eq!(output("fn print(x: int) -> int { x } print(1);"), "");
     }
@@ -2446,6 +2519,22 @@ mod tests {
         assert_eq!(
             error("[1, 2][2..1]"),
             "1:7: slice starts at 2 but ends at 1"
+        );
+        assert_eq!(
+            error("let r = 0..=2; [1, 2][r]"),
+            "1:22: slice index 3 out of bounds for length 2"
+        );
+        assert_eq!(
+            error("[1][0..=9223372036854775807]"),
+            "1:4: slice index 9223372036854775807 out of bounds for length 1"
+        );
+    }
+
+    #[test]
+    fn range_len_overflow() {
+        assert_eq!(
+            error("(-1..9223372036854775807).len()"),
+            "1:27: integer overflow"
         );
     }
 

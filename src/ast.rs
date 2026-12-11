@@ -65,6 +65,12 @@ pub enum ExprKind {
         rest: Vec<(LogicalOp, Pos, Expr)>,
     },
     Array(Vec<Expr>),
+    // `start..end`, or `start..=end` with `inclusive`.
+    Range {
+        start: Box<Expr>,
+        end: Box<Expr>,
+        inclusive: bool,
+    },
     // `(a, b)`, or `(a,)` with one item.
     Tuple(Vec<Expr>),
     // `|x: int| x + n`, or `|x: int| -> int { x + n }` with the type of its
@@ -123,7 +129,7 @@ pub enum ExprKind {
     For {
         var: String,
         var_pos: Pos,
-        iter: Iterable,
+        iter: Box<Expr>,
         body: Block,
     },
     Match {
@@ -210,15 +216,8 @@ impl Expr {
             }
             ExprKind::While { cond, body } => cond.mentions(name) || body.mentions(name),
             ExprKind::WhileLet { value, body, .. } => value.mentions(name) || body.mentions(name),
-            ExprKind::For { iter, body, .. } => {
-                let iter = match iter {
-                    Iterable::Range { start, end, .. } => {
-                        start.mentions(name) || end.mentions(name)
-                    }
-                    Iterable::Array(array) => array.mentions(name),
-                };
-                iter || body.mentions(name)
-            }
+            ExprKind::For { iter, body, .. } => iter.mentions(name) || body.mentions(name),
+            ExprKind::Range { start, end, .. } => start.mentions(name) || end.mentions(name),
             ExprKind::Match { scrutinee, arms } => {
                 scrutinee.mentions(name)
                     || arms.iter().any(|arm| {
@@ -291,18 +290,6 @@ pub enum PatternKind {
     Or(Vec<Pattern>),
 }
 
-// What stands after `in` in `for x in ...`.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Iterable {
-    // `start..end`, or `start..=end` with `inclusive`.
-    Range {
-        start: Box<Expr>,
-        end: Box<Expr>,
-        inclusive: bool,
-    },
-    Array(Box<Expr>),
-}
-
 // One step of `a[i][j..].x`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Access {
@@ -363,6 +350,8 @@ pub enum Type {
     Bool,
     Str,
     Char,
+    // `start..end` or `start..=end` of ints.
+    Range,
     Unit,
     // The type of `return`, `break` and `continue`; programs cannot write it.
     // It also stands for a part of a type that is not known yet, as the
@@ -403,6 +392,7 @@ impl fmt::Display for Type {
             Type::Bool => write!(f, "bool"),
             Type::Str => write!(f, "str"),
             Type::Char => write!(f, "char"),
+            Type::Range => write!(f, "Range"),
             Type::Unit => write!(f, "()"),
             Type::Never => write!(f, "_"),
             Type::Error => write!(f, "{{error}}"),
