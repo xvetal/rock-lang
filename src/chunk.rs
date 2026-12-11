@@ -35,6 +35,16 @@ pub enum Op {
     Bytes,
     // Replaces a string with the array of its characters.
     Chars,
+    // Replace a character with whether it is an ASCII digit, a letter or
+    // white space.
+    IsDigit,
+    IsAlpha,
+    IsSpace,
+    // Replaces a character with its code.
+    ToInt,
+    // Replaces a code with `Some` of its character, or `None` if no
+    // character has it, as `ArrayPop` does with `option`.
+    ToChar(Rc<EnumDef>),
     Array(usize),
     Tuple(usize),
     // Takes the field values in the order of the literal; `fields` gives

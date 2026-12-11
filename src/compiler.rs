@@ -1000,24 +1000,34 @@ impl<'a> Compiler<'a> {
                 let path = self.place_path(path);
                 self.temps -= indexes(&path);
                 let slot = self.local(name).expect(RESOLVED);
-                let option = self.enums.iter().find(|def| def.name == OPTION);
-                let option = Rc::clone(option.expect("the prelude declares Option"));
-                Op::ArrayPop { slot, path, option }
+                Op::ArrayPop {
+                    slot,
+                    path,
+                    option: self.option(),
+                }
             }
-            Method::Len => {
+            // The other methods only read the value.
+            method => {
                 self.access(target, path);
-                Op::Len
-            }
-            Method::Bytes => {
-                self.access(target, path);
-                Op::Bytes
-            }
-            Method::Chars => {
-                self.access(target, path);
-                Op::Chars
+                match method {
+                    Method::Len => Op::Len,
+                    Method::Bytes => Op::Bytes,
+                    Method::Chars => Op::Chars,
+                    Method::IsDigit => Op::IsDigit,
+                    Method::IsAlpha => Op::IsAlpha,
+                    Method::IsSpace => Op::IsSpace,
+                    Method::ToInt => Op::ToInt,
+                    Method::ToChar => Op::ToChar(self.option()),
+                    Method::User { .. } | Method::Push | Method::Pop => unreachable!(),
+                }
             }
         };
         self.chunk.emit(op, pos);
+    }
+
+    fn option(&self) -> Rc<EnumDef> {
+        let option = self.enums.iter().find(|def| def.name == OPTION);
+        Rc::clone(option.expect("the prelude declares Option"))
     }
 
     fn field(&self, pos: Pos) -> usize {
@@ -1916,6 +1926,17 @@ mod tests {
             code(r#""a".bytes().len()"#),
             [Op::Str("a".into()), Op::Bytes, Op::Len]
         );
+    }
+
+    #[test]
+    fn char_methods_compile_to_instructions() {
+        assert_eq!(
+            code("'a'.is_digit() || 'a'.is_space()")[..2],
+            [Op::Char('a'), Op::IsDigit]
+        );
+        let ops = code("'a'.is_alpha(); 'a'.to_int()");
+        assert!(ops.contains(&Op::IsAlpha));
+        assert!(ops.contains(&Op::ToInt));
     }
 
     #[test]

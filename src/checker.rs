@@ -545,6 +545,11 @@ pub enum Method {
     Pop,
     Bytes,
     Chars,
+    IsDigit,
+    IsAlpha,
+    IsSpace,
+    ToInt,
+    ToChar,
 }
 
 #[derive(Debug)]
@@ -2482,9 +2487,10 @@ impl<'a> Checker<'a> {
                 (ty @ Type::Named(..), Access::Method { name: method, args }) => {
                     self.method(ty, method, args, receiver, *step_pos)
                 }
-                (ty @ (Type::Str | Type::Array(_)), Access::Method { name: method, args }) => {
-                    self.builtin_method(ty, method, args, receiver, *step_pos)
-                }
+                (
+                    ty @ (Type::Str | Type::Array(_) | Type::Char | Type::Int),
+                    Access::Method { name: method, args },
+                ) => self.builtin_method(ty, method, args, receiver, *step_pos),
                 (ty @ (Type::Error | Type::Never), _) => ty,
                 (other, Access::Index(_)) => self.error(CheckErrorKind::NotIndexable(other), pos),
                 (other, Access::Slice { .. }) => {
@@ -2698,8 +2704,8 @@ impl<'a> Checker<'a> {
         ty
     }
 
-    // The methods of `str` and arrays. `receiver` is the variable that `push`
-    // changes, if the array is in one.
+    // The methods of `str`, arrays, `char` and `int`. `receiver` is the
+    // variable that `push` changes, if the value is in one.
     fn builtin_method(
         &mut self,
         ty: Type,
@@ -2709,7 +2715,7 @@ impl<'a> Checker<'a> {
         pos: Pos,
     ) -> Type {
         let (resolved, params, ret) = match (&ty, method) {
-            (_, "len") => {
+            (Type::Str | Type::Array(_), "len") => {
                 self.use_receiver(receiver, Use::Read, pos);
                 (Method::Len, vec![], Type::Int)
             }
@@ -2733,6 +2739,20 @@ impl<'a> Checker<'a> {
                 self.use_receiver(receiver, Use::Borrow { mutable: true }, pos);
                 let ret = Type::Named(OPTION.to_string(), vec![(**element).clone()]);
                 (Method::Pop, vec![], ret)
+            }
+            (Type::Char, "is_digit" | "is_alpha" | "is_space" | "to_int") => {
+                self.use_receiver(receiver, Use::Read, pos);
+                match method {
+                    "is_digit" => (Method::IsDigit, vec![], Type::Bool),
+                    "is_alpha" => (Method::IsAlpha, vec![], Type::Bool),
+                    "is_space" => (Method::IsSpace, vec![], Type::Bool),
+                    _ => (Method::ToInt, vec![], Type::Int),
+                }
+            }
+            (Type::Int, "to_char") => {
+                self.use_receiver(receiver, Use::Read, pos);
+                let ret = Type::Named(OPTION.to_string(), vec![Type::Char]);
+                (Method::ToChar, vec![], ret)
             }
             _ => {
                 self.args(args);
@@ -3592,7 +3612,8 @@ mod tests {
 
     #[test]
     fn len_errors() {
-        assert_eq!(error("1.len();"), "1:3: int has no methods");
+        assert_eq!(error("1.len();"), "1:3: no method len on int");
+        assert_eq!(error("true.len();"), "1:6: bool has no methods");
         assert_eq!(
             error(r#""a".len(1);"#),
             "1:5: len expects 0 arguments, got 1"
@@ -3739,7 +3760,7 @@ mod tests {
 
     #[test]
     fn bytes_errors() {
-        assert_eq!(error("1.bytes();"), "1:3: int has no methods");
+        assert_eq!(error("1.bytes();"), "1:3: no method bytes on int");
         assert_eq!(error(r#"["a"].bytes();"#), "1:7: no method bytes on [str]");
         assert_eq!(
             error(r#""a".bytes("b");"#),
@@ -3958,7 +3979,7 @@ mod tests {
         assert_eq!(error("let mut n = 1; n.x = 2;"), "1:18: int has no fields");
         assert_eq!(
             error("struct P { x: int } let mut p = P { x: 1 }; p.x.push(1);"),
-            "1:49: int has no methods"
+            "1:49: no method push on int"
         );
     }
 
@@ -3993,7 +4014,7 @@ mod tests {
         assert_eq!(
             errors("let n = 1; n.f(m); [1].f(); impl Q { fn f(self) {} }"),
             [
-                "1:14: int has no methods",
+                "1:14: no method f on int",
                 "1:16: undefined variable: m",
                 "1:24: no method f on [int]",
                 "1:34: unknown type: Q"
@@ -4452,6 +4473,25 @@ mod tests {
         assert_eq!(
             error("let (a, true) = (1, 2);"),
             "1:9: expected int, found bool"
+        );
+    }
+
+    #[test]
+    fn char_method_errors() {
+        assert_eq!(error("'a'.len();"), "1:5: no method len on char");
+        assert_eq!(error("'a'.to_char();"), "1:5: no method to_char on char");
+        assert_eq!(error("1.is_digit();"), "1:3: no method is_digit on int");
+        assert_eq!(
+            error("'a'.is_alpha(1);"),
+            "1:5: is_alpha expects 0 arguments, got 1"
+        );
+        assert_eq!(
+            error("let c: char = 65.to_char();"),
+            "1:18: expected char, found Option<char>"
+        );
+        assert_eq!(
+            error("let n: bool = 'a'.to_int();"),
+            "1:19: expected bool, found int"
         );
     }
 

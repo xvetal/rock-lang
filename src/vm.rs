@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use crate::chunk::{Bytecode, Function, Op, Step, indexes};
 use crate::runtime::{MAX_CALL_DEPTH, RuntimeError, RuntimeErrorKind, binary, slice, unary};
-use crate::value::{Closure, Enum, Key, Place, Struct, Value};
+use crate::value::{Closure, Enum, EnumDef, Key, Place, Struct, Value};
 
 pub struct Vm<W: Write> {
     out: W,
@@ -176,6 +176,24 @@ impl<W: Write> Vm<W> {
                     let chars = s.chars().map(Value::Char).collect();
                     self.stack.push(Value::Array(Rc::new(chars)));
                 }
+                Op::IsDigit | Op::IsAlpha | Op::IsSpace | Op::ToInt => {
+                    let Value::Char(c) = self.pop() else {
+                        panic!("the checker only lets {op:?} take a char");
+                    };
+                    self.stack.push(match op {
+                        Op::IsDigit => Value::Bool(c.is_ascii_digit()),
+                        Op::IsAlpha => Value::Bool(c.is_alphabetic()),
+                        Op::IsSpace => Value::Bool(c.is_whitespace()),
+                        _ => Value::Int(i64::from(u32::from(c))),
+                    });
+                }
+                Op::ToChar(option) => {
+                    let Value::Int(n) = self.pop() else {
+                        panic!("the checker only lets to_char take an int");
+                    };
+                    let c = u32::try_from(n).ok().and_then(char::from_u32);
+                    self.stack.push(option_value(option, c.map(Value::Char)));
+                }
                 Op::Array(count) => {
                     let items = self.stack.split_off(self.stack.len() - count);
                     self.stack.push(Value::Array(Rc::new(items)));
@@ -272,16 +290,8 @@ impl<W: Write> Vm<W> {
                     let Value::Array(items) = self.place(&place).map_err(at)? else {
                         panic!("the checker only lets pop change an array");
                     };
-                    let (variant, fields) = match Rc::make_mut(items).pop() {
-                        Some(item) => (1, vec![item]),
-                        None => (0, Vec::new()),
-                    };
-                    let value = Enum {
-                        def: option,
-                        variant,
-                        fields,
-                    };
-                    self.stack.push(Value::Enum(Rc::new(value)));
+                    let item = Rc::make_mut(items).pop();
+                    self.stack.push(option_value(option, item));
                 }
                 Op::Ref { slot, path } => {
                     let place = self.resolve(frame.locals + slot, &path);
@@ -365,6 +375,20 @@ impl<W: Write> Vm<W> {
         }
         fields
     }
+}
+
+// `Some(value)`, or `None` without a value, of the `Option` that `def` is.
+fn option_value(def: Rc<EnumDef>, value: Option<Value>) -> Value {
+    let (variant, fields) = match value {
+        Some(value) => (1, vec![value]),
+        None => (0, Vec::new()),
+    };
+    let value = Enum {
+        def,
+        variant,
+        fields,
+    };
+    Value::Enum(Rc::new(value))
 }
 
 #[cfg(test)]
@@ -2176,6 +2200,30 @@ mod tests {
                  }"
             ),
             "[5, 6, 1, 7]\n((1, true), true)\n1\n2\n"
+        );
+    }
+
+    #[test]
+    fn char_methods() {
+        assert_eq!(
+            output(
+                r#"fn number(s: str) -> int {
+                     let mut n = 0;
+                     for c in s {
+                         if c.is_digit() { n = n * 10 + c.to_int() - '0'.to_int(); }
+                     }
+                     n
+                 }
+                 print(number("a12b3"));
+                 print(map("a1 ж\t".chars(), |c| (c.is_digit(), c.is_alpha(), c.is_space())));
+                 print(['A'.to_int(), 'ж'.to_int()]);
+                 print([65.to_char(), (-1).to_char(), 55296.to_char(), 1046.to_char()]);"#
+            ),
+            "123\n\
+             [(false, true, false), (true, false, false), (false, false, true), \
+             (false, true, false), (false, false, true)]\n\
+             [65, 1078]\n\
+             [Some('A'), None, None, Some('Ж')]\n"
         );
     }
 
