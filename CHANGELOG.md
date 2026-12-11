@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-11
+
 ### Added
 - The type `char` of Unicode characters, with literals such as `'a'` and `'\''`, comparison, `match` patterns, `for c in s` over the characters of a string, `s.chars()` and `s.push(c)`
 - Struct patterns such as `Point { x: 0, y }` in `match`, `if let` and `while let`, and `let Point { x, y } = p;` and `for Point { x, .. } in ps` with patterns that match any value; `..` leaves out the other fields
