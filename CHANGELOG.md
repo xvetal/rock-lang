@@ -6,6 +6,7 @@
 - The type `char` of Unicode characters, with literals such as `'a'` and `'\''`, comparison, `match` patterns, `for c in s` over the characters of a string, `s.chars()` and `s.push(c)`
 - Struct patterns such as `Point { x: 0, y }` in `match`, `if let` and `while let`, and `let Point { x, y } = p;` and `for Point { x, .. } in ps` with patterns that match any value; `..` leaves out the other fields
 - Enum variants with named fields, such as `Rect { w: int, h: int }`, with literals `Shape::Rect { w: 1, h: 2 }`, patterns `Shape::Rect { w, .. }` and printing as `Rect { w: 1, h: 2 }`
+- Any pattern that matches every value of its type in `let` and `for`, such as `let Wrap::Only(x) = w;` for an enum with one variant or `let n @ (a, b) = t;`; a pattern that leaves values out is an error that names them
 
 ## [0.22.0] - 2026-12-11
 

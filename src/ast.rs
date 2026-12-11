@@ -552,9 +552,9 @@ pub enum Stmt {
         value: Expr,
         pos: Pos,
     },
-    // `let (a, (b, _)) = t;`. The pattern holds only names, `_` and tuples,
-    // so it matches any value of its type.
-    LetTuple {
+    // `let (a, P { x, .. }) = t;`, with a pattern that has to match any value
+    // of its type.
+    LetPattern {
         pattern: Pattern,
         ty: Option<Type>,
         value: Expr,
@@ -571,7 +571,7 @@ impl Stmt {
     // mention them.
     pub fn mentions(&self, name: &str) -> bool {
         match self {
-            Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } => value.mentions(name),
+            Stmt::Let { value, .. } | Stmt::LetPattern { value, .. } => value.mentions(name),
             Stmt::Expr(expr) => expr.mentions(name),
             Stmt::Fn(_) | Stmt::Struct(_) | Stmt::Enum(_) | Stmt::Impl(_) => false,
         }

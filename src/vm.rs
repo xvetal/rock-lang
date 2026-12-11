@@ -2160,6 +2160,26 @@ mod tests {
     }
 
     #[test]
+    fn irrefutable_let_patterns() {
+        assert_eq!(
+            output(
+                "enum Wrap { Only(int) }
+                 enum Shape { Rect { w: int, h: int } }
+                 let Wrap::Only(n) = Wrap::Only(5);
+                 let Shape::Rect { w, h } = Shape::Rect { w: 2, h: 3 };
+                 let pair @ (a, b) = (1, true);
+                 let (x, 0..) | (x, ..0) = (7, -1);
+                 print([n, w * h, a, x]);
+                 print((pair, b));
+                 for Wrap::Only(m) in [Wrap::Only(1), Wrap::Only(2)] {
+                     print(m);
+                 }"
+            ),
+            "[5, 6, 1, 7]\n((1, true), true)\n1\n2\n"
+        );
+    }
+
+    #[test]
     fn functions_shadow_print() {
         assert_eq!(output("fn print(x: int) -> int { x } print(1);"), "");
     }

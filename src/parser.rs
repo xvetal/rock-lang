@@ -276,8 +276,8 @@ impl Parser {
 
     fn let_stmt(&mut self) -> Result<Stmt, ParseError> {
         self.advance();
-        if self.peek() == &Token::LParen || self.struct_ahead() {
-            return self.let_tuple();
+        if !self.name_ahead(&[Token::Colon, Token::Eq]) {
+            return self.let_pattern_stmt();
         }
         let mutable = self.mutable();
         let pos = self.peek_pos();
@@ -300,8 +300,8 @@ impl Parser {
         })
     }
 
-    fn let_tuple(&mut self) -> Result<Stmt, ParseError> {
-        let pattern = self.tuple_binding()?;
+    fn let_pattern_stmt(&mut self) -> Result<Stmt, ParseError> {
+        let pattern = self.pattern()?;
         let ty = if self.peek() == &Token::Colon {
             self.advance();
             Some(self.ty()?)
@@ -311,55 +311,15 @@ impl Parser {
         self.expect(Token::Eq, "'='")?;
         let value = self.expr()?;
         self.expect(Token::Semicolon, "';'")?;
-        Ok(Stmt::LetTuple { pattern, ty, value })
+        Ok(Stmt::LetPattern { pattern, ty, value })
     }
 
-    // Whether a struct pattern such as `P { x, y }` comes next.
-    fn struct_ahead(&self) -> bool {
-        matches!(self.peek(), Token::Ident(_) | Token::SelfType)
-            && self.tokens.get(self.pos + 1).map(|t| &t.token) == Some(&Token::LBrace)
-    }
-
-    // A pattern that matches any value of its type: a name, `_`, or a tuple
-    // or a struct of such patterns, as in `(a, P { x, y: (b, _) })`.
-    fn tuple_binding(&mut self) -> Result<Pattern, ParseError> {
-        let pos = self.peek_pos();
-        let kind = match self.advance() {
-            Token::SelfType if self.peek() == &Token::LBrace => {
-                let name = self.self_name(pos)?;
-                self.nested(|p| p.struct_pattern(name, Self::tuple_binding))?
-            }
-            Token::Ident(name) if self.peek() == &Token::LBrace => {
-                self.nested(|p| p.struct_pattern(name, Self::tuple_binding))?
-            }
-            Token::Ident(name) => {
-                let kind = binding_kind(name);
-                self.subpattern(kind, |p| p.nested(Self::tuple_binding))?
-            }
-            Token::Mut => {
-                let kind = self.mut_binding()?;
-                self.subpattern(kind, |p| p.nested(Self::tuple_binding))?
-            }
-            Token::LParen => {
-                let first = self.nested(Self::tuple_binding)?;
-                return self.tuple(
-                    first,
-                    |p| p.nested(Self::tuple_binding),
-                    |items| Pattern {
-                        kind: PatternKind::Tuple(items),
-                        pos,
-                    },
-                );
-            }
-            other => {
-                return Err(ParseErrorKind::Expected {
-                    what: "name, '_', 'mut' or '('",
-                    found: other,
-                }
-                .at(pos));
-            }
-        };
-        Ok(Pattern { kind, pos })
+    // Whether a variable name comes next, after `mut` if there is one, and
+    // is followed by one of `next`.
+    fn name_ahead(&self, next: &[Token]) -> bool {
+        let at = |i: usize| self.tokens.get(self.pos + i).map(|t| &t.token);
+        let i = usize::from(self.peek() == &Token::Mut);
+        matches!(at(i), Some(Token::Ident(_))) && at(i + 1).is_some_and(|t| next.contains(t))
     }
 
     fn fn_decl(&mut self) -> Result<Stmt, ParseError> {
@@ -1141,13 +1101,13 @@ impl Parser {
     }
 
     // `for (i, x) in a { body }` runs as `for item in a { let (i, x) = item;
-    // body }`, where no program can name `item`.
+    // body }`, where no program can name `item`. A name alone needs no `let`.
     fn for_expr(&mut self, pos: Pos) -> Result<Expr, ParseError> {
         let var_pos = self.peek_pos();
-        let pattern = match self.peek() {
-            Token::LParen => Some(self.tuple_binding()?),
-            _ if self.struct_ahead() => Some(self.tuple_binding()?),
-            _ => None,
+        let pattern = if self.peek() != &Token::Mut && self.name_ahead(&[Token::In]) {
+            None
+        } else {
+            Some(self.pattern()?)
         };
         let var = match pattern {
             Some(_) => FOR_ITEM.to_string(),
@@ -1159,7 +1119,8 @@ impl Parser {
         if let Some(pattern) = pattern {
             let value = ExprKind::Var(var.clone()).at(var_pos);
             let ty = None;
-            body.stmts.insert(0, Stmt::LetTuple { pattern, ty, value });
+            body.stmts
+                .insert(0, Stmt::LetPattern { pattern, ty, value });
         }
         Ok(ExprKind::For {
             var,
@@ -1259,21 +1220,19 @@ impl Parser {
             }
             Token::SelfType if self.peek() == &Token::LBrace => {
                 let name = self.self_name(pos)?;
-                self.struct_pattern(name, Self::pattern)?
+                self.struct_pattern(name)?
             }
-            Token::Ident(name) if self.peek() == &Token::LBrace => {
-                self.struct_pattern(name, Self::pattern)?
-            }
+            Token::Ident(name) if self.peek() == &Token::LBrace => self.struct_pattern(name)?,
             Token::Ident(name) if self.peek() == &Token::ColonColon => {
                 self.variant_pattern(name)?
             }
             Token::Ident(name) => {
                 let kind = binding_kind(name);
-                self.subpattern(kind, |p| p.nested(Self::alternative))?
+                self.subpattern(kind)?
             }
             Token::Mut => {
                 let kind = self.mut_binding()?;
-                self.subpattern(kind, |p| p.nested(Self::alternative))?
+                self.subpattern(kind)?
             }
             Token::LParen => {
                 let first = self.pattern()?;
@@ -1299,7 +1258,7 @@ impl Parser {
         self.advance();
         let variant = self.ident("variant name after '::'")?;
         if self.peek() == &Token::LBrace {
-            return self.struct_pattern(qualified_name(&name, &variant), Self::pattern);
+            return self.struct_pattern(qualified_name(&name, &variant));
         }
         let fields = if self.peek() == &Token::LParen {
             self.advance();
@@ -1313,14 +1272,9 @@ impl Parser {
         })
     }
 
-    // `{ x, y: 0, .. }` after the name of a struct in a pattern, where
-    // `field` parses the patterns of the fields. `..` comes last without a
-    // comma after it, as in a struct literal.
-    fn struct_pattern(
-        &mut self,
-        name: String,
-        mut field: impl FnMut(&mut Self) -> Result<Pattern, ParseError>,
-    ) -> Result<PatternKind, ParseError> {
+    // `{ x, y: 0, .. }` after the name of a struct in a pattern. `..` comes
+    // last without a comma after it, as in a struct literal.
+    fn struct_pattern(&mut self, name: String) -> Result<PatternKind, ParseError> {
         self.advance();
         let mut fields = Vec::new();
         let mut rest = false;
@@ -1332,7 +1286,7 @@ impl Parser {
                     rest = true;
                     break;
                 }
-                _ => fields.push(self.field_pattern(&mut field)?),
+                _ => fields.push(self.field_pattern()?),
             }
             if self.peek() != &Token::Comma {
                 break;
@@ -1344,10 +1298,7 @@ impl Parser {
         Ok(PatternKind::Struct { name, fields, rest })
     }
 
-    fn field_pattern(
-        &mut self,
-        field: impl FnOnce(&mut Self) -> Result<Pattern, ParseError>,
-    ) -> Result<(String, Pos, Pattern), ParseError> {
+    fn field_pattern(&mut self) -> Result<(String, Pos, Pattern), ParseError> {
         let pos = self.peek_pos();
         if self.peek() == &Token::Mut {
             self.advance();
@@ -1363,16 +1314,12 @@ impl Parser {
             return Ok((name, pos, Pattern { kind, pos }));
         }
         self.advance();
-        Ok((name, pos, field(self)?))
+        Ok((name, pos, self.pattern()?))
     }
 
-    // `@ pattern` after a name that `kind` binds, if there is one. `parse`
-    // reads the pattern, which in `x @ 1 | 2` is only `1`, as in Rust.
-    fn subpattern(
-        &mut self,
-        kind: PatternKind,
-        parse: impl FnOnce(&mut Self) -> Result<Pattern, ParseError>,
-    ) -> Result<PatternKind, ParseError> {
+    // `@ pattern` after a name that `kind` binds, if there is one. The
+    // pattern in `x @ 1 | 2` is only `1`, as in Rust.
+    fn subpattern(&mut self, kind: PatternKind) -> Result<PatternKind, ParseError> {
         match kind {
             PatternKind::Bind {
                 name,
@@ -1380,7 +1327,7 @@ impl Parser {
                 subpattern: None,
             } if self.peek() == &Token::At => {
                 self.advance();
-                let subpattern = Some(Box::new(parse(self)?));
+                let subpattern = Some(Box::new(self.nested(Self::alternative)?));
                 Ok(PatternKind::Bind {
                     name,
                     mutable,
@@ -1948,7 +1895,7 @@ mod tests {
                 *pos = NO_POS;
                 strip(value);
             }
-            Stmt::LetTuple { pattern, value, .. } => {
+            Stmt::LetPattern { pattern, value, .. } => {
                 strip_pattern(pattern);
                 strip(value);
             }
@@ -3131,7 +3078,7 @@ mod tests {
         assert_eq!(
             parse_program("let (a, (b, _)): (int, (int, int)) = t;"),
             Ok(Program {
-                stmts: vec![Stmt::LetTuple {
+                stmts: vec![Stmt::LetPattern {
                     pattern: pattern(a_b.clone()),
                     ty: Some(Type::Tuple(vec![
                         Type::Int,
@@ -3143,7 +3090,7 @@ mod tests {
                 type_names: vec![]
             })
         );
-        let item = Stmt::LetTuple {
+        let item = Stmt::LetPattern {
             pattern: pattern(a_b),
             ty: None,
             value: var(FOR_ITEM),
@@ -3184,7 +3131,7 @@ mod tests {
                 )]
             ))
         );
-        let item = Stmt::LetTuple {
+        let item = Stmt::LetPattern {
             pattern: pattern(PatternKind::Tuple(vec![
                 pattern(bind("a", true)),
                 pattern(PatternKind::Wildcard),
@@ -3242,7 +3189,7 @@ mod tests {
         ]);
         assert_eq!(
             parse_program("let (t @ (_, _),) = x;").map(|p| p.stmts),
-            Ok(vec![Stmt::LetTuple {
+            Ok(vec![Stmt::LetPattern {
                 pattern: pattern(PatternKind::Tuple(vec![pattern(at("t", false, pair))])),
                 ty: None,
                 value: var("x"),
@@ -3795,9 +3742,45 @@ mod tests {
         };
         let program = parse_program("let P { x, y: (a, _) } = p;").unwrap();
         assert!(
-            matches!(&program.stmts[..], [Stmt::LetTuple { pattern, .. }] if pattern.kind == kind)
+            matches!(&program.stmts[..], [Stmt::LetPattern { pattern, .. }] if pattern.kind == kind)
         );
         assert!(parse("for P { x, .. } in ps { x; }").is_ok());
+    }
+
+    #[test]
+    fn let_patterns() {
+        let kinds = |input: &str| {
+            let program = parse_program(input).unwrap();
+            let kinds: Vec<PatternKind> = (program.stmts.into_iter())
+                .map(|stmt| match stmt {
+                    Stmt::LetPattern { mut pattern, .. } => {
+                        strip_pattern(&mut pattern);
+                        pattern.kind
+                    }
+                    stmt => panic!("not a let pattern: {stmt:?}"),
+                })
+                .collect();
+            kinds
+        };
+        let variant = PatternKind::Variant {
+            name: "W::A".to_string(),
+            fields: vec![pattern(PatternKind::Wildcard)],
+        };
+        let either = PatternKind::Or(vec![
+            pattern(PatternKind::Bool(true)),
+            pattern(PatternKind::Bool(false)),
+        ]);
+        assert_eq!(
+            kinds("let W::A(_) = w; let true | false = b;"),
+            [variant, either]
+        );
+        // A name alone, with `mut` or not, is still a plain `let`.
+        assert!(matches!(
+            &parse_program("let mut x: int = 1;").unwrap().stmts[..],
+            [Stmt::Let { .. }]
+        ));
+        assert!(parse("for W::A(x) in ws { x; }").is_ok());
+        assert!(parse("for mut x in a { x; }").is_ok());
     }
 
     #[test]
@@ -4571,11 +4554,11 @@ mod tests {
     fn let_without_name() {
         assert_eq!(
             parse_program("let = 1;"),
-            Err(at(expected("variable name after 'let'", Token::Eq), 1, 5))
+            Err(at(expected("pattern", Token::Eq), 1, 5))
         );
         assert_eq!(
             parse_program("let mut = 1;"),
-            Err(at(expected("variable name after 'let'", Token::Eq), 1, 9))
+            Err(at(expected("variable name after 'mut'", Token::Eq), 1, 9))
         );
     }
 
@@ -5015,11 +4998,7 @@ mod tests {
     fn bad_for_header() {
         assert_eq!(
             parse("for 0..3 {}"),
-            Err(at(
-                expected("variable name after 'for'", Token::Int(0)),
-                1,
-                5
-            ))
+            Err(at(expected("'in'", Token::LBrace), 1, 10))
         );
         assert_eq!(
             parse("for i 0..3 {}"),
@@ -5031,7 +5010,7 @@ mod tests {
         );
         assert_eq!(
             parse_program("let in = 1;"),
-            Err(at(expected("variable name after 'let'", Token::In), 1, 5))
+            Err(at(expected("pattern", Token::In), 1, 5))
         );
     }
 
@@ -5285,7 +5264,7 @@ mod tests {
         );
         assert_eq!(
             errors("let Self = 1;")[0],
-            "1:5: expected variable name after 'let', found 'Self'"
+            "1:5: expected pattern, found 'Self'"
         );
     }
 
@@ -5385,10 +5364,6 @@ mod tests {
     #[test]
     fn struct_pattern_errors() {
         assert_eq!(
-            errors("let P { x: 0 } = p;")[0],
-            "1:12: expected name, '_', 'mut' or '(', found '0'"
-        );
-        assert_eq!(
             errors("match p { P { .., x } => 1 }")[0],
             "1:17: expected '}', found ','"
         );
@@ -5447,10 +5422,6 @@ mod tests {
         assert_eq!(
             parse("(,)"),
             Err(at(expected("expression", Token::Comma), 1, 2))
-        );
-        assert_eq!(
-            parse_program("let (a, 1) = t;"),
-            Err(at(expected("name, '_', 'mut' or '('", Token::Int(1)), 1, 9))
         );
         assert_eq!(
             parse_program("let (mut _, b) = t;"),

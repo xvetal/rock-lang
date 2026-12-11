@@ -96,6 +96,9 @@ pub enum CheckErrorKind {
     },
     // The values that no arm matches, or none if only `_` could show them.
     NotExhaustive(Vec<String>),
+    // The values that the pattern of `let` or `for` leaves out, shown as
+    // for `NotExhaustive`.
+    Refutable(Vec<String>),
     NotInEveryAlternative(String),
     MutInSomeAlternatives(String),
     NoMethods(Type),
@@ -120,6 +123,17 @@ pub enum CheckErrorKind {
         mutable: bool,
         earlier: bool,
     },
+}
+
+fn not_covered(missing: &[String]) -> String {
+    match missing {
+        [case] => format!("{case} is not covered"),
+        [first, second, third, rest @ ..] if !rest.is_empty() => {
+            let more = rest.len();
+            format!("{first}, {second}, {third} and {more} more are not covered")
+        }
+        _ => format!("{} are not covered", missing.join(", ")),
+    }
 }
 
 impl CheckErrorKind {
@@ -228,18 +242,15 @@ impl fmt::Display for CheckErrorKind {
             }
             CheckErrorKind::NotExhaustive(missing) => match missing.as_slice() {
                 [] => write!(f, "match is not exhaustive: add a _ arm"),
-                [case] => write!(f, "match is not exhaustive: {case} is not covered"),
-                [first, second, third, rest @ ..] if !rest.is_empty() => {
-                    let more = rest.len();
-                    write!(
-                        f,
-                        "match is not exhaustive: {first}, {second}, {third} and {more} more are not covered"
-                    )
-                }
-                _ => {
-                    let cases = missing.join(", ");
-                    write!(f, "match is not exhaustive: {cases} are not covered")
-                }
+                _ => write!(f, "match is not exhaustive: {}", not_covered(missing)),
+            },
+            CheckErrorKind::Refutable(missing) => match missing.as_slice() {
+                [] => write!(f, "pattern does not match every value"),
+                _ => write!(
+                    f,
+                    "pattern does not match every value: {}",
+                    not_covered(missing)
+                ),
             },
             CheckErrorKind::NotInEveryAlternative(name) => {
                 write!(f, "{name} is not bound in every alternative")
@@ -1024,6 +1035,14 @@ fn cases(types: &[TypeInfo], ty: &Type) -> Option<Cases> {
     }
 }
 
+// The values that patterns leave out, or none if only `_` could show them.
+fn shown(missing: &[Witness]) -> Vec<String> {
+    match missing {
+        [Witness::Any] => Vec::new(),
+        _ => missing.iter().map(ToString::to_string).collect(),
+    }
+}
+
 // A case whose fields have no names.
 fn case(name: String, fields: Vec<Type>) -> Case {
     Case {
@@ -1366,11 +1385,11 @@ impl<'a> Checker<'a> {
                     self.shadow(outer, self.locals.len(), name);
                     self.locals.push(local);
                 }
-                Stmt::LetTuple { pattern, ty, value } => {
+                Stmt::LetPattern { pattern, ty, value } => {
                     let found = self.expr(value);
                     let ty = self.let_type(ty.as_ref(), found, value);
                     let start = self.locals.len();
-                    self.pattern(pattern, &ty);
+                    self.irrefutable(pattern, &ty);
                     let names: Vec<String> = self.locals[start..]
                         .iter()
                         .map(|l| l.name.clone())
@@ -1857,13 +1876,25 @@ impl<'a> Checker<'a> {
             Vec::new()
         };
         if !missing.is_empty() {
-            let shown = match missing.as_slice() {
-                [Witness::Any] => Vec::new(),
-                _ => missing.iter().map(ToString::to_string).collect(),
-            };
-            self.error(CheckErrorKind::NotExhaustive(shown), pos);
+            self.error(CheckErrorKind::NotExhaustive(shown(&missing)), pos);
         }
         result
+    }
+
+    // The pattern of `let` or `for`, which has to match every value.
+    fn irrefutable(&mut self, pattern: &Pattern, ty: &Type) {
+        let errors = self.errors.len();
+        let pat = self.pattern(pattern, ty);
+        if self.errors.len() != errors || matches!(ty, Type::Error | Type::Never) {
+            return;
+        }
+        let types = self.types;
+        let mut search = Search::new(|ty: &Type| cases(types, ty));
+        let missing = search.missing(&[pat], ty);
+        if !missing.is_empty() {
+            let kind = CheckErrorKind::Refutable(shown(&missing));
+            self.error(kind, pattern.pos);
+        }
     }
 
     // The pattern of `what`, which is expected to leave some values out.
@@ -4395,6 +4426,32 @@ mod tests {
         assert_eq!(
             error(&format!("{e}while let E::A(x) = E::B {{ x; }} x")),
             "1:54: undefined variable: x"
+        );
+    }
+
+    #[test]
+    fn refutable_pattern_errors() {
+        let e = "enum E { A(int), B } ";
+        assert_eq!(
+            error(&format!("{e}let E::A(x) = E::B;")),
+            "1:26: pattern does not match every value: E::B is not covered"
+        );
+        assert_eq!(
+            error("let (a, 1) = (1, 2);"),
+            "1:5: pattern does not match every value: (_, ..=0), (_, 2..) are not covered"
+        );
+        assert_eq!(
+            error(r#"let "a" = "b";"#),
+            "1:5: pattern does not match every value"
+        );
+        assert_eq!(
+            error(&format!("{e}for E::A(x) in [E::B] {{ x; }}")),
+            "1:26: pattern does not match every value: E::B is not covered"
+        );
+        // A pattern that does not fit the type gives only that error.
+        assert_eq!(
+            error("let (a, true) = (1, 2);"),
+            "1:9: expected int, found bool"
         );
     }
 

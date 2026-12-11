@@ -272,12 +272,12 @@ impl<'a> Compiler<'a> {
                 }
                 // The value goes into a local without a name, as the value
                 // of `match` does.
-                Stmt::LetTuple { pattern, value, .. } => {
+                Stmt::LetPattern { pattern, value, .. } => {
                     self.expr(value);
                     self.chunk.emit(Op::DefineLocal, value.pos);
                     let slot = self.locals.len();
                     self.locals.push(String::new());
-                    let to_next = self.pattern(slot, pattern);
+                    let to_next = self.pattern(slot, pattern, true);
                     assert!(to_next.is_empty(), "a let pattern matches any value");
                 }
                 // A statement drops the `()` of an assignment, so it does
@@ -562,7 +562,7 @@ impl<'a> Compiler<'a> {
         let slot = self.locals.len();
         self.locals.push(String::new());
         let outer = self.locals.len();
-        let to_else = self.pattern(slot, pattern);
+        let to_else = self.pattern(slot, pattern, false);
         self.block(then_branch, pos);
         let count = self.locals.len() - outer;
         if count > 0 {
@@ -589,7 +589,7 @@ impl<'a> Compiler<'a> {
         self.chunk.emit(Op::DefineLocal, value.pos);
         let slot = self.locals.len();
         self.locals.push(String::new());
-        let to_exit = self.pattern(slot, pattern);
+        let to_exit = self.pattern(slot, pattern, false);
         self.loops.push(Loop {
             start,
             temps: self.temps,
@@ -623,7 +623,7 @@ impl<'a> Compiler<'a> {
         let mut to_end = Vec::new();
         for (i, arm) in arms.iter().enumerate() {
             let outer = self.locals.len();
-            let to_next = self.pattern(slot, &arm.pattern);
+            let to_next = self.pattern(slot, &arm.pattern, false);
             let count = self.locals.len() - outer;
             let to_guard_failed = arm.guard.as_ref().map(|guard| {
                 self.expr(guard);
@@ -682,8 +682,10 @@ impl<'a> Compiler<'a> {
 
     // Tries the ways to match `pattern` in turn on the value in `slot` and
     // binds the names of the first one that fits. Gives the jumps to patch
-    // to where the next arm starts.
-    fn pattern(&mut self, slot: usize, pattern: &Pattern) -> Vec<usize> {
+    // to where the next arm starts. A pattern that matches every value, as
+    // `total` tells, needs no tests in its last way, which is all that is
+    // left when the others fail.
+    fn pattern(&mut self, slot: usize, pattern: &Pattern, total: bool) -> Vec<usize> {
         let ways = ways(pattern, &[], vec![Way::default()], &self.resolved.fields);
         // Every way binds the same names, and binds them in this order, so
         // the variables take the same slots whichever way fits.
@@ -699,7 +701,12 @@ impl<'a> Compiler<'a> {
             for jump in to_next.drain(..) {
                 self.chunk.patch_jump(jump);
             }
-            for (path, test) in &way.tests {
+            let tests = if total && i + 1 == ways.len() {
+                &[][..]
+            } else {
+                &way.tests[..]
+            };
+            for (path, test) in tests {
                 let checks = match &test.kind {
                     PatternKind::Variant { name, .. } | PatternKind::Struct { name, .. } => {
                         let (_, variant) = self.variant(name).expect(RESOLVED);
@@ -2039,6 +2046,17 @@ mod tests {
                 Op::DropLocals(1)
             ]
         );
+    }
+
+    #[test]
+    fn let_pattern_has_no_tests() {
+        let ops = code("enum W { A(int) } let W::A(n) = W::A(1);");
+        assert!(!ops.iter().any(|op| matches!(op, Op::IsVariant(_))));
+        assert!(!ops.iter().any(|op| matches!(op, Op::JumpIfFalse(_))));
+        // Only the last way of an alternative goes without tests.
+        let ops = code("let (true | false) = true;");
+        let tests = ops.iter().filter(|op| matches!(op, Op::JumpIfFalse(_)));
+        assert_eq!(tests.count(), 1);
     }
 
     #[test]
