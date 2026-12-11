@@ -45,6 +45,14 @@ pub enum Op {
     // Replaces a code with `Some` of its character, or `None` if no
     // character has it, as `ArrayPop` does with `option`.
     ToChar(Rc<EnumDef>),
+    // Replaces a string with `Some` of the int it writes, or `None`, as
+    // `ToChar` does.
+    ParseInt(Rc<EnumDef>),
+    // Replaces a string with it without white space at the start and the end.
+    Trim,
+    // Takes a string and a separator and gives the array of the parts
+    // between separators.
+    Split,
     Array(usize),
     Tuple(usize),
     // Takes the start and the end of a range; the flag tells whether the
@@ -54,7 +62,8 @@ pub enum Op {
     // the first is on top. An empty range gives a first int greater than
     // the last.
     Bounds,
-    // Takes a range and an int and tells whether the int is in it.
+    // Takes a range and an int, or two strings, and tells whether the
+    // first holds the second.
     Contains,
     // Takes the field values in the order of the literal; `fields` gives
     // the place of each one in the struct.

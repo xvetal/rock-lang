@@ -1027,14 +1027,19 @@ impl<'a> Compiler<'a> {
                     Method::IsSpace => Op::IsSpace,
                     Method::ToInt => Op::ToInt,
                     Method::ToChar => Op::ToChar(self.option()),
-                    Method::Contains => {
+                    Method::ParseInt => Op::ParseInt(self.option()),
+                    Method::Trim => Op::Trim,
+                    Method::Contains | Method::Split => {
                         let [value] = args else {
-                            panic!("the checker gives contains one argument");
+                            panic!("the checker gives {method:?} one argument");
                         };
                         self.temps += 1;
                         self.expr(value);
                         self.temps -= 1;
-                        Op::Contains
+                        match method {
+                            Method::Contains => Op::Contains,
+                            _ => Op::Split,
+                        }
                     }
                     Method::User { .. } | Method::Push | Method::Pop => unreachable!(),
                 }
@@ -1938,6 +1943,19 @@ mod tests {
         let ops = code("'a'.is_alpha(); 'a'.to_int()");
         assert!(ops.contains(&Op::IsAlpha));
         assert!(ops.contains(&Op::ToInt));
+    }
+
+    #[test]
+    fn string_methods_compile_to_instructions() {
+        assert_eq!(
+            code("\" a\".trim().split(\",\")"),
+            [
+                Op::Str(" a".into()),
+                Op::Trim,
+                Op::Str(",".into()),
+                Op::Split
+            ]
+        );
     }
 
     #[test]

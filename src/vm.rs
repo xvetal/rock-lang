@@ -218,10 +218,36 @@ impl<W: Write> Vm<W> {
                     self.stack.push(Value::Int(first));
                 }
                 Op::Contains => {
-                    let n = self.pop().as_int();
-                    let (start, end, inclusive) = self.pop().as_range();
-                    let below = if inclusive { n <= end } else { n < end };
-                    self.stack.push(Value::Bool(start <= n && below));
+                    let found = match (self.pop(), self.pop()) {
+                        (Value::Str(part), Value::Str(s)) => s.contains(&*part),
+                        (Value::Int(n), range) => {
+                            let (start, end, inclusive) = range.as_range();
+                            let below = if inclusive { n <= end } else { n < end };
+                            start <= n && below
+                        }
+                        (_, other) => panic!("the checker rejects contains on {other}"),
+                    };
+                    self.stack.push(Value::Bool(found));
+                }
+                Op::ParseInt(option) => {
+                    let Value::Str(s) = self.pop() else {
+                        panic!("the checker only lets to_int take a string");
+                    };
+                    let n = s.parse().ok().map(Value::Int);
+                    self.stack.push(option_value(option, n));
+                }
+                Op::Trim => {
+                    let Value::Str(s) = self.pop() else {
+                        panic!("the checker only lets trim take a string");
+                    };
+                    self.stack.push(Value::Str(s.trim().into()));
+                }
+                Op::Split => {
+                    let (Value::Str(separator), Value::Str(s)) = (self.pop(), self.pop()) else {
+                        panic!("the checker only lets split take strings");
+                    };
+                    let parts = s.split(&*separator).map(|part| Value::Str(part.into()));
+                    self.stack.push(Value::Array(Rc::new(parts.collect())));
                 }
                 Op::Array(count) => {
                     let items = self.stack.split_off(self.stack.len() - count);
@@ -2297,6 +2323,24 @@ mod tests {
                  print(c);"
             ),
             "3\n"
+        );
+    }
+
+    #[test]
+    fn string_methods() {
+        assert_eq!(
+            output(
+                r#"let line = "  12, -3 ,x,+7  ";
+                 print(line.trim());
+                 print(line.split(","));
+                 print(map(line.split(","), |p| p.trim().to_int()));
+                 print(["abc".contains("bc"), "abc".contains("d"), "abc".contains("")]);
+                 print(["a--b--".split("--"), "".split(",")]);
+                 print(["9223372036854775808".to_int(), "".to_int(), " 1".to_int()]);"#
+            ),
+            "12, -3 ,x,+7\n[\"  12\", \" -3 \", \"x\", \"+7  \"]\n\
+             [Some(12), Some(-3), None, Some(7)]\n[true, false, true]\n\
+             [[\"a\", \"b\", \"\"], [\"\"]]\n[None, None, None]\n"
         );
     }
 

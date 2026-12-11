@@ -561,6 +561,9 @@ pub enum Method {
     ToInt,
     ToChar,
     Contains,
+    ParseInt,
+    Trim,
+    Split,
 }
 
 #[derive(Debug)]
@@ -2793,6 +2796,21 @@ impl<'a> Checker<'a> {
                 self.use_receiver(receiver, Use::Read, pos);
                 (Method::Contains, vec![Type::Int], Type::Bool)
             }
+            (Type::Str, "contains" | "to_int" | "trim" | "split") => {
+                self.use_receiver(receiver, Use::Read, pos);
+                match method {
+                    "contains" => (Method::Contains, vec![Type::Str], Type::Bool),
+                    "to_int" => {
+                        let ret = Type::Named(OPTION.to_string(), vec![Type::Int]);
+                        (Method::ParseInt, vec![], ret)
+                    }
+                    "trim" => (Method::Trim, vec![], Type::Str),
+                    _ => {
+                        let ret = Type::Array(Box::new(Type::Str));
+                        (Method::Split, vec![Type::Str], ret)
+                    }
+                }
+            }
             (Type::Int, "to_char") => {
                 self.use_receiver(receiver, Use::Read, pos);
                 let ret = Type::Named(OPTION.to_string(), vec![Type::Char]);
@@ -4537,6 +4555,27 @@ mod tests {
         assert_eq!(
             error("let n: bool = 'a'.to_int();"),
             "1:19: expected bool, found int"
+        );
+    }
+
+    #[test]
+    fn string_method_errors() {
+        assert_eq!(error("\"a\".split(1);"), "1:11: expected str, found int");
+        assert_eq!(
+            error("\"a\".trim(1);"),
+            "1:5: trim expects 0 arguments, got 1"
+        );
+        assert_eq!(
+            error("let n: int = \"1\".to_int();"),
+            "1:18: expected int, found Option<int>"
+        );
+        assert_eq!(
+            error("\"a\".contains('a');"),
+            "1:14: expected str, found char"
+        );
+        assert_eq!(
+            error("[1].contains(1);"),
+            "1:5: no method contains on [int]"
         );
     }
 
