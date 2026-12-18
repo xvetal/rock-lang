@@ -62,9 +62,12 @@ pub enum Op {
     // the first is on top. An empty range gives a first int greater than
     // the last.
     Bounds,
-    // Takes a range and an int, or two strings, and tells whether the
-    // first holds the second.
+    // Takes a range and an int, an array and a value, or two strings, and
+    // tells whether the first holds the second.
     Contains,
+    // Takes an array of strings and a separator and gives the strings with
+    // the separator between them.
+    Join,
     // Takes the field values in the order of the literal; `fields` gives
     // the place of each one in the struct.
     Struct {
@@ -107,6 +110,15 @@ pub enum Op {
         slot: usize,
         path: Vec<Step>,
         option: Rc<EnumDef>,
+    },
+    // Sorts the array in the place from the least value up.
+    Sort {
+        slot: usize,
+        path: Vec<Step>,
+    },
+    Reverse {
+        slot: usize,
+        path: Vec<Step>,
     },
     Ref {
         slot: usize,

@@ -1002,17 +1002,21 @@ impl<'a> Compiler<'a> {
                 let slot = self.local(name).expect(RESOLVED);
                 Op::Push { slot, path }
             }
-            Method::Pop => {
+            method @ (Method::Pop | Method::Sort | Method::Reverse) => {
                 let ExprKind::Var(name) = &target.kind else {
-                    panic!("the checker only lets pop change a variable");
+                    panic!("the checker only lets {method:?} change a variable");
                 };
                 let path = self.place_path(path);
                 self.temps -= indexes(&path);
                 let slot = self.local(name).expect(RESOLVED);
-                Op::ArrayPop {
-                    slot,
-                    path,
-                    option: self.option(),
+                match method {
+                    Method::Pop => Op::ArrayPop {
+                        slot,
+                        path,
+                        option: self.option(),
+                    },
+                    Method::Sort => Op::Sort { slot, path },
+                    _ => Op::Reverse { slot, path },
                 }
             }
             // The other methods only read the value.
@@ -1029,7 +1033,7 @@ impl<'a> Compiler<'a> {
                     Method::ToChar => Op::ToChar(self.option()),
                     Method::ParseInt => Op::ParseInt(self.option()),
                     Method::Trim => Op::Trim,
-                    Method::Contains | Method::Split => {
+                    Method::Contains | Method::Split | Method::Join => {
                         let [value] = args else {
                             panic!("the checker gives {method:?} one argument");
                         };
@@ -1038,10 +1042,15 @@ impl<'a> Compiler<'a> {
                         self.temps -= 1;
                         match method {
                             Method::Contains => Op::Contains,
-                            _ => Op::Split,
+                            Method::Split => Op::Split,
+                            _ => Op::Join,
                         }
                     }
-                    Method::User { .. } | Method::Push | Method::Pop => unreachable!(),
+                    Method::User { .. }
+                    | Method::Push
+                    | Method::Pop
+                    | Method::Sort
+                    | Method::Reverse => unreachable!(),
                 }
             }
         };
@@ -1943,6 +1952,19 @@ mod tests {
         let ops = code("'a'.is_alpha(); 'a'.to_int()");
         assert!(ops.contains(&Op::IsAlpha));
         assert!(ops.contains(&Op::ToInt));
+    }
+
+    #[test]
+    fn sort_and_reverse_change_the_variable() {
+        let ops = code("let mut a = [1]; a.sort(); a.reverse();");
+        assert!(ops.contains(&Op::Sort {
+            slot: 0,
+            path: vec![]
+        }));
+        assert!(ops.contains(&Op::Reverse {
+            slot: 0,
+            path: vec![]
+        }));
     }
 
     #[test]

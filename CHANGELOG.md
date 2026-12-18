@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- Array methods `a.contains(x)`, `a.sort()`, `a.reverse()` and `a.join(sep)` for `[str]`
+
 ## [0.24.0] - 2026-12-19
 
 ### Added

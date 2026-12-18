@@ -564,6 +564,9 @@ pub enum Method {
     ParseInt,
     Trim,
     Split,
+    Sort,
+    Reverse,
+    Join,
 }
 
 #[derive(Debug)]
@@ -2783,6 +2786,28 @@ impl<'a> Checker<'a> {
                 let ret = Type::Named(OPTION.to_string(), vec![(**element).clone()]);
                 (Method::Pop, vec![], ret)
             }
+            (Type::Array(element), "sort" | "reverse") => {
+                self.use_receiver(receiver, Use::Borrow { mutable: true }, pos);
+                if method == "reverse" {
+                    (Method::Reverse, vec![], Type::Unit)
+                } else {
+                    if !satisfies(element, Bound::Ord, self.types, &mut Vec::new()) {
+                        self.error(CheckErrorKind::CannotOrder((**element).clone()), pos);
+                    }
+                    (Method::Sort, vec![], Type::Unit)
+                }
+            }
+            (Type::Array(element), "contains") => {
+                self.use_receiver(receiver, Use::Read, pos);
+                if !satisfies(element, Bound::Eq, self.types, &mut Vec::new()) {
+                    self.error(CheckErrorKind::CannotCompare((**element).clone()), pos);
+                }
+                (Method::Contains, vec![(**element).clone()], Type::Bool)
+            }
+            (Type::Array(element), "join") if **element == Type::Str => {
+                self.use_receiver(receiver, Use::Read, pos);
+                (Method::Join, vec![Type::Str], Type::Str)
+            }
             (Type::Char, "is_digit" | "is_alpha" | "is_space" | "to_int") => {
                 self.use_receiver(receiver, Use::Read, pos);
                 match method {
@@ -4573,10 +4598,32 @@ mod tests {
             error("\"a\".contains('a');"),
             "1:14: expected str, found char"
         );
+    }
+
+    #[test]
+    fn array_method_errors() {
         assert_eq!(
-            error("[1].contains(1);"),
-            "1:5: no method contains on [int]"
+            error("let a = [1]; a.sort();"),
+            "1:14: cannot borrow immutable variable as mutable: a"
         );
+        assert_eq!(
+            error("[1].reverse();"),
+            "1:5: can only borrow a variable or an element of one"
+        );
+        assert_eq!(
+            error("let mut f = [|x: int| x]; f.sort();"),
+            "1:29: cannot order values of type fn(int) -> int"
+        );
+        assert_eq!(
+            error("let f = [|x: int| x]; f.contains(f[0]);"),
+            "1:25: cannot compare values of type fn(int) -> int"
+        );
+        assert_eq!(
+            error("[1].contains(\"a\");"),
+            "1:14: expected int, found str"
+        );
+        assert_eq!(error("[1].join(\",\");"), "1:5: no method join on [int]");
+        assert_eq!(error("[\"a\"].join(1);"), "1:12: expected str, found int");
     }
 
     #[test]

@@ -4,8 +4,8 @@ use std::rc::Rc;
 
 use crate::chunk::{Bytecode, Function, Op, Step, indexes};
 use crate::runtime::{
-    MAX_CALL_DEPTH, RuntimeError, RuntimeErrorKind, binary, bounds, range_len, slice, slice_by,
-    unary,
+    MAX_CALL_DEPTH, RuntimeError, RuntimeErrorKind, binary, bounds, order, range_len, slice,
+    slice_by, unary,
 };
 use crate::value::{Closure, Enum, EnumDef, Key, Place, Struct, Value};
 
@@ -220,6 +220,7 @@ impl<W: Write> Vm<W> {
                 Op::Contains => {
                     let found = match (self.pop(), self.pop()) {
                         (Value::Str(part), Value::Str(s)) => s.contains(&*part),
+                        (value, Value::Array(items)) => items.contains(&value),
                         (Value::Int(n), range) => {
                             let (start, end, inclusive) = range.as_range();
                             let below = if inclusive { n <= end } else { n < end };
@@ -241,6 +242,19 @@ impl<W: Write> Vm<W> {
                         panic!("the checker only lets trim take a string");
                     };
                     self.stack.push(Value::Str(s.trim().into()));
+                }
+                Op::Join => {
+                    let (Value::Str(separator), Value::Array(items)) = (self.pop(), self.pop())
+                    else {
+                        panic!("the checker only lets join take an array of strings");
+                    };
+                    let parts: Vec<&str> = (items.iter())
+                        .map(|item| match item {
+                            Value::Str(s) => &**s,
+                            other => panic!("the checker only lets join take strings, not {other}"),
+                        })
+                        .collect();
+                    self.stack.push(Value::Str(parts.join(&separator).into()));
                 }
                 Op::Split => {
                     let (Value::Str(separator), Value::Str(s)) = (self.pop(), self.pop()) else {
@@ -353,6 +367,20 @@ impl<W: Write> Vm<W> {
                     };
                     let item = Rc::make_mut(items).pop();
                     self.stack.push(option_value(option, item));
+                }
+                Op::Sort { slot, ref path } | Op::Reverse { slot, ref path } => {
+                    let sort = matches!(op, Op::Sort { .. });
+                    let place = self.resolve(frame.locals + slot, path);
+                    let Value::Array(items) = self.place(&place).map_err(at)? else {
+                        panic!("the checker only lets sort and reverse change an array");
+                    };
+                    let items = Rc::make_mut(items);
+                    if sort {
+                        items.sort_by(order);
+                    } else {
+                        items.reverse();
+                    }
+                    self.stack.push(Value::Unit);
                 }
                 Op::Ref { slot, path } => {
                     let place = self.resolve(frame.locals + slot, &path);
@@ -2323,6 +2351,33 @@ mod tests {
                  print(c);"
             ),
             "3\n"
+        );
+    }
+
+    #[test]
+    fn array_methods() {
+        assert_eq!(
+            output(
+                r#"let mut a = [3, 1, 2];
+                 a.sort();
+                 print(a);
+                 a.reverse();
+                 print(a);
+                 print([a.contains(2), a.contains(5), [[1, 2], [1]].contains([1])]);
+                 let mut w = ["b", "a", "c"];
+                 w.sort();
+                 let e: [str] = [];
+                 print([w.join(", "), e.join(","), ["x"].join(",")]);
+                 let mut ps = [(2, "x"), (1, "y"), (2, "a")];
+                 ps.sort();
+                 print(ps);
+                 struct P { a: [int] }
+                 let mut p = P { a: [2, 1] };
+                 p.a.sort();
+                 print(p.a);"#
+            ),
+            "[1, 2, 3]\n[3, 2, 1]\n[true, false, true]\n[\"a, b, c\", \"\", \"x\"]\n\
+             [(1, \"y\"), (2, \"a\"), (2, \"x\")]\n[1, 2]\n"
         );
     }
 

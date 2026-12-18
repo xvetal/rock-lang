@@ -188,7 +188,7 @@ fn checked(result: Option<i64>) -> Result<Value, RuntimeErrorKind> {
 
 // `false` comes before `true`, and an enum value of an earlier variant
 // before one of a later variant.
-fn order(l: &Value, r: &Value) -> Ordering {
+pub fn order(l: &Value, r: &Value) -> Ordering {
     match (l, r) {
         (Value::Str(l), Value::Str(r)) => l.cmp(r),
         (Value::Char(l), Value::Char(r)) => l.cmp(r),
