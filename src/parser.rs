@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{fmt, mem};
 
 use crate::ast::{
     Access, Arm, BinaryOp, Block, Bound, EnumDecl, Expr, ExprKind, Field, FnDecl, ImplDecl,
@@ -28,10 +28,6 @@ pub enum ParseErrorKind {
     DuplicateTypeParam(String),
     UnknownBound(String),
     BoundOnType,
-    NestedFn,
-    NestedStruct,
-    NestedEnum,
-    NestedImpl,
     ReturnOutsideFn,
     SelfOutsideMethod,
     SelfTypeOutsideImpl,
@@ -74,18 +70,6 @@ impl fmt::Display for ParseErrorKind {
                     "bounds can only be declared on functions and impl blocks"
                 )
             }
-            ParseErrorKind::NestedFn => {
-                write!(f, "functions can only be declared at the top level")
-            }
-            ParseErrorKind::NestedStruct => {
-                write!(f, "structs can only be declared at the top level")
-            }
-            ParseErrorKind::NestedEnum => {
-                write!(f, "enums can only be declared at the top level")
-            }
-            ParseErrorKind::NestedImpl => {
-                write!(f, "impl blocks can only be declared at the top level")
-            }
             ParseErrorKind::ReturnOutsideFn => write!(f, "'return' outside of a function"),
             ParseErrorKind::SelfOutsideMethod => write!(f, "'self' outside of a method"),
             ParseErrorKind::SelfTypeOutsideImpl => write!(f, "'Self' outside of an impl block"),
@@ -123,6 +107,11 @@ pub struct Parser {
     type_params: Vec<(String, Option<Bound>)>,
     // The type of the `impl` block being parsed, which `Self` stands for.
     self_type: Option<Type>,
+    names: Vec<Name>,
+    // The number in the next name of a declaration in a block.
+    next_id: usize,
+    // The declarations in blocks, which go to the top level.
+    items: Vec<Stmt>,
     errors: Vec<ParseError>,
     depth: usize,
 }
@@ -139,15 +128,26 @@ impl Parser {
             type_names: Vec::new(),
             type_params: Vec::new(),
             self_type: None,
+            names: Vec::new(),
+            next_id: 1,
+            items: Vec::new(),
             errors: Vec::new(),
             depth: 0,
         }
     }
 
+    // The REPL numbers the declarations in blocks after those of its earlier
+    // lines, so that each keeps a name of its own.
+    pub fn first_id(mut self, id: usize) -> Self {
+        self.next_id = id;
+        self
+    }
+
     // Parses the whole program. On a syntax error the parser skips to the next
     // statement and goes on, so it returns all errors, not only the first.
     pub fn parse(mut self) -> Result<Program, Vec<ParseError>> {
-        let (stmts, expr) = self.sequence(true);
+        let (mut stmts, expr) = self.sequence(true);
+        stmts.append(&mut self.items);
         if self.errors.is_empty() {
             Ok(Program {
                 stmts,
@@ -160,7 +160,10 @@ impl Parser {
     }
 
     fn block(&mut self) -> Result<Block, ParseError> {
+        let outer = self.names.len();
+        self.declare_items(outer);
         let (stmts, expr) = self.with_struct_literals(true, |p| Ok(p.sequence(false)))?;
+        self.names.truncate(outer);
         self.expect(Token::RBrace, "'}'")?;
         Ok(Block {
             stmts,
@@ -180,14 +183,10 @@ impl Parser {
                 Token::RBrace if !top_level => return (stmts, None),
                 Token::RBrace => Err(ParseErrorKind::Unexpected(Token::RBrace).at(pos)),
                 Token::Let => self.let_stmt(),
-                Token::Fn if top_level => self.fn_decl(),
-                Token::Fn => Err(ParseErrorKind::NestedFn.at(pos)),
-                Token::Struct if top_level => self.struct_decl(),
-                Token::Struct => Err(ParseErrorKind::NestedStruct.at(pos)),
-                Token::Enum if top_level => self.enum_decl(),
-                Token::Enum => Err(ParseErrorKind::NestedEnum.at(pos)),
-                Token::Impl if top_level => self.impl_decl(),
-                Token::Impl => Err(ParseErrorKind::NestedImpl.at(pos)),
+                Token::Fn => self.declaration(top_level, Self::fn_decl),
+                Token::Struct => self.declaration(top_level, Self::struct_decl),
+                Token::Enum => self.declaration(top_level, Self::enum_decl),
+                Token::Impl => self.declaration(top_level, Self::impl_decl),
                 _ => match self.expr() {
                     Ok(value) => {
                         let pos = self.peek_pos();
@@ -227,10 +226,152 @@ impl Parser {
                 },
             };
             match stmt {
-                Ok(stmt) => stmts.push(stmt),
+                Ok(stmt @ (Stmt::Fn(_) | Stmt::Struct(_) | Stmt::Enum(_) | Stmt::Impl(_)))
+                    if !top_level =>
+                {
+                    self.items.push(stmt);
+                }
+                Ok(stmt) => {
+                    match &stmt {
+                        Stmt::Let { name, .. } => self.names.push(Name::Var(name.clone())),
+                        Stmt::LetPattern { pattern, .. } => self.bind(pattern),
+                        _ => {}
+                    }
+                    stmts.push(stmt);
+                }
                 Err(error) => self.recover(error, start),
             }
         }
+    }
+
+    // A declaration in a block sees nothing of the code around it but other
+    // declarations, so it is parsed as one at the top level is.
+    fn declaration(
+        &mut self,
+        top_level: bool,
+        parse: fn(&mut Self) -> Result<Stmt, ParseError>,
+    ) -> Result<Stmt, ParseError> {
+        if top_level {
+            return parse(self);
+        }
+        let in_fn = mem::take(&mut self.in_fn);
+        let in_method = mem::take(&mut self.in_method);
+        let in_loop = mem::take(&mut self.in_loop);
+        let type_params = mem::take(&mut self.type_params);
+        let self_type = self.self_type.take();
+        let result = parse(self);
+        self.in_fn = in_fn;
+        self.in_method = in_method;
+        self.in_loop = in_loop;
+        self.type_params = type_params;
+        self.self_type = self_type;
+        result
+    }
+
+    // Gives a name of its own to each function and type that the block
+    // starting at the current token declares, and the same one to two
+    // declarations of a name there, so that the checker reports them.
+    // `outer` is where the names of the block start.
+    fn declare_items(&mut self, outer: usize) {
+        let mut depth = 0;
+        let mut found = Vec::new();
+        for (i, located) in self.tokens.iter().enumerate().skip(self.pos) {
+            let next = self.tokens.get(i + 1).map(|t| &t.token);
+            match (&located.token, next) {
+                (Token::Eof, _) => break,
+                (Token::LBrace, _) => depth += 1,
+                (Token::RBrace, _) if depth == 0 => break,
+                (Token::RBrace, _) => depth -= 1,
+                (token @ (Token::Fn | Token::Struct | Token::Enum), Some(Token::Ident(name)))
+                    if depth == 0 =>
+                {
+                    found.push((*token == Token::Fn, name.clone()));
+                }
+                _ => {}
+            }
+        }
+        for (is_fn, name) in found {
+            let declared = self.names[outer..].iter().any(|entry| match entry {
+                Name::Fn(other, _) => is_fn && *other == name,
+                Name::Type(other, _) => !is_fn && *other == name,
+                _ => false,
+            });
+            if declared {
+                continue;
+            }
+            let own = format!("{name}#{}", self.next_id);
+            self.next_id += 1;
+            self.names.push(if is_fn {
+                Name::Fn(name, own)
+            } else {
+                Name::Type(name, own)
+            });
+        }
+    }
+
+    // The variables that `pattern` binds, which are in scope from now on.
+    fn bind(&mut self, pattern: &Pattern) {
+        match &pattern.kind {
+            PatternKind::Bind {
+                name, subpattern, ..
+            } => {
+                self.names.push(Name::Var(name.clone()));
+                if let Some(subpattern) = subpattern {
+                    self.bind(subpattern);
+                }
+            }
+            PatternKind::Variant { fields, .. }
+            | PatternKind::Tuple(fields)
+            | PatternKind::Or(fields) => {
+                for field in fields {
+                    self.bind(field);
+                }
+            }
+            PatternKind::Struct { fields, .. } => {
+                for (_, _, field) in fields {
+                    self.bind(field);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // What a variable or function name in an expression stands for.
+    fn value_name(&self, name: String) -> String {
+        let mut in_body = false;
+        for entry in self.names.iter().rev() {
+            match entry {
+                Name::Var(var) if *var == name && !in_body => break,
+                Name::Fn(f, own) if *f == name => return own.clone(),
+                Name::Body => in_body = true,
+                _ => {}
+            }
+        }
+        name
+    }
+
+    // What the name of a declared function stands for, which no variable
+    // hides.
+    fn fn_name(&self, name: String) -> String {
+        for entry in self.names.iter().rev() {
+            if let Name::Fn(f, own) = entry
+                && *f == name
+            {
+                return own.clone();
+            }
+        }
+        name
+    }
+
+    fn type_name(&self, name: String) -> String {
+        for entry in self.names.iter().rev() {
+            if let Name::Type(ty, own) = entry
+                && *ty == name
+            {
+                return own.clone();
+            }
+        }
+        name
     }
 
     // Records the error and skips the rest of the broken statement: up to and
@@ -323,7 +464,9 @@ impl Parser {
     }
 
     fn fn_decl(&mut self) -> Result<Stmt, ParseError> {
-        Ok(Stmt::Fn(self.function(None)?))
+        let mut decl = self.function(None)?;
+        decl.name = self.fn_name(decl.name);
+        Ok(Stmt::Fn(decl))
     }
 
     // `receiver` is the type of the `impl` block that declares the function.
@@ -356,9 +499,14 @@ impl Parser {
         self.expect(Token::LBrace, "'{'")?;
         self.in_fn = true;
         self.in_method = method;
-        let body = self.block()?;
+        let outer = self.names.len();
+        self.names.push(Name::Body);
+        (self.names).extend(params.iter().map(|p| Name::Var(p.name.clone())));
+        let body = self.block();
+        self.names.truncate(outer);
         self.in_fn = false;
         self.in_method = false;
+        let body = body?;
         Ok(FnDecl {
             name,
             pos,
@@ -419,6 +567,7 @@ impl Parser {
     fn impl_body(&mut self) -> Result<Stmt, ParseError> {
         let pos = self.peek_pos();
         let name = self.ident("type name after 'impl'")?;
+        let name = self.type_name(name);
         let ty = self.named_type(name.clone(), pos)?;
         self.self_type = Some(ty.clone());
         self.expect(Token::LBrace, "'{'")?;
@@ -454,6 +603,7 @@ impl Parser {
         self.advance();
         let pos = self.peek_pos();
         let name = self.ident("struct name after 'struct'")?;
+        let name = self.type_name(name);
         let result = self.type_params(false).and_then(|type_params| {
             self.expect(Token::LBrace, "'{'")?;
             let fields = self.list(Token::RBrace, Self::field)?;
@@ -472,6 +622,7 @@ impl Parser {
         self.advance();
         let pos = self.peek_pos();
         let name = self.ident("enum name after 'enum'")?;
+        let name = self.type_name(name);
         let result = self.type_params(false).and_then(|type_params| {
             self.expect(Token::LBrace, "'{'")?;
             let variants = self.list(Token::RBrace, Self::variant)?;
@@ -645,6 +796,7 @@ impl Parser {
 
     // A struct or an enum, with type arguments if `<` follows its name.
     fn named_type(&mut self, name: String, pos: Pos) -> Result<Type, ParseError> {
+        let name = self.type_name(name);
         let args = if self.peek() == &Token::Lt {
             self.advance();
             self.nested(|p| p.list(Token::Gt, Self::ty))?
@@ -1031,7 +1183,7 @@ impl Parser {
         let pos = self.peek_pos();
         let name = self.ident("field name")?;
         if self.peek() != &Token::Colon {
-            let value = ExprKind::Var(name.clone()).at(pos);
+            let value = ExprKind::Var(self.value_name(name.clone())).at(pos);
             return Ok((name, pos, value));
         }
         self.advance();
@@ -1067,7 +1219,7 @@ impl Parser {
         let pattern = self.let_pattern()?;
         let cond = self.with_struct_literals(false, Self::expr)?;
         self.expect(Token::LBrace, "'{'")?;
-        let then_branch = self.block()?;
+        let then_branch = self.in_scope(pattern.as_ref(), Self::block)?;
         let else_branch = if self.peek() == &Token::Else {
             self.advance();
             let pos = self.peek_pos();
@@ -1105,7 +1257,7 @@ impl Parser {
     fn while_expr(&mut self, pos: Pos) -> Result<Expr, ParseError> {
         let pattern = self.let_pattern()?;
         let cond = self.with_struct_literals(false, Self::expr)?;
-        let body = self.loop_body()?;
+        let body = self.in_scope(pattern.as_ref(), Self::loop_body)?;
         let kind = match pattern {
             Some(pattern) => ExprKind::WhileLet {
                 pattern,
@@ -1118,6 +1270,21 @@ impl Parser {
             },
         };
         Ok(kind.at(pos))
+    }
+
+    // Parses with the variables of `pattern` in scope.
+    fn in_scope<T>(
+        &mut self,
+        pattern: Option<&Pattern>,
+        parse: impl FnOnce(&mut Self) -> Result<T, ParseError>,
+    ) -> Result<T, ParseError> {
+        let outer = self.names.len();
+        if let Some(pattern) = pattern {
+            self.bind(pattern);
+        }
+        let result = parse(self);
+        self.names.truncate(outer);
+        result
     }
 
     // `let pattern =` after `if` or `while`, if it is there.
@@ -1146,7 +1313,13 @@ impl Parser {
         };
         self.expect(Token::In, "'in'")?;
         let iter = Box::new(self.with_struct_literals(false, Self::expr)?);
-        let mut body = self.loop_body()?;
+        let outer = self.names.len();
+        if pattern.is_none() {
+            self.names.push(Name::Var(var.clone()));
+        }
+        let body = self.in_scope(pattern.as_ref(), Self::loop_body);
+        self.names.truncate(outer);
+        let mut body = body?;
         if let Some(pattern) = pattern {
             let value = ExprKind::Var(var.clone()).at(var_pos);
             let ty = None;
@@ -1168,15 +1341,17 @@ impl Parser {
         let mut arms = Vec::new();
         while self.peek() != &Token::RBrace {
             let pattern = self.pattern()?;
-            let guard = if self.peek() == &Token::If {
-                self.advance();
-                Some(self.with_struct_literals(false, Self::expr)?)
-            } else {
-                None
-            };
-            self.expect(Token::FatArrow, "'=>'")?;
-            // An arm is not a condition, even in `if match x { ... } {}`.
-            let body = self.with_struct_literals(true, Self::expr)?;
+            let (guard, body) = self.in_scope(Some(&pattern), |p| {
+                let guard = if p.peek() == &Token::If {
+                    p.advance();
+                    Some(p.with_struct_literals(false, Self::expr)?)
+                } else {
+                    None
+                };
+                p.expect(Token::FatArrow, "'=>'")?;
+                // An arm is not a condition, even in `if match x { ... } {}`.
+                Ok((guard, p.with_struct_literals(true, Self::expr)?))
+            })?;
             // As in a block, an arm that ends with `}` needs no `,` after it.
             let braced = matches!(
                 body.kind,
@@ -1253,9 +1428,11 @@ impl Parser {
                 let name = self.self_name(pos)?;
                 self.struct_pattern(name)?
             }
-            Token::Ident(name) if self.peek() == &Token::LBrace => self.struct_pattern(name)?,
+            Token::Ident(name) if self.peek() == &Token::LBrace => {
+                self.struct_pattern(self.type_name(name))?
+            }
             Token::Ident(name) if self.peek() == &Token::ColonColon => {
-                self.variant_pattern(name)?
+                self.variant_pattern(self.type_name(name))?
             }
             Token::Ident(name) => {
                 let kind = binding_kind(name);
@@ -1469,6 +1646,8 @@ impl Parser {
         let (in_fn, in_loop) = (self.in_fn, self.in_loop);
         self.in_fn = true;
         self.in_loop = false;
+        let outer = self.names.len();
+        (self.names).extend(params.iter().map(|p| Name::Var(p.name.clone())));
         let body = self.nested(|p| match ret {
             Some(_) => {
                 let pos = p.peek_pos();
@@ -1477,6 +1656,7 @@ impl Parser {
             }
             None => p.expr(),
         });
+        self.names.truncate(outer);
         self.in_fn = in_fn;
         self.in_loop = in_loop;
         let body = Box::new(body?);
@@ -1530,14 +1710,20 @@ impl Parser {
     // A variable, a function such as `P::new`, a variant such as `E::A`, or
     // a literal of a struct or a variant with named fields, such as
     // `P { x: 1 }` or `E::A { x: 1 }`, starting with `name`.
-    fn named(&mut self, mut name: String, pos: Pos) -> Result<Expr, ParseError> {
-        let path = self.peek() == &Token::ColonColon;
-        if path {
+    fn named(&mut self, name: String, pos: Pos) -> Result<Expr, ParseError> {
+        let literal = |p: &Self, at: usize| {
+            p.struct_literals && p.tokens.get(at).is_some_and(|t| t.token == Token::LBrace)
+        };
+        let name = if self.peek() == &Token::ColonColon {
             self.advance();
             let item = self.ident("name after '::'")?;
-            name = qualified_name(&name, &item);
-        }
-        if self.peek() == &Token::LBrace && self.struct_literals {
+            qualified_name(&self.type_name(name), &item)
+        } else if literal(self, self.pos) {
+            self.type_name(name)
+        } else {
+            self.value_name(name)
+        };
+        if literal(self, self.pos) {
             self.advance();
             let (fields, base) = self.struct_fields()?;
             Ok(ExprKind::Struct { name, fields, base }.at(pos))
@@ -1683,6 +1869,21 @@ fn with_path(target: Expr, path: Vec<(Pos, Access)>) -> Expr {
         .at(pos),
         None => target,
     }
+}
+
+// A declaration in a block is seen only there, in the whole block, so
+// blocks can declare the same name. The parser gives each such declaration
+// a name of its own, such as `helper#1`, which no program can write, and
+// moves it to the top level, where the checker and the compiler find it;
+// what follows the `#` is left out wherever the name is shown. A variable
+// hides a function of its name, but not in a function declared in its
+// scope, which cannot see variables around it.
+enum Name {
+    Var(String),
+    Fn(String, String),
+    Type(String, String),
+    // The start of the body of a function.
+    Body,
 }
 
 // The name of the item in `for (i, x) in a`, which no program can write.
@@ -4401,18 +4602,6 @@ mod tests {
             "integer literal is too large"
         );
         assert_eq!(
-            ParseErrorKind::NestedFn.to_string(),
-            "functions can only be declared at the top level"
-        );
-        assert_eq!(
-            ParseErrorKind::NestedStruct.to_string(),
-            "structs can only be declared at the top level"
-        );
-        assert_eq!(
-            ParseErrorKind::NestedEnum.to_string(),
-            "enums can only be declared at the top level"
-        );
-        assert_eq!(
             ParseErrorKind::ReturnOutsideFn.to_string(),
             "'return' outside of a function"
         );
@@ -4720,11 +4909,35 @@ mod tests {
     }
 
     #[test]
-    fn nested_function() {
+    fn nested_declarations() {
+        let program = parse_program(
+            "fn f() {} struct S {} \
+             { fn g() {} let v = S {}; f(); { g(); fn f() {} } struct S {} impl S {} g; } \
+             fn h(f: int) { fn k() { f(); } f; }",
+        )
+        .unwrap();
+        let names: Vec<_> = (program.stmts.iter())
+            .map(|stmt| match stmt {
+                Stmt::Fn(decl) => decl.name.clone(),
+                Stmt::Struct(decl) => decl.name.clone(),
+                Stmt::Impl(decl) => format!("impl {}", decl.name),
+                stmt => format!("{stmt:?}"),
+            })
+            .collect();
+        let block = "Expr(Expr { kind: Block(";
+        assert!(names[2].contains(block), "{names:?}");
         assert_eq!(
-            parse_program("{ fn f() {} }"),
-            Err(at(ParseErrorKind::NestedFn, 1, 3))
+            [&names[..2], &names[3..]].concat(),
+            ["f", "S", "h", "g#1", "f#3", "S#2", "impl S#2", "k#4"]
         );
+        let calls = ["Struct { name: \"S#2\"", "Var(\"f\")", "Var(\"g#1\")"];
+        for call in calls {
+            assert!(names[2].contains(call), "{call} in {}", names[2]);
+        }
+        let h = format!("{:?}", program.stmts[3]);
+        assert!(h.contains("Var(\"f\")"), "{h}");
+        let k = format!("{:?}", program.stmts[8]);
+        assert!(k.contains("Var(\"f\")"), "{k}");
     }
 
     #[test]
@@ -5051,18 +5264,6 @@ mod tests {
     }
 
     #[test]
-    fn nested_struct() {
-        assert_eq!(
-            parse_program("{ struct S {} }"),
-            Err(at(ParseErrorKind::NestedStruct, 1, 3))
-        );
-        assert_eq!(
-            parse_program("fn f() { struct S {} }"),
-            Err(at(ParseErrorKind::NestedStruct, 1, 10))
-        );
-    }
-
-    #[test]
     fn struct_declaration_errors() {
         assert_eq!(
             parse_program("struct {}"),
@@ -5133,10 +5334,6 @@ mod tests {
 
     #[test]
     fn impl_errors() {
-        assert_eq!(
-            parse_program("{ impl P {} }"),
-            Err(at(ParseErrorKind::NestedImpl, 1, 3))
-        );
         assert_eq!(
             parse_program("impl {}"),
             Err(at(expected("type name after 'impl'", Token::LBrace), 1, 6))
@@ -5311,10 +5508,6 @@ mod tests {
         assert_eq!(
             parse_program("enum E { A(int"),
             Err(at(expected("',' or ')'", Token::Eof), 1, 15))
-        );
-        assert_eq!(
-            parse_program("fn f() { enum E { A } }"),
-            Err(at(ParseErrorKind::NestedEnum, 1, 10))
         );
         assert_eq!(
             errors("enum E { A {} }")[0],

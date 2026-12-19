@@ -533,6 +533,28 @@ pub fn qualified_name(ty: &str, name: &str) -> String {
     format!("{ty}::{name}")
 }
 
+// `text` with the names of declarations in blocks as the program writes
+// them, without the `#1` that the parser adds to `helper#1`.
+pub fn written(text: &str) -> String {
+    let mut written = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '#' && chars.peek().is_some_and(char::is_ascii_digit) {
+            while chars.next_if(char::is_ascii_digit).is_some() {}
+        } else {
+            written.push(c);
+        }
+    }
+    written
+}
+
+// The number in a name such as `helper#1` or `P#2::new`.
+pub fn name_id(name: &str) -> Option<usize> {
+    let (_, id) = name.split_once('#')?;
+    let end = id.find(|c: char| !c.is_ascii_digit()).unwrap_or(id.len());
+    id[..end].parse().ok()
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stmt {
     Let {

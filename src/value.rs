@@ -1,6 +1,7 @@
 use std::fmt;
 use std::rc::Rc;
 
+use crate::ast::written;
 use crate::chunk::Function;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -114,9 +115,12 @@ impl fmt::Display for Value {
                 }
                 write!(f, ")")
             }
-            Value::Struct(value) => {
-                write_named(f, &value.def.name, &value.def.fields, &value.fields)
-            }
+            Value::Struct(value) => write_named(
+                f,
+                &written(&value.def.name),
+                &value.def.fields,
+                &value.fields,
+            ),
             Value::Enum(value) => {
                 let (name, names) = &value.def.variants[value.variant];
                 if !names.is_empty() {
@@ -136,7 +140,7 @@ impl fmt::Display for Value {
                 write!(f, ")")
             }
             Value::Unit => write!(f, "()"),
-            Value::Function(function) => write!(f, "<fn {}>", function.name),
+            Value::Function(function) => write!(f, "<fn {}>", written(&function.name)),
             Value::Closure(_) => write!(f, "<closure>"),
             Value::Ref(_) => write!(f, "<ref>"),
         }

@@ -167,7 +167,9 @@ fn run(
 
 fn check(source: &str, env: &Env) -> Result<(Program, Checked), Errors> {
     let tokens = lexer::tokenize(source)?;
-    let program = parser::Parser::new(tokens).parse()?;
+    let program = parser::Parser::new(tokens)
+        .first_id(env.next_id())
+        .parse()?;
     let checked = checker::check(&program, env);
     Ok((program, checked))
 }

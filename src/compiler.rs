@@ -1653,6 +1653,20 @@ mod tests {
     }
 
     #[test]
+    fn nested_functions_are_separate() {
+        assert_eq!(
+            code("{ fn f() -> int { 1 } f() } + { fn f() -> int { 2 } f() }"),
+            [
+                Op::Function(0),
+                Op::Call(0),
+                Op::Function(1),
+                Op::Call(0),
+                Op::Binary(Add)
+            ]
+        );
+    }
+
+    #[test]
     fn function_body_starts_with_parameters() {
         let program =
             Parser::new(tokenize("fn add(a: int, b: int) -> int { let c = a + b; c }").unwrap())

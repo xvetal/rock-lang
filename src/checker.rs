@@ -3,7 +3,7 @@ use std::fmt;
 
 use crate::ast::{
     Access, Arm, BinaryOp, Block, Bound, Expr, ExprKind, FnDecl, Param, Pattern, PatternKind,
-    Program, Stmt, Type, UnaryOp, qualified_name,
+    Program, Stmt, Type, UnaryOp, name_id, qualified_name, written,
 };
 use crate::coverage::{Case, Cases, Pat, Search, Witness};
 use crate::lexer::Pos;
@@ -17,7 +17,7 @@ pub struct CheckError {
 
 impl fmt::Display for CheckError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}: {}", self.pos, self.kind)
+        write!(f, "{}: {}", self.pos, written(&self.kind.to_string()))
     }
 }
 
@@ -328,7 +328,7 @@ pub struct Warning {
 
 impl fmt::Display for Warning {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}: {}", self.pos, self.kind)
+        write!(f, "{}: {}", self.pos, written(&self.kind.to_string()))
     }
 }
 
@@ -371,6 +371,18 @@ pub struct Env {
     // The functions in `functions` that take `self`.
     methods: Vec<String>,
     types: Vec<TypeInfo>,
+}
+
+impl Env {
+    // The number after those in the names of the declarations in blocks.
+    pub fn next_id(&self) -> usize {
+        let names = self.functions.iter().map(|(name, _)| name);
+        let names = names.chain(self.types.iter().map(|info| &info.name));
+        names
+            .filter_map(|name| name_id(name))
+            .max()
+            .map_or(1, |id| id + 1)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -3492,6 +3504,32 @@ mod tests {
     }
 
     #[test]
+    fn nested_declarations() {
+        assert_eq!(
+            warnings(
+                "fn f() -> int { g() + P::new().x }
+                 fn g() -> int { 1 }
+                 struct P { x: int }
+                 impl P { fn new() -> Self { P { x: 2 } } }
+                 fn area(w: int) -> int {
+                     let n = square(w);
+                     struct P { w: str }
+                     impl P { fn new() -> Self { Self { w: \"p\" } } }
+                     fn square(n: int) -> int { n * n + f() }
+                     let p: P = P::new();
+                     let s: str = p.w;
+                     let g = { fn g() -> int { 10 } g };
+                     let inner = { struct P { x: bool } P { x: true } };
+                     let x: bool = inner.x;
+                     n + g()
+                 }
+                 area(2)"
+            ),
+            ["11:26: unused variable: s", "14:26: unused variable: x"]
+        );
+    }
+
+    #[test]
     fn function_name_errors() {
         assert_eq!(error("f()"), "1:1: undefined function: f");
         assert_eq!(error("fn f() {} fn f() {}"), "1:14: duplicate function: f");
@@ -5132,6 +5170,30 @@ mod tests {
         assert_eq!(
             error("fn h(f: fn(int) -> int) -> int { f(1) } h(|x: str| 1)"),
             "1:43: expected fn(int) -> int, found fn(str) -> int"
+        );
+    }
+
+    #[test]
+    fn nested_declaration_errors() {
+        assert_eq!(
+            error("{ fn helper() {} } helper()"),
+            "1:20: undefined function: helper"
+        );
+        assert_eq!(
+            error("{ struct P {} } let p: P = 1;"),
+            "1:24: unknown type: P"
+        );
+        assert_eq!(
+            error("fn f() { fn g() {} fn g() {} }"),
+            "1:23: duplicate function: g"
+        );
+        assert_eq!(
+            error("fn f() { let n = 1; fn g() -> int { n } }"),
+            "1:37: undefined variable: n"
+        );
+        assert_eq!(
+            error("fn f() { struct P { x: int } let p: P = 1; }"),
+            "1:41: expected P, found int"
         );
     }
 }

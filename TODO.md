@@ -3,9 +3,6 @@
 ## Parser
 - [ ] Switch to a Pratt parser when more precedence levels appear
 
-## Structs
-- [ ] Nested `fn` and `struct` declarations, visible in their whole block
-
 ## Closures
 - [ ] Parameter types taken from how the closure is used later, as in `let f = |x| x; f(1)`
 

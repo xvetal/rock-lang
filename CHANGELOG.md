@@ -4,6 +4,7 @@
 
 ### Added
 - Array methods `a.contains(x)`, `a.sort()`, `a.reverse()` and `a.join(sep)` for `[str]`
+- Functions, structs, enums and `impl` blocks declared in blocks, seen in the whole block and hiding declarations of the same name outside it; a function declared in a block does not see the variables around it
 
 ## [0.24.0] - 2026-12-19
 

@@ -519,7 +519,10 @@ mod tests {
         lines
             .iter()
             .map(|line| {
-                let program = Parser::new(tokenize(line).unwrap()).parse().unwrap();
+                let program = Parser::new(tokenize(line).unwrap())
+                    .first_id(env.next_id())
+                    .parse()
+                    .unwrap();
                 let checked = check(&program, &env);
                 if let Some(error) = checked.errors.first() {
                     return Err(error.to_string());
@@ -2396,6 +2399,39 @@ mod tests {
             "12, -3 ,x,+7\n[\"  12\", \" -3 \", \"x\", \"+7  \"]\n\
              [Some(12), Some(-3), None, Some(7)]\n[true, false, true]\n\
              [[\"a\", \"b\", \"\"], [\"\"]]\n[None, None, None]\n"
+        );
+    }
+
+    #[test]
+    fn nested_declarations() {
+        assert_eq!(
+            output(
+                "fn area(w: int, h: int) -> int {
+                     struct Rect { w: int, h: int }
+                     impl Rect { fn area(&self) -> int { self.w * self.h } }
+                     let r = Rect { w, h };
+                     print(r);
+                     r.area()
+                 }
+                 fn kind(n: int) -> str {
+                     enum Kind { Small, Big }
+                     let k = if n < 10 { Kind::Small } else { Kind::Big };
+                     match k { Kind::Small => \"small\", Kind::Big => \"big\" }
+                 }
+                 let f = { fn twice(x: int) -> int { x * 2 } twice };
+                 print([area(2, 3), f(4)]);
+                 print(f);
+                 print([kind(1), kind(12)]);"
+            ),
+            "Rect { w: 2, h: 3 }\n[6, 8]\n<fn twice>\n[\"small\", \"big\"]\n"
+        );
+        assert_eq!(
+            session(&[
+                "let a = { fn h() -> int { 1 } h };",
+                "let b = { fn h() -> int { 2 } h };",
+                "a() * 10 + b()",
+            ])[2],
+            Ok(Value::Int(12))
         );
     }
 
