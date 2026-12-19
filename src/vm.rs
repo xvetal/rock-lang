@@ -2436,6 +2436,25 @@ mod tests {
     }
 
     #[test]
+    fn closure_parameters_from_first_use() {
+        assert_eq!(
+            output(
+                "let base = 10;
+                 let add = |x| x + base;
+                 let base = \"s\";
+                 let mut n = 0;
+                 let mut inc = |by| { n += by; n };
+                 inc(2);
+                 let wrap = |v| [v];
+                 let call = || wrap(base);
+                 print([add(5), inc(3)]);
+                 print(call());"
+            ),
+            "[15, 5]\n[\"s\"]\n"
+        );
+    }
+
+    #[test]
     fn functions_shadow_print() {
         assert_eq!(output("fn print(x: int) -> int { x } print(1);"), "");
     }

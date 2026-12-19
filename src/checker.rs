@@ -500,6 +500,9 @@ struct Local {
     // The statement of its block after which the variable is not mentioned,
     // so its loans end, or `None` once they have.
     until: Option<usize>,
+    // A closure from `let f = |x| ...` with parameters of unknown types,
+    // checked where `f` is first used, which gives them, as `f(1)` does.
+    pending: Option<Expr>,
 }
 
 impl Local {
@@ -513,6 +516,7 @@ impl Local {
             pos,
             loans: Vec::new(),
             until: None,
+            pending: None,
         }
     }
 
@@ -626,6 +630,8 @@ pub fn check(program: &Program, env: &Env) -> Checked {
     if let Some(expr) = &program.expr {
         checker.expr(expr);
     }
+    // The compiler needs each closure checked on the line that declares it.
+    checker.settle_all(0);
 
     let Checker {
         mut locals,
@@ -1308,21 +1314,20 @@ impl<'a> Checker<'a> {
     // they do not hold a reference that the closure could outlive. A
     // closure that changes a copy is a `fn mut`, and keeps the change for
     // its next call. A parameter without its type takes it from
-    // `hints`, if that type is known in full there.
+    // `hints`, if that type is known in full there. The closure sees the
+    // first `outer` locals, those declared before it.
+    #[allow(clippy::too_many_arguments)]
     fn closure(
         &mut self,
         params: &[Param],
         ret: Option<&Type>,
         body: &Expr,
         pos: Pos,
-        hint: Option<Type>,
+        outer: usize,
+        hints: &[Type],
+        hinted_ret: Option<Type>,
     ) -> Type {
-        let (hints, hinted_ret) = match hint {
-            Some(Type::Fn { params, ret, .. }) => (params, Some(*ret)),
-            _ => (Vec::new(), None),
-        };
-        let outer = self.locals.len();
-        let mut locals: Vec<Local> = (self.locals.iter())
+        let mut locals: Vec<Local> = (self.locals[..outer].iter())
             .map(|local| Local {
                 used: false,
                 ..local.clone()
@@ -1365,6 +1370,10 @@ impl<'a> Checker<'a> {
         let mut captures = Vec::new();
         let mutable = inner.changes_captures;
         for (local, copy) in self.locals.iter_mut().zip(&inner.locals) {
+            if local.pending.is_some() && copy.pending.is_none() {
+                local.ty = copy.ty.clone();
+                local.pending = None;
+            }
             // A copy can only change if the variable is `mut`, so it needs
             // to be.
             local.assigned |= copy.assigned;
@@ -1401,6 +1410,16 @@ impl<'a> Checker<'a> {
                     value,
                     pos,
                 } => {
+                    if ty.is_none()
+                        && let ExprKind::Closure { params, .. } = &value.kind
+                        && params.iter().any(|p| p.ty == Type::Never)
+                    {
+                        let mut local = Local::new(name, Type::Error, *mutable, *pos);
+                        local.pending = Some(value.clone());
+                        self.shadow(outer, self.locals.len(), name);
+                        self.locals.push(local);
+                        continue;
+                    }
                     self.hint = ty.as_ref().map(|ty| resolve(ty, self.types));
                     let found = self.value(value);
                     let ty = self.let_type(ty.as_ref(), found, value);
@@ -1562,12 +1581,50 @@ impl<'a> Checker<'a> {
     }
 
     fn end_scope(&mut self, outer: usize) {
+        self.settle_all(outer);
         let ended = self.locals.split_off(outer);
         self.warnings.extend(ended.iter().flat_map(Local::warnings));
     }
 
     fn local(&mut self, name: &str) -> Option<&mut Local> {
-        self.locals.iter_mut().rfind(|local| local.name == name)
+        let i = self.locals.iter().rposition(|local| local.name == name)?;
+        self.settle(i, &[], None);
+        Some(&mut self.locals[i])
+    }
+
+    // The local `name` if it holds a closure that is not checked yet.
+    fn pending(&self, name: &str) -> Option<usize> {
+        let i = self.locals.iter().rposition(|local| local.name == name)?;
+        self.locals[i].pending.is_some().then_some(i)
+    }
+
+    // Checks the closure in the local `i`, if it is not checked yet, with
+    // the types of its parameters from `hints`.
+    fn settle(&mut self, i: usize, hints: &[Type], hinted_ret: Option<Type>) {
+        let Some(closure) = self.locals[i].pending.take() else {
+            return;
+        };
+        let ExprKind::Closure { params, ret, body } = &closure.kind else {
+            unreachable!("only a closure waits for the types of its parameters");
+        };
+        let ty = self.closure(
+            params,
+            ret.as_ref(),
+            body,
+            closure.pos,
+            i,
+            hints,
+            hinted_ret,
+        );
+        self.locals[i].ty = ty;
+    }
+
+    // A closure that nothing used is checked as it is, so a parameter
+    // without its type is an error.
+    fn settle_all(&mut self, outer: usize) {
+        for i in outer..self.locals.len() {
+            self.settle(i, &[], None);
+        }
     }
 
     // The type of a variable, or of a declared function together with `true`.
@@ -1609,6 +1666,13 @@ impl<'a> Checker<'a> {
                     self.exclusive(loans);
                     return ty;
                 };
+                // A closure that waits for the types of its parameters takes
+                // those of the arguments.
+                let args_found = self.pending(name).map(|i| {
+                    let found: Vec<Type> = args.iter().map(|arg| self.expr_or_ref(arg)).collect();
+                    self.settle(i, &found, None);
+                    found
+                });
                 let (ty, declared) = match self.lookup(name) {
                     Some((ty, declared)) => {
                         self.use_place(name, &[], Use::Read, pos);
@@ -1628,10 +1692,15 @@ impl<'a> Checker<'a> {
                         (self.undefined(name, kind, pos), false)
                     }
                 };
-                let bindings = declared.then(Vec::new);
-                let mut found = Vec::new();
-                bounds(&ty, &mut found);
-                let ty = self.call(name, ty, args, pos, bindings, &found);
+                let ty = match args_found {
+                    Some(found) => self.call_found(name, ty, args, &found, pos),
+                    None => {
+                        let bindings = declared.then(Vec::new);
+                        let mut found = Vec::new();
+                        bounds(&ty, &mut found);
+                        self.call(name, ty, args, pos, bindings, &found)
+                    }
+                };
                 let loans = self.loans(args);
                 self.exclusive(loans);
                 ty
@@ -1790,7 +1859,12 @@ impl<'a> Checker<'a> {
                 Type::Unit
             }
             ExprKind::Closure { params, ret, body } => {
-                self.closure(params, ret.as_ref(), body, pos, hint)
+                let (hints, hinted_ret) = match hint {
+                    Some(Type::Fn { params, ret, .. }) => (params, Some(*ret)),
+                    _ => (Vec::new(), None),
+                };
+                let outer = self.locals.len();
+                self.closure(params, ret.as_ref(), body, pos, outer, &hints, hinted_ret)
             }
             ExprKind::Return(value) => {
                 let (found, pos) = match value {
@@ -2360,6 +2434,34 @@ impl<'a> Checker<'a> {
         substitute(&ret, &bindings)
     }
 
+    // A call of a function in a variable with arguments of the types
+    // `found`, which are already checked.
+    fn call_found(
+        &mut self,
+        name: &str,
+        callee: Type,
+        args: &[Expr],
+        found: &[Type],
+        pos: Pos,
+    ) -> Type {
+        let Type::Fn { params, ret, .. } = callee else {
+            return Type::Error;
+        };
+        if args.len() != params.len() {
+            let kind = CheckErrorKind::ArgumentCount {
+                name: name.to_string(),
+                expected: params.len(),
+                found: args.len(),
+            };
+            self.error(kind, pos);
+            return *ret;
+        }
+        for ((arg, param), found) in args.iter().zip(&params).zip(found) {
+            self.expect(param, found, value_pos(arg));
+        }
+        *ret
+    }
+
     // The type arguments in `bindings` must satisfy the bounds of their
     // parameters.
     fn check_bounds(&mut self, bounds: &[(String, Bound)], bindings: &[(String, Type)], pos: Pos) {
@@ -2637,6 +2739,11 @@ impl<'a> Checker<'a> {
         pos: Pos,
         hint: Option<Type>,
     ) -> Type {
+        if let Some(i) = self.pending(name)
+            && let Some(Type::Fn { params, ret, .. }) = &hint
+        {
+            self.settle(i, params, Some((**ret).clone()));
+        }
         let Some((ty, declared)) = self.lookup(name) else {
             return self.undefined(
                 name,
@@ -5100,6 +5207,25 @@ mod tests {
             ),
             Vec::<String>::new()
         );
+        // A closure in a variable takes the types of its parameters from
+        // where the variable is first used: the arguments of a call, also
+        // in another closure, or where its value goes. Its body sees the
+        // variables declared before it, not those declared later.
+        assert_eq!(
+            warnings(
+                "let base = 10;
+                 let add = |x, y: int| x + y + base;
+                 let base = \"s\";
+                 let mut n = 0;
+                 let mut inc = |by| { n += by; n };
+                 let wrap = |v| [v];
+                 let call = || wrap(\"a\");
+                 fn twice() -> fn(int) -> int { let f = |x| x * 2; f }
+                 let len = |s| s.len();
+                 inc(add(1, 2)) + call()[0].len() + twice()(len(base))"
+            ),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -5153,14 +5279,26 @@ mod tests {
             error("let f = |x: int| x; f(\"s\")"),
             "1:23: expected int, found str"
         );
+        // The first use of the closure gives the types of its parameters,
+        // so a later one has to fit them.
         assert_eq!(
-            error("let f = |x, y: int| y; f(1, 2)"),
-            "1:10: type annotations needed for parameter x"
+            error("let f = |x| x; f(1); f(\"s\")"),
+            "1:24: expected int, found str"
         );
-        // A variable has no type before its value gives one.
         assert_eq!(
-            error("fn h() -> fn(int) -> int { let f = |x| x; f }"),
-            "1:37: type annotations needed for parameter x"
+            error("let f = |x| x; f(1, 2)"),
+            "1:16: f expects 1 argument, got 2"
+        );
+        assert_eq!(
+            errors("let f = |x| x; let g = |y| y; print(g)"),
+            [
+                "1:10: type annotations needed for parameter x",
+                "1:25: type annotations needed for parameter y"
+            ]
+        );
+        assert_eq!(
+            error("let f = |x| x; f(Option::None)"),
+            "1:10: type annotations needed for parameter x"
         );
         // `T` is not known before the closure gives it.
         assert_eq!(

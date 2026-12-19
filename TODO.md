@@ -3,9 +3,6 @@
 ## Parser
 - [ ] Switch to a Pratt parser when more precedence levels appear
 
-## Closures
-- [ ] Parameter types taken from how the closure is used later, as in `let f = |x| x; f(1)`
-
 ## References
 - [ ] Borrowing a value that is not in a variable, such as `&f()`, or `f().len2()` where `len2` takes `&self`
 - [ ] Copying a reference into another variable, `let s = r;`, pointing a variable at another place, `r = &mut b;`, and borrowing through a reference, `&mut *r`
