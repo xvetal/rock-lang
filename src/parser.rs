@@ -1526,7 +1526,7 @@ impl Parser {
     }
 
     // `@ pattern` after a name that `kind` binds, if there is one. The
-    // pattern in `x @ 1 | 2` is only `1`, as in Rust.
+    // pattern in `x @ 1 | 2` is only `1`; `x @ (1 | 2)` binds both.
     fn subpattern(&mut self, kind: PatternKind) -> Result<PatternKind, ParseError> {
         match kind {
             PatternKind::Bind {
@@ -3457,7 +3457,7 @@ mod tests {
     #[test]
     fn ranges() {
         assert_eq!(parse("0..n"), Ok(range(int(0), var("n"), false)));
-        // `..` binds looser than arithmetic and comparison, as in Rust.
+        // `..` binds looser than arithmetic and comparison.
         assert_eq!(
             parse("a + 1..=b * 2"),
             Ok(range(
