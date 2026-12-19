@@ -263,10 +263,12 @@ impl<'a> Compiler<'a> {
             match stmt {
                 Stmt::Let { name, value, .. } => {
                     // `let r = &a` keeps the reference, as an argument does.
+                    // The value that `let r = &f()` borrows stays in a local
+                    // as long as `r` does.
+                    self.arg(value);
                     if matches!(value.kind, ExprKind::Ref { .. }) {
                         self.refs.push(self.locals.len());
                     }
-                    self.arg(value);
                     self.chunk.emit(Op::DefineLocal, value.pos);
                     self.locals.push(name.clone());
                 }
@@ -380,15 +382,20 @@ impl<'a> Compiler<'a> {
                     self.expr(callee);
                 }
                 self.temps += 1;
+                let outer = self.locals.len();
                 for arg in args {
                     self.arg(arg);
                     self.temps += 1;
                 }
                 self.temps -= args.len() + 1;
                 self.chunk.emit(Op::Call(args.len()), pos);
+                self.drop_temporaries(outer, pos);
             }
             // Outside of an argument, as in `(&mut a).x`, a reference is only
-            // read through.
+            // read through, so `&f()` is the value of `f()`.
+            ExprKind::Ref { target, .. } if self.resolved.temporaries.contains(&pos) => {
+                self.expr(target);
+            }
             ExprKind::Ref { target, .. } => {
                 self.borrow(target, pos);
                 self.chunk.emit(Op::Load, pos);
@@ -890,6 +897,11 @@ impl<'a> Compiler<'a> {
     }
 
     fn borrow(&mut self, target: &Expr, pos: Pos) {
+        if self.resolved.temporaries.contains(&pos) {
+            self.expr(target);
+            self.borrow_temporary(pos);
+            return;
+        }
         let (var, path) = match &target.kind {
             ExprKind::Access { target, path } => (&**target, &path[..]),
             _ => (target, &[][..]),
@@ -907,6 +919,25 @@ impl<'a> Compiler<'a> {
         self.temps -= indexes(&path);
         let slot = self.local(name).expect(RESOLVED);
         self.chunk.emit(Op::Ref { slot, path }, pos);
+    }
+
+    // A reference to the value on the stack, which goes into a local
+    // without a name for as long as the reference is used.
+    fn borrow_temporary(&mut self, pos: Pos) {
+        self.define_hidden(pos);
+        let slot = self.locals.len() - 1;
+        let path = Vec::new();
+        self.chunk.emit(Op::Ref { slot, path }, pos);
+    }
+
+    // Drops the values that the references among the arguments of a call
+    // led to, which `outer` locals preceded.
+    fn drop_temporaries(&mut self, outer: usize, pos: Pos) {
+        let count = self.locals.len() - outer;
+        if count > 0 {
+            self.chunk.emit(Op::DropLocals(count), pos);
+            self.locals.truncate(outer);
+        }
     }
 
     fn print(&mut self, args: &[Expr], pos: Pos) {
@@ -971,12 +1002,16 @@ impl<'a> Compiler<'a> {
     // `target` and `path` lead to the value the method is called on.
     fn method(&mut self, target: &Expr, path: &[(Pos, Access)], args: &[Expr], pos: Pos) {
         let resolved = self.resolved;
+        let outer = self.locals.len();
         let op = match resolved.methods.get(&pos).expect(RESOLVED) {
             Method::User { name, borrow } => {
                 let callee = self.lookup(name).expect(RESOLVED);
                 self.chunk.emit(callee, pos);
                 self.temps += 1;
-                if *borrow {
+                if *borrow && resolved.temporaries.contains(&pos) {
+                    self.access(target, path);
+                    self.borrow_temporary(pos);
+                } else if *borrow {
                     self.borrow_place(target, path, pos);
                 } else {
                     self.access(target, path);
@@ -1055,6 +1090,7 @@ impl<'a> Compiler<'a> {
             }
         };
         self.chunk.emit(op, pos);
+        self.drop_temporaries(outer, pos);
     }
 
     fn option(&self) -> Rc<EnumDef> {
@@ -1662,6 +1698,26 @@ mod tests {
                 Op::Function(1),
                 Op::Call(0),
                 Op::Binary(Add)
+            ]
+        );
+    }
+
+    // The borrowed value goes into a local without a name until the call
+    // returns.
+    #[test]
+    fn borrowing_a_temporary() {
+        assert_eq!(
+            code("fn f(x: &int) {} f(&1)"),
+            [
+                Op::Function(0),
+                Op::Int(1),
+                Op::DefineLocal,
+                Op::Ref {
+                    slot: 0,
+                    path: vec![]
+                },
+                Op::Call(1),
+                Op::DropLocals(1)
             ]
         );
     }

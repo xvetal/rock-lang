@@ -551,6 +551,10 @@ pub struct Resolved {
     pub loops: HashMap<Pos, Iteration>,
     // The indexes by a range, as in `a[r]`, which take a slice.
     pub slices: HashSet<Pos>,
+    // The `&` and the methods with `&self` that borrow a value that is not
+    // in a variable, as in `&f()` and `f().get()`, which the borrow keeps
+    // in a local without a name.
+    pub temporaries: HashSet<Pos>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1301,6 +1305,7 @@ impl<'a> Checker<'a> {
         (self.resolved.changing_calls).extend(body.resolved.changing_calls);
         self.resolved.loops.extend(body.resolved.loops);
         self.resolved.slices.extend(body.resolved.slices);
+        (self.resolved.temporaries).extend(body.resolved.temporaries);
     }
 
     // `expr` where a value of type `expected` goes.
@@ -1425,6 +1430,7 @@ impl<'a> Checker<'a> {
                     let ty = self.let_type(ty.as_ref(), found, value);
                     let mut local = Local::new(name, ty, *mutable, *pos);
                     if matches!(local.ty, Type::Ref { .. })
+                        && !self.resolved.temporaries.contains(&value.pos)
                         && let ExprKind::Ref { target, mutable } = &value.kind
                         && let Some((var, path)) = place_of(target)
                     {
@@ -2515,6 +2521,7 @@ impl<'a> Checker<'a> {
         let mut loans = Vec::new();
         for arg in args {
             let loan = match &arg.kind {
+                ExprKind::Ref { .. } if self.resolved.temporaries.contains(&arg.pos) => None,
                 ExprKind::Ref { target, mutable } => place_of(target)
                     .and_then(|(name, path)| self.loan(name, path, *mutable, arg.pos)),
                 ExprKind::Var(name) => match self.local(name).map(|local| local.ty.clone()) {
@@ -2712,8 +2719,14 @@ impl<'a> Checker<'a> {
     // `&self`, as `&c` would. `a.len()` and a method with `self` read it.
     fn use_receiver(&mut self, receiver: Option<Receiver>, how: Use, pos: Pos) {
         let Some((name, var_pos, path)) = receiver else {
-            if let Use::Borrow { .. } = how {
-                self.error(CheckErrorKind::BorrowValue, pos);
+            match how {
+                Use::Borrow { mutable: true } => {
+                    self.error(CheckErrorKind::BorrowValue, pos);
+                }
+                Use::Borrow { mutable: false } => {
+                    self.resolved.temporaries.insert(pos);
+                }
+                _ => {}
             }
             return;
         };
@@ -3060,7 +3073,9 @@ impl<'a> Checker<'a> {
     }
 
     // `&a[i]` and `&mut a[i]`. Only a variable, its fields and elements can be
-    // borrowed. A function is not a variable, though its name reads as one.
+    // borrowed with `&mut`, as a change to any other value would be lost.
+    // `&` can also borrow another value, as in `&f()`. A function is not a
+    // variable, though its name reads as one.
     fn borrow(&mut self, target: &Expr, mutable: bool, pos: Pos) -> Type {
         let place = place_of(target).filter(|(name, _)| self.local(name).is_some());
         let ty = match place {
@@ -3080,15 +3095,23 @@ impl<'a> Checker<'a> {
                 };
                 // `a[r]` with a range `r` is a slice, so it is not a place.
                 if self.slice_in(path).is_some() {
-                    return self.error(CheckErrorKind::BorrowValue, value_pos(target));
+                    if mutable {
+                        return self.error(CheckErrorKind::BorrowValue, value_pos(target));
+                    }
+                    self.resolved.temporaries.insert(pos);
                 }
                 ty
             }
             None => {
-                if self.expr(target) == Type::Error {
+                let ty = self.expr(target);
+                if ty == Type::Error {
                     return Type::Error;
                 }
-                return self.error(CheckErrorKind::BorrowValue, value_pos(target));
+                if mutable {
+                    return self.error(CheckErrorKind::BorrowValue, value_pos(target));
+                }
+                self.resolved.temporaries.insert(pos);
+                ty
             }
         };
         match ty {
@@ -3444,6 +3467,27 @@ mod tests {
         assert_eq!(
             warnings("fn f(x: &int) -> int { *x } let mut a = 1; f(&a);"),
             ["1:37: variable does not need to be mutable: a"]
+        );
+    }
+
+    // A borrowed value that is not in a variable is a new one, so a later
+    // change to a variable does not conflict with it.
+    #[test]
+    fn borrowing_temporaries() {
+        assert_eq!(
+            warnings(
+                "struct C { n: int } impl C { fn get(&self) -> int { self.n } }
+                 fn make() -> C { C { n: 1 } }
+                 fn sum(a: &[int]) -> int { a.len() }
+                 fn both(_a: &mut [int], _b: &[int]) {}
+                 let mut a = [1, 2];
+                 let s = &a[0..1];
+                 a.push(3);
+                 both(&mut a, &a[1..]);
+                 let r = &make();
+                 make().get() + sum(&[1]) + sum(s) + r.get() + (&make()).n"
+            ),
+            [] as [String; 0]
         );
     }
 
@@ -4392,20 +4436,12 @@ mod tests {
             "1:40: expected &mut int, found &int"
         );
         assert_eq!(
-            error("fn f(x: &int) {} f(&1);"),
-            "1:21: can only borrow a variable or an element of one"
-        );
-        assert_eq!(
             error("fn f(x: &int) {} fn g() {} f(&g);"),
-            "1:31: can only borrow a variable or an element of one"
+            "1:30: expected &int, found &fn()"
         );
         assert_eq!(
             error("let a = 1; let b = [&a];"),
             "1:21: a reference can only be passed as an argument or taken with & in a let"
-        );
-        assert_eq!(
-            error("struct C {} impl C { fn f(&self) {} } fn g() -> C { C {} } g().f();"),
-            "1:64: can only borrow a variable or an element of one"
         );
     }
 
@@ -4795,8 +4831,8 @@ mod tests {
             "1:36: cannot assign to a slice"
         );
         assert_eq!(
-            error(&format!("{a}let b = &a[r];")),
-            "1:45: can only borrow a variable or an element of one"
+            error(&format!("{a}let mut b = &mut a[r];")),
+            "1:53: can only borrow a variable or an element of one"
         );
         assert_eq!(
             error(&format!("{a}a[r].push(3);")),

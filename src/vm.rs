@@ -2455,6 +2455,26 @@ mod tests {
     }
 
     #[test]
+    fn borrowing_temporaries() {
+        assert_eq!(
+            output(
+                "struct P { x: int }
+                 impl P { fn get(&self) -> int { self.x } }
+                 fn make(x: int) -> P { P { x } }
+                 fn sum(a: &[int]) -> int { let mut s = 0; for x in *a { s += x; } s }
+                 let mut a = [5, 6, 7];
+                 let s = &a[1..];
+                 a.push(8);
+                 let r = &make(4);
+                 print([make(3).get(), sum(&[1, 2]), sum(s), r.get(), (&make(9)).x]);
+                 for i in 1..3 { print(sum(&[i, i]) + make(i).get()); }
+                 print(a);"
+            ),
+            "[3, 3, 13, 4, 9]\n3\n6\n[5, 6, 7, 8]\n"
+        );
+    }
+
+    #[test]
     fn functions_shadow_print() {
         assert_eq!(output("fn print(x: int) -> int { x } print(1);"), "");
     }

@@ -6,6 +6,7 @@
 - Array methods `a.contains(x)`, `a.sort()`, `a.reverse()` and `a.join(sep)` for `[str]`
 - Functions, structs, enums and `impl` blocks declared in blocks, seen in the whole block and hiding declarations of the same name outside it; a function declared in a block does not see the variables around it
 - Closures in variables without the types of their parameters, as in `let f = |x| x + 1; f(2)`, which take them from where the variable is first used: the arguments of a call or the type expected there
+- `&` borrows values that are not in variables, as in `sum(&[1, 2])`, `&a[1..]`, `make().len2()` with `&self` and `let r = &make();`
 
 ## [0.24.0] - 2026-12-19
 
