@@ -510,9 +510,9 @@ struct Local {
     // The places that a reference made by `let r = &a` leads to: `a`, and
     // what `a` leads to if it is such a reference too.
     loans: Vec<Loan>,
-    // The statement of its block after which the variable is not mentioned,
-    // so its loans end, or `None` once they have.
-    until: Option<usize>,
+    // Whether its loans last whatever comes later, as those of a variable
+    // from an earlier line of the REPL do.
+    pinned: bool,
     // A closure from `let f = |x| ...` with parameters of unknown types,
     // checked where `f` is first used, which gives them, as `f(1)` does.
     pending: Option<Expr>,
@@ -532,7 +532,7 @@ impl Local {
             used: false,
             pos,
             loans: Vec::new(),
-            until: None,
+            pinned: false,
             pending: None,
             block: None,
         }
@@ -648,10 +648,7 @@ pub fn check(program: &Program, env: &Env) -> Checked {
         }
         checker.function(decl);
     }
-    checker.stmts(&program.stmts, program.expr.as_ref(), 0);
-    if let Some(expr) = &program.expr {
-        checker.expr(expr);
-    }
+    checker.stmts(&program.stmts, program.expr.as_ref(), 0, None);
     // The compiler needs each closure checked on the line that declares it.
     checker.settle_all(0);
 
@@ -668,8 +665,7 @@ pub fn check(program: &Program, env: &Env) -> Checked {
     // name.
     for i in 0..locals.len() {
         let shadowed = locals[i + 1..].iter().any(|l| l.name == locals[i].name);
-        let live = !locals[i].loans.is_empty() && !shadowed;
-        locals[i].until = live.then_some(usize::MAX);
+        locals[i].pinned = !locals[i].loans.is_empty() && !shadowed;
     }
     Checked {
         env: Env {
@@ -1027,6 +1023,21 @@ enum Use {
     Borrow { mutable: bool },
 }
 
+// The variables holding references that the code around the expression
+// being checked mentions, so that their loans are still in use: those
+// mentioned in a statement of a block or anywhere in a loop or an arm.
+// Only the variables before `start` count, as the code mentions none
+// declared after it.
+struct Frame {
+    start: usize,
+    // Mentioned in the statement or after it, which counts for the
+    // innermost frame.
+    here: Vec<usize>,
+    // Mentioned after the statement, which counts once the expression is
+    // in a block of it, as that block may be a branch that is not taken.
+    after: Vec<usize>,
+}
+
 // The variable that a method is called on, with its position and the path
 // to the place in it, as in `a[0].f()`.
 type Receiver<'a> = (&'a str, Pos, &'a [(Pos, Access)]);
@@ -1249,6 +1260,7 @@ struct Checker<'a> {
     // their values, and arrays and tuples to their items.
     hint: Option<Type>,
     diverges: bool,
+    frames: Vec<Frame>,
     errors: Vec<CheckError>,
     warnings: Vec<Warning>,
     resolved: Resolved,
@@ -1273,6 +1285,7 @@ impl<'a> Checker<'a> {
             changes_captures: false,
             hint: None,
             diverges: false,
+            frames: Vec::new(),
             errors: Vec::new(),
             warnings: Vec::new(),
             resolved: Resolved::default(),
@@ -1429,11 +1442,50 @@ impl<'a> Checker<'a> {
         }
     }
 
-    // `expr` is the value of the block that `stmts` start, and `outer` the
-    // number of locals declared outside of it. The top level of the REPL is
-    // one block over all of its lines.
-    fn stmts(&mut self, stmts: &[Stmt], expr: Option<&Expr>, outer: usize) {
+    // Checks a block: `stmts` and `expr`, its value, which goes where `hint`
+    // is expected. `outer` is the number of locals declared outside of it.
+    // The top level of the REPL is one block over all of its lines.
+    fn stmts(
+        &mut self,
+        stmts: &[Stmt],
+        expr: Option<&Expr>,
+        outer: usize,
+        hint: Option<Type>,
+    ) -> Option<Type> {
+        // The last statement that mentions each name, where `stmts.len()`
+        // stands for `expr`.
+        let mut last: Vec<(String, Option<usize>)> = Vec::new();
+        let mut frame = |checker: &Self, i: usize| {
+            let mut frame = Frame {
+                start: checker.locals.len(),
+                here: Vec::new(),
+                after: Vec::new(),
+            };
+            for h in checker.holders() {
+                let name = &checker.locals[h].name;
+                let k = match last.iter().find(|(n, _)| n == name) {
+                    Some((_, k)) => *k,
+                    None => {
+                        let k = match expr {
+                            Some(e) if e.mentions(name) => Some(stmts.len()),
+                            _ => stmts.iter().rposition(|s| s.mentions(name)),
+                        };
+                        last.push((name.clone(), k));
+                        k
+                    }
+                };
+                if k.is_some_and(|k| k >= i) {
+                    frame.here.push(h);
+                }
+                if k.is_some_and(|k| k > i) {
+                    frame.after.push(h);
+                }
+            }
+            frame
+        };
         for (i, stmt) in stmts.iter().enumerate() {
+            let f = frame(self, i);
+            self.frames.push(f);
             match stmt {
                 Stmt::Let {
                     name,
@@ -1448,8 +1500,8 @@ impl<'a> Checker<'a> {
                     {
                         let mut local = Local::new(name, Type::Error, *mutable, *pos);
                         local.pending = Some(value.clone());
-                        self.shadow(outer, self.locals.len(), name);
                         self.locals.push(local);
+                        self.frames.pop();
                         continue;
                     }
                     self.hint = ty.as_ref().map(|ty| resolve(ty, self.types));
@@ -1461,14 +1513,7 @@ impl<'a> Checker<'a> {
                         && let Some((var, path, mutable)) = self.borrowed(value)
                     {
                         local.loans = self.lend(var, path, mutable, value.pos);
-                        let later = stmts[i + 1..].iter().rposition(|s| s.mentions(name));
-                        local.until = Some(match later {
-                            _ if expr.is_some_and(|e| e.mentions(name)) => usize::MAX,
-                            Some(k) => i + 1 + k,
-                            None => i,
-                        });
                     }
-                    self.shadow(outer, self.locals.len(), name);
                     self.locals.push(local);
                 }
                 Stmt::LetPattern { pattern, ty, value } => {
@@ -1478,13 +1523,6 @@ impl<'a> Checker<'a> {
                     self.irrefutable(pattern, &ty);
                     for local in &mut self.locals[start..] {
                         local.block = Some(outer);
-                    }
-                    let names: Vec<String> = self.locals[start..]
-                        .iter()
-                        .map(|l| l.name.clone())
-                        .collect();
-                    for name in &names {
-                        self.shadow(outer, start, name);
                     }
                 }
                 // A reference given to a variable of this block by one of
@@ -1510,12 +1548,51 @@ impl<'a> Checker<'a> {
                 }
                 Stmt::Fn(_) | Stmt::Struct(_) | Stmt::Enum(_) | Stmt::Impl(_) => {}
             }
-            for local in &mut self.locals[outer..] {
-                if local.until == Some(i) {
-                    local.until = None;
-                }
-            }
+            self.frames.pop();
         }
+        let expr = expr?;
+        let f = frame(self, stmts.len());
+        self.frames.push(f);
+        self.hint = hint;
+        let ty = self.expr(expr);
+        self.frames.pop();
+        Some(ty)
+    }
+
+    // The locals that hold references and that a name can lead to, as no
+    // later one takes it.
+    fn holders(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.locals.len())
+            .filter(|&h| matches!(self.locals[h].ty, Type::Ref { .. }) && self.visible(h))
+    }
+
+    fn visible(&self, h: usize) -> bool {
+        let name = &self.locals[h].name;
+        !self.locals[h + 1..].iter().any(|l| &l.name == name)
+    }
+
+    // A frame for a loop or an arm, where each local that `code` mentions
+    // is in use all along.
+    fn frame_where(&self, code: impl Fn(&str) -> bool) -> Frame {
+        let here: Vec<usize> = self
+            .holders()
+            .filter(|&h| code(&self.locals[h].name))
+            .collect();
+        Frame {
+            start: self.locals.len(),
+            after: here.clone(),
+            here,
+        }
+    }
+
+    // Whether the loans of the local `h` are still in use.
+    fn in_use(&self, h: usize) -> bool {
+        let last = self.frames.len().wrapping_sub(1);
+        (self.locals[h].pinned && self.visible(h))
+            || self.frames.iter().enumerate().any(|(k, frame)| {
+                let live = if k == last { &frame.here } else { &frame.after };
+                h < frame.start && live.contains(&h)
+            })
     }
 
     // The type that `let` gives its variables: the declared one, or else the
@@ -1531,17 +1608,6 @@ impl<'a> Checker<'a> {
                 self.error(CheckErrorKind::CannotInfer(found), value_pos(value))
             }
             None => found,
-        }
-    }
-
-    // Nothing can mention a variable once another one in its block takes its
-    // name, so a reference it holds is no longer in use. `outer..end` are
-    // the locals of the block declared before the new one.
-    fn shadow(&mut self, outer: usize, end: usize, name: &str) {
-        for local in &mut self.locals[outer..end] {
-            if local.name == name {
-                local.until = None;
-            }
         }
     }
 
@@ -1582,11 +1648,9 @@ impl<'a> Checker<'a> {
         let Some(place) = self.loan(name, path, changes, pos) else {
             return;
         };
-        let held = self
-            .locals
-            .iter()
-            .filter(|local| local.until.is_some())
-            .flat_map(|local| &local.loans)
+        let held = (0..self.locals.len())
+            .filter(|&h| self.in_use(h))
+            .flat_map(|h| &self.locals[h].loans)
             .find(|loan| (loan.mutable || changes) && loan.overlaps(&place));
         let Some(held) = held else {
             return;
@@ -1687,8 +1751,6 @@ impl<'a> Checker<'a> {
         } else {
             local.loans.extend(loans);
         }
-        // A parameter keeps no loans, so they last as long as it does.
-        local.until.get_or_insert(usize::MAX);
     }
 
     fn block(&mut self, block: &Block) -> Type {
@@ -1698,12 +1760,8 @@ impl<'a> Checker<'a> {
     // A block whose value goes where `hint` is expected.
     fn block_for(&mut self, block: &Block, hint: Option<Type>) -> Type {
         let outer = self.locals.len();
-        self.stmts(&block.stmts, block.expr.as_deref(), outer);
-        let ty = match &block.expr {
-            Some(value) => {
-                self.hint = hint;
-                self.expr(value)
-            }
+        let ty = match self.stmts(&block.stmts, block.expr.as_deref(), outer, hint) {
+            Some(ty) => ty,
             None if self.diverges => Type::Never,
             None => Type::Unit,
         };
@@ -1950,12 +2008,15 @@ impl<'a> Checker<'a> {
                 self.else_branch(then_branch, then_ty, else_branch, diverges, pos, hint)
             }
             ExprKind::While { cond, body } => {
+                let frame = self.frame_where(|name| cond.mentions(name) || body.mentions(name));
+                self.frames.push(frame);
                 let found = self.expr(cond);
                 self.expect(&Type::Bool, &found, value_pos(cond));
                 let diverges = self.diverges;
                 let body_ty = self.block(body);
                 self.expect(&Type::Unit, &body_ty, block_value_pos(body, pos));
                 self.diverges = diverges;
+                self.frames.pop();
                 Type::Unit
             }
             ExprKind::WhileLet {
@@ -1963,6 +2024,8 @@ impl<'a> Checker<'a> {
                 value,
                 body,
             } => {
+                let frame = self.frame_where(|name| value.mentions(name) || body.mentions(name));
+                self.frames.push(frame);
                 let ty = self.scrutinee(value);
                 let diverges = self.diverges;
                 let outer = self.locals.len();
@@ -1971,6 +2034,7 @@ impl<'a> Checker<'a> {
                 self.expect(&Type::Unit, &body_ty, block_value_pos(body, pos));
                 self.end_scope(outer);
                 self.diverges = diverges;
+                self.frames.pop();
                 Type::Unit
             }
             ExprKind::For {
@@ -1980,6 +2044,8 @@ impl<'a> Checker<'a> {
                 body,
             } => {
                 let ty = self.iterable(iter);
+                let frame = self.frame_where(|name| body.mentions(name));
+                self.frames.push(frame);
                 let diverges = self.diverges;
                 let outer = self.locals.len();
                 self.locals.push(Local::new(var, ty, false, *var_pos));
@@ -1987,6 +2053,7 @@ impl<'a> Checker<'a> {
                 self.expect(&Type::Unit, &body_ty, block_value_pos(body, pos));
                 self.end_scope(outer);
                 self.diverges = diverges;
+                self.frames.pop();
                 Type::Unit
             }
             ExprKind::Closure { params, ret, body } => {
@@ -2105,6 +2172,10 @@ impl<'a> Checker<'a> {
         let mut arms_diverge = true;
         let mut result = Type::Never;
         for arm in arms {
+            let frame = self.frame_where(|name| {
+                arm.guard.as_ref().is_some_and(|g| g.mentions(name)) || arm.body.mentions(name)
+            });
+            self.frames.push(frame);
             let outer = self.locals.len();
             let errors = self.errors.len();
             let pat = self.pattern(&arm.pattern, &ty);
@@ -2126,6 +2197,7 @@ impl<'a> Checker<'a> {
             let body = self.expr(&arm.body);
             arms_diverge &= self.diverges;
             self.end_scope(outer);
+            self.frames.pop();
             result = self.join(result, body, value_pos(&arm.body));
         }
         self.diverges = diverges || arms_diverge;
@@ -3657,6 +3729,27 @@ mod tests {
         );
     }
 
+    // A branch that does not mention `r` uses `a` freely if nothing after
+    // the branch mentions `r` either.
+    #[test]
+    fn borrows_end_in_branches() {
+        assert_eq!(
+            warnings(
+                "let mut a = [1];
+                 let c = true;
+                 let r = &mut a;
+                 if c { r.push(1); } else { a.push(2); }
+                 let s = &mut a;
+                 match c { true => s.push(1), false => a.push(2) }
+                 let t = &a;
+                 if c { print(t.len()); a.push(3); } else { a.push(4); }
+                 let mut i = 0;
+                 while i < 2 { let u = &mut a; u.push(i); a.push(i); i += 1; }"
+            ),
+            [] as [String; 0]
+        );
+    }
+
     #[test]
     fn underscore_allows_unused_variables() {
         for input in ["let _x = 1;", "let _ = 1;", "fn f(_n: int) {}"] {
@@ -4718,6 +4811,29 @@ mod tests {
                  if true { r = &mut b; } print(a); *r = 3;"
             ),
             "2:48: cannot use a because it is borrowed as mutable"
+        );
+        assert_eq!(
+            error("let mut a = [1]; let r = &mut a; if true { a.push(2); } r.push(1);"),
+            "1:44: cannot borrow a as mutable more than once at a time"
+        );
+        // The next round of the loop mentions `r` again.
+        assert_eq!(
+            error("let mut a = [1]; let r = &mut a; for x in 0..2 { a.push(x); r.push(1); }"),
+            "1:50: cannot borrow a as mutable more than once at a time"
+        );
+        assert_eq!(
+            error("let mut a = [1]; let r = &mut a; while r.len() < 3 { a.push(1); }"),
+            "1:54: cannot borrow a as mutable more than once at a time"
+        );
+        assert_eq!(
+            error(
+                "let mut a = [1]; let r = &mut a; match 1 { 0 => a.push(1), _ => {} } r.push(3);"
+            ),
+            "1:49: cannot borrow a as mutable more than once at a time"
+        );
+        assert_eq!(
+            error("let mut a = [1]; let r = &mut a; { let r = 1; a.push(r); } r.push(2);"),
+            "1:47: cannot borrow a as mutable more than once at a time"
         );
         assert_eq!(
             error("let x = 1; let r = &*x;"),

@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- A reference in a variable stops borrowing in a branch of `if` or `match` that does not mention it, if nothing after the branch does, so `if c { r.push(1); } else { a.push(2); }` is allowed; in a loop, the next round counts as after
+
 ## [0.25.0] - 2026-12-20
 
 ### Added

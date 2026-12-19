@@ -338,7 +338,7 @@ pub struct Block {
 }
 
 impl Block {
-    fn mentions(&self, name: &str) -> bool {
+    pub fn mentions(&self, name: &str) -> bool {
         self.stmts.iter().any(|s| s.mentions(name))
             || self.expr.as_ref().is_some_and(|e| e.mentions(name))
     }
