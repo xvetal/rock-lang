@@ -265,8 +265,9 @@ impl<'a> Compiler<'a> {
                     // `let r = &a` keeps the reference, as an argument does.
                     // The value that `let r = &f()` borrows stays in a local
                     // as long as `r` does.
+                    let is_ref = self.holds_ref(value);
                     self.arg(value);
-                    if matches!(value.kind, ExprKind::Ref { .. }) {
+                    if is_ref {
                         self.refs.push(self.locals.len());
                     }
                     self.chunk.emit(Op::DefineLocal, value.pos);
@@ -882,6 +883,18 @@ impl<'a> Compiler<'a> {
         self.locals.push(String::new());
     }
 
+    // Whether `value` gives a reference: `&a`, or a variable that holds one,
+    // which is passed on.
+    fn holds_ref(&self, value: &Expr) -> bool {
+        match &value.kind {
+            ExprKind::Ref { .. } => true,
+            ExprKind::Var(name) => self
+                .local(name)
+                .is_some_and(|slot| self.refs.contains(&slot)),
+            _ => false,
+        }
+    }
+
     // A reference is passed on, not read through.
     fn arg(&mut self, arg: &Expr) {
         match &arg.kind {
@@ -912,6 +925,11 @@ impl<'a> Compiler<'a> {
     // A reference in the variable `var` leads `Op::Ref` to its own place, so
     // `r.inc()` passes on the reference in `r`.
     fn borrow_place(&mut self, var: &Expr, path: &[(Pos, Access)], pos: Pos) {
+        // `&mut *r` borrows what `r` leads to, as `&mut r` does.
+        let var = match &var.kind {
+            ExprKind::Deref(operand) => &**operand,
+            _ => var,
+        };
         let ExprKind::Var(name) = &var.kind else {
             panic!("the checker only lets a variable be borrowed");
         };
@@ -1125,7 +1143,7 @@ impl<'a> Compiler<'a> {
     fn assign(&mut self, expr: &Expr) {
         let ExprKind::Assign {
             name,
-            deref: _,
+            deref,
             path,
             op,
             value,
@@ -1135,6 +1153,13 @@ impl<'a> Compiler<'a> {
         };
         if let Some((op, op_pos)) = op {
             return self.compound(name, path, op, *op_pos, value, expr.pos);
+        }
+        let slot = self.local(name).expect(RESOLVED);
+        // `r = &mut b` points `r` at another place.
+        if !deref && path.is_empty() && self.refs.contains(&slot) {
+            self.arg(value);
+            self.chunk.emit(Op::SetLocal(slot), expr.pos);
+            return;
         }
         self.expr(value);
         self.temps += 1;
@@ -1718,6 +1743,29 @@ mod tests {
                 },
                 Op::Call(1),
                 Op::DropLocals(1)
+            ]
+        );
+    }
+
+    #[test]
+    fn reference_is_pointed_elsewhere() {
+        assert_eq!(
+            code("let mut a = 1; let mut b = 2; let mut r = &mut a; r = &mut b;"),
+            [
+                Op::Int(1),
+                Op::DefineLocal,
+                Op::Int(2),
+                Op::DefineLocal,
+                Op::Ref {
+                    slot: 0,
+                    path: vec![]
+                },
+                Op::DefineLocal,
+                Op::Ref {
+                    slot: 1,
+                    path: vec![]
+                },
+                Op::SetLocal(2)
             ]
         );
     }

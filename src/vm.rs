@@ -2475,6 +2475,31 @@ mod tests {
     }
 
     #[test]
+    fn copying_and_repointing_references() {
+        assert_eq!(
+            output(
+                "fn f(x: &mut [int]) { x.push(1); }
+                 fn g(r: &mut [int]) { f(&mut *r); let s = r; s.push(2); }
+                 let mut a = [0];
+                 let mut b = [10];
+                 g(&mut a);
+                 let mut r = &mut a;
+                 r.push(3);
+                 r = &mut b;
+                 r.push(11);
+                 let s = r;
+                 s.push(12);
+                 print([a, b]);
+                 let mut c = 1;
+                 let t = &mut c;
+                 for i in 0..2 { let u = t; *u += i; }
+                 print(c);"
+            ),
+            "[[0, 1, 2, 3], [10, 11, 12]]\n2\n"
+        );
+    }
+
+    #[test]
     fn functions_shadow_print() {
         assert_eq!(output("fn print(x: int) -> int { x } print(1);"), "");
     }

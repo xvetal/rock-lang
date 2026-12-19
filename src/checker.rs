@@ -115,7 +115,12 @@ pub enum CheckErrorKind {
     ChangeBehindRef(String),
     UseBorrowed(String),
     AssignBorrowed(String),
-    ReassignRef(String),
+    // A reference cannot lead to a variable that ends before the variable
+    // that holds it, nor to a value that is in none.
+    OutlivedBorrow {
+        borrowed: Option<String>,
+        holder: String,
+    },
     // `mutable` tells how `name` is borrowed a second time, `earlier` how it
     // was borrowed before in the same call.
     BorrowConflict {
@@ -294,9 +299,17 @@ impl fmt::Display for CheckErrorKind {
             CheckErrorKind::AssignBorrowed(name) => {
                 write!(f, "cannot assign to {name} because it is borrowed")
             }
-            CheckErrorKind::ReassignRef(name) => {
-                write!(f, "cannot assign a new reference to {name}")
-            }
+            CheckErrorKind::OutlivedBorrow {
+                borrowed: Some(borrowed),
+                holder,
+            } => write!(f, "{borrowed} does not live as long as {holder}"),
+            CheckErrorKind::OutlivedBorrow {
+                borrowed: None,
+                holder,
+            } => write!(
+                f,
+                "a value that is in no variable does not live as long as {holder}"
+            ),
             CheckErrorKind::BorrowConflict {
                 name,
                 mutable: true,
@@ -503,6 +516,10 @@ struct Local {
     // A closure from `let f = |x| ...` with parameters of unknown types,
     // checked where `f` is first used, which gives them, as `f(1)` does.
     pending: Option<Expr>,
+    // Where the locals of the block that declares the variable with `let`
+    // start, so that a reference in a variable of the same block can lead
+    // to it.
+    block: Option<usize>,
 }
 
 impl Local {
@@ -517,6 +534,7 @@ impl Local {
             loans: Vec::new(),
             until: None,
             pending: None,
+            block: None,
         }
     }
 
@@ -1013,12 +1031,21 @@ enum Use {
 // to the place in it, as in `a[0].f()`.
 type Receiver<'a> = (&'a str, Pos, &'a [(Pos, Access)]);
 
+// The variable that a reference is borrowed from, the path to the place in
+// it and whether the reference is `&mut`.
+type Borrowed<'a> = (&'a str, &'a [(Pos, Access)], bool);
+
 // The place `target` names, if it is a variable followed only by fields and
 // indexes.
 fn place_of(target: &Expr) -> Option<(&str, &[(Pos, Access)])> {
     let (var, path) = match &target.kind {
         ExprKind::Access { target, path } => (&**target, &path[..]),
         _ => (target, &[][..]),
+    };
+    // `*r` is the place that `r` leads to, as in `&mut *r`.
+    let var = match &var.kind {
+        ExprKind::Deref(operand) => &**operand,
+        _ => var,
     };
     let place = path
         .iter()
@@ -1429,12 +1456,11 @@ impl<'a> Checker<'a> {
                     let found = self.value(value);
                     let ty = self.let_type(ty.as_ref(), found, value);
                     let mut local = Local::new(name, ty, *mutable, *pos);
+                    local.block = Some(outer);
                     if matches!(local.ty, Type::Ref { .. })
-                        && !self.resolved.temporaries.contains(&value.pos)
-                        && let ExprKind::Ref { target, mutable } = &value.kind
-                        && let Some((var, path)) = place_of(target)
+                        && let Some((var, path, mutable)) = self.borrowed(value)
                     {
-                        local.loans = self.lend(var, path, *mutable, value.pos);
+                        local.loans = self.lend(var, path, mutable, value.pos);
                         let later = stmts[i + 1..].iter().rposition(|s| s.mentions(name));
                         local.until = Some(match later {
                             _ if expr.is_some_and(|e| e.mentions(name)) => usize::MAX,
@@ -1450,6 +1476,9 @@ impl<'a> Checker<'a> {
                     let ty = self.let_type(ty.as_ref(), found, value);
                     let start = self.locals.len();
                     self.irrefutable(pattern, &ty);
+                    for local in &mut self.locals[start..] {
+                        local.block = Some(outer);
+                    }
                     let names: Vec<String> = self.locals[start..]
                         .iter()
                         .map(|l| l.name.clone())
@@ -1457,6 +1486,24 @@ impl<'a> Checker<'a> {
                     for name in &names {
                         self.shadow(outer, start, name);
                     }
+                }
+                // A reference given to a variable of this block by one of
+                // its statements no longer leads to the place it led to.
+                Stmt::Expr(Expr {
+                    kind:
+                        ExprKind::Assign {
+                            name,
+                            deref: false,
+                            path,
+                            op: None,
+                            value,
+                        },
+                    pos,
+                }) if path.is_empty()
+                    && let Some(i) = self.ref_local(name)
+                    && i >= outer =>
+                {
+                    self.reassign(i, value, *pos, true);
                 }
                 Stmt::Expr(expr) => {
                     self.expr(expr);
@@ -1560,10 +1607,88 @@ impl<'a> Checker<'a> {
     // `let` and `=` can take a new reference, as in `let r = &a;`, though
     // not one that is already in a variable.
     fn value(&mut self, value: &Expr) -> Type {
-        match value.kind {
+        match &value.kind {
             ExprKind::Ref { .. } => self.expr_or_ref(value),
+            ExprKind::Var(name) if self.ref_local(name).is_some() => self.expr_or_ref(value),
             _ => self.expr(value),
         }
+    }
+
+    // The local `name` if it holds a reference.
+    fn ref_local(&self, name: &str) -> Option<usize> {
+        let i = self.locals.iter().rposition(|local| local.name == name)?;
+        matches!(self.locals[i].ty, Type::Ref { .. }).then_some(i)
+    }
+
+    // The place that a reference given to a variable leads to, through the
+    // variable it is borrowed from: `a` for `&mut a` and `r` for `r`, which
+    // is like `&mut *r` and so leads to `r` and on to where `r` leads.
+    fn borrowed<'e>(&self, value: &'e Expr) -> Option<Borrowed<'e>> {
+        match &value.kind {
+            _ if self.resolved.temporaries.contains(&value.pos) => None,
+            ExprKind::Ref { target, mutable } => {
+                place_of(target).map(|(var, path)| (var, path, *mutable))
+            }
+            ExprKind::Var(name) => match &self.locals[self.ref_local(name)?].ty {
+                Type::Ref { mutable, .. } => Some((name.as_str(), &[][..], *mutable)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    // `r = &mut b` or `r = s`, which points the variable `r`, the local `i`,
+    // at another place. Its loans become those of the new reference if
+    // `replace`, which a statement of the block that declares `r` does, and
+    // otherwise, as `r` may still lead to the old place, add to them. A
+    // reference may lead to variables declared before it or in its block.
+    fn reassign(&mut self, i: usize, value: &Expr, pos: Pos, replace: bool) {
+        let found = self.value(value);
+        let name = self.locals[i].name.clone();
+        self.changes_captures |= i < self.captures;
+        let ty = self.locals[i].ty.clone();
+        self.locals[i].assigned = true;
+        if !matches!(found, Type::Ref { .. }) {
+            self.expect(&ty, &found, value_pos(value));
+            return;
+        }
+        if !self.locals[i].mutable {
+            self.error(CheckErrorKind::AssignToImmutable(name.clone()), pos);
+        }
+        self.expect(&ty, &found, value_pos(value));
+        self.use_place(&name, &[], Use::Write, pos);
+        let loans = match self.borrowed(value) {
+            Some((var, path, mutable)) => self.lend(var, path, mutable, value.pos),
+            None if matches!(value.kind, ExprKind::Ref { .. }) => {
+                let kind = CheckErrorKind::OutlivedBorrow {
+                    borrowed: None,
+                    holder: name,
+                };
+                self.error(kind, value_pos(value));
+                return;
+            }
+            None => Vec::new(),
+        };
+        let block = self.locals[i].block;
+        let outlived = loans
+            .iter()
+            .find(|loan| loan.var > i && (block.is_none() || self.locals[loan.var].block != block));
+        if let Some(loan) = outlived {
+            let kind = CheckErrorKind::OutlivedBorrow {
+                borrowed: Some(loan.name.clone()),
+                holder: name,
+            };
+            self.error(kind, loan.pos);
+            return;
+        }
+        let local = &mut self.locals[i];
+        if replace {
+            local.loans = loans;
+        } else {
+            local.loans.extend(loans);
+        }
+        // A parameter keeps no loans, so they last as long as it does.
+        local.until.get_or_insert(usize::MAX);
     }
 
     fn block(&mut self, block: &Block) -> Type {
@@ -1890,6 +2015,18 @@ impl<'a> Checker<'a> {
                 Type::Never
             }
             ExprKind::Match { scrutinee, arms } => self.match_expr(scrutinee, arms, pos, hint),
+            ExprKind::Assign {
+                name,
+                deref: false,
+                path,
+                op: None,
+                value,
+            } if path.is_empty()
+                && let Some(i) = self.ref_local(name) =>
+            {
+                self.reassign(i, value, pos, false);
+                Type::Unit
+            }
             ExprKind::Assign {
                 name,
                 deref,
@@ -3028,18 +3165,8 @@ impl<'a> Checker<'a> {
     }
 
     // `name = v`, `*name = v` or `name.x = v`. A variable that holds a
-    // reference cannot be given another one.
+    // reference is given another one by `reassign`.
     fn target(&mut self, name: &str, deref: bool, path: &[(Pos, Access)], pos: Pos) -> Type {
-        let is_ref = matches!(
-            self.local(name),
-            Some(Local {
-                ty: Type::Ref { .. },
-                ..
-            })
-        );
-        if is_ref && !deref && path.is_empty() {
-            return self.error(CheckErrorKind::ReassignRef(name.to_string()), pos);
-        }
         self.use_place(name, path, Use::Write, pos);
         let ty = self.place(name, deref, path, pos, CheckErrorKind::AssignToImmutable);
         // A slice is a new value, so a change to it would be lost.
@@ -3078,19 +3205,31 @@ impl<'a> Checker<'a> {
     // variable, though its name reads as one.
     fn borrow(&mut self, target: &Expr, mutable: bool, pos: Pos) -> Type {
         let place = place_of(target).filter(|(name, _)| self.local(name).is_some());
+        let start = match &target.kind {
+            ExprKind::Access { target, .. } => target,
+            _ => target,
+        };
+        let deref = matches!(start.kind, ExprKind::Deref(_));
         let ty = match place {
             Some((name, path)) => {
                 self.use_place(name, path, Use::Borrow { mutable }, pos);
                 let ty = if mutable {
                     let kind = CheckErrorKind::BorrowImmutable;
-                    let ty = self.place(name, false, path, target.pos, kind);
+                    let ty = self.place(name, deref, path, target.pos, kind);
                     if let Some(local) = self.local(name) {
                         local.used = true;
                     }
                     ty
                 } else {
                     let (ty, _) = self.lookup(name).expect("only a local is borrowed");
-                    let ty = if path.is_empty() { ty } else { auto_deref(ty) };
+                    if deref && !matches!(ty, Type::Ref { .. } | Type::Error) {
+                        return self.error(CheckErrorKind::NotARef(ty), start.pos);
+                    }
+                    let ty = if path.is_empty() && !deref {
+                        ty
+                    } else {
+                        auto_deref(ty)
+                    };
                     self.access(ty, target.pos, path, None)
                 };
                 // `a[r]` with a range `r` is a slice, so it is not a place.
@@ -3486,6 +3625,33 @@ mod tests {
                  both(&mut a, &a[1..]);
                  let r = &make();
                  make().get() + sum(&[1]) + sum(s) + r.get() + (&make()).n"
+            ),
+            [] as [String; 0]
+        );
+    }
+
+    // A statement of the block that declares `r` points it at another
+    // place, so the old one is no longer borrowed.
+    #[test]
+    fn copying_and_repointing_references() {
+        assert_eq!(
+            warnings(
+                "fn f(x: &mut [int]) { x.push(1); }
+                 fn g(r: &mut [int]) -> int { f(&mut *r); let s = r; s.len() }
+                 let mut a = [0];
+                 let mut b = [1];
+                 let mut r = &mut a;
+                 r.push(2);
+                 r = &mut b;
+                 a.push(3);
+                 let s = r;
+                 s.push(4);
+                 let x = 1;
+                 let mut p = &x;
+                 let y = 2;
+                 p = &y;
+                 let q = &*p;
+                 g(&mut a) + *q"
             ),
             [] as [String; 0]
         );
@@ -4330,8 +4496,8 @@ mod tests {
     #[test]
     fn reference_errors() {
         assert_eq!(
-            error("let mut a = 1; let r = &mut a; let s = r;"),
-            "1:40: a reference can only be passed as an argument or taken with & in a let"
+            error("let mut a = 1; let r = &mut a; let s = (r, 1);"),
+            "1:41: a reference can only be passed as an argument or taken with & in a let"
         );
         assert_eq!(
             errors("fn f(x: &mut int) -> bool { print(x); x == x }"),
@@ -4363,7 +4529,7 @@ mod tests {
         );
         assert_eq!(
             error("fn f(x: &mut int) { x = 5; }"),
-            "1:21: cannot assign a new reference to x"
+            "1:25: expected &mut int, found int"
         );
         assert_eq!(
             errors("let x = 1; *x = 2; print(*x);"),
@@ -4520,8 +4686,42 @@ mod tests {
             "1:53: cannot use a because it is borrowed as mutable"
         );
         assert_eq!(
-            error("let mut a = 1; let mut b = 2; let mut r = &mut a; r = &mut b;"),
-            "1:51: cannot assign a new reference to r"
+            error("let a = 1; let r = &a; let b = 2; r = &b;"),
+            "1:35: cannot assign to immutable variable: r"
+        );
+        // A reference copied into another variable is borrowed by it, as
+        // `&mut *r` would be.
+        assert_eq!(
+            error("let mut a = [1]; let r = &mut a; let s = r; r.push(1); s.push(2);"),
+            "1:45: cannot borrow r as mutable more than once at a time"
+        );
+        assert_eq!(
+            error("let mut a = [1]; let r = &mut a; let s = &mut *r; print(r.len()); s.push(2);"),
+            "1:57: cannot use r because it is borrowed as mutable"
+        );
+        assert_eq!(
+            error("let mut a = 1; let mut r = &mut a; { let mut b = 2; r = &mut b; } print(*r);"),
+            "1:57: b does not live as long as r"
+        );
+        assert_eq!(
+            error("fn f() -> int { 1 } let a = 1; let mut r = &a; r = &f(); print(*r);"),
+            "1:52: a value that is in no variable does not live as long as r"
+        );
+        assert_eq!(
+            error("fn f(mut r: &mut int) { let mut a = 1; r = &mut a; *r = 2; }"),
+            "1:44: a does not live as long as r"
+        );
+        // After `if`, `r` may lead to either place.
+        assert_eq!(
+            error(
+                "let mut a = 1; let mut b = 2; let mut r = &mut a;
+                 if true { r = &mut b; } print(a); *r = 3;"
+            ),
+            "2:48: cannot use a because it is borrowed as mutable"
+        );
+        assert_eq!(
+            error("let x = 1; let r = &*x;"),
+            "1:21: int cannot be dereferenced"
         );
         assert_eq!(
             error("let a = 1; let r: &mut int = &a;"),
