@@ -3,7 +3,7 @@ use std::{fmt, mem};
 use crate::ast::{
     Access, Arm, BinaryOp, Block, Bound, EnumDecl, Expr, ExprKind, Field, FnDecl, ImplDecl,
     LogicalOp, Param, Pattern, PatternKind, Program, Stmt, StructDecl, Type, UnaryOp, Variant,
-    has_method, qualified_name,
+    has_method, is_call, qualified_name,
 };
 use crate::lexer::{Located, Pos, Token};
 
@@ -847,12 +847,24 @@ impl Parser {
     }
 
     // Only a variable, possibly followed by indexes and fields, can be
-    // assigned to. A write into any other value, such as `f()[0]`, would be
-    // lost with that value.
+    // assigned to, or the place behind the reference that a call returns,
+    // as in `*f(a) = v`. A write into any other value, such as `f()[0]`,
+    // would be lost with that value.
     fn assign(&mut self, target: Expr, op: Option<BinaryOp>) -> Result<Expr, ParseError> {
         let op_pos = self.peek_pos();
         let token = self.advance();
         let (var, deref, path) = match target.kind {
+            ExprKind::Deref(call) if is_call(&call) => {
+                let value = self.expr()?;
+                return Ok(Expr {
+                    pos: call.pos,
+                    kind: ExprKind::AssignThrough {
+                        call,
+                        op: op.map(|op| (op, op_pos)),
+                        value: Box::new(value),
+                    },
+                });
+            }
             ExprKind::Access { target, path } => (*target, false, path),
             ExprKind::Deref(target) => (*target, true, Vec::new()),
             _ => (target, false, Vec::new()),
@@ -2060,6 +2072,13 @@ mod tests {
                 strip_path(path);
                 strip(value);
             }
+            ExprKind::AssignThrough { call, op, value } => {
+                if let Some((_, pos)) = op {
+                    *pos = NO_POS;
+                }
+                strip(call);
+                strip(value);
+            }
         }
     }
 
@@ -3098,6 +3117,36 @@ mod tests {
                 expr: None,
                 type_names: vec![]
             })
+        );
+    }
+
+    // `*` before a call writes through the reference it returns, while a
+    // call followed by an index or a field is still no place.
+    #[test]
+    fn assignment_through_a_call() {
+        assert_eq!(
+            parse_program("*f(a) += 1;"),
+            Ok(Program {
+                stmts: vec![Stmt::Expr(Expr {
+                    kind: ExprKind::AssignThrough {
+                        call: Box::new(call("f", vec![var("a")])),
+                        op: Some((Add, NO_POS)),
+                        value: Box::new(int(1))
+                    },
+                    pos: NO_POS
+                })],
+                expr: None,
+                type_names: vec![]
+            })
+        );
+        assert!(parse_program("*p.x() = 1;").is_ok());
+        assert_eq!(
+            parse_program("*f()[0] = 1;"),
+            Err(at(ParseErrorKind::Unexpected(Token::Eq), 1, 9))
+        );
+        assert_eq!(
+            parse_program("*p.x = 1;"),
+            Err(at(ParseErrorKind::Unexpected(Token::Eq), 1, 6))
         );
     }
 

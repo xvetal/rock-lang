@@ -3,7 +3,7 @@ use std::fmt;
 
 use crate::ast::{
     Access, Arm, BinaryOp, Block, Bound, Expr, ExprKind, FnDecl, Param, Pattern, PatternKind,
-    Program, Stmt, Type, UnaryOp, name_id, qualified_name, written,
+    Program, Stmt, Type, UnaryOp, is_call, name_id, qualified_name, written,
 };
 use crate::coverage::{Case, Cases, Pat, Search, Witness};
 use crate::lexer::Pos;
@@ -113,6 +113,7 @@ pub enum CheckErrorKind {
     BorrowImmutable(String),
     NotARef(Type),
     ChangeBehindRef(String),
+    ChangeBehindReturnedRef,
     UseBorrowed(String),
     AssignBorrowed(String),
     // A reference cannot lead to a variable that ends before the variable
@@ -295,6 +296,12 @@ impl fmt::Display for CheckErrorKind {
             CheckErrorKind::NotARef(ty) => write!(f, "{ty} cannot be dereferenced"),
             CheckErrorKind::ChangeBehindRef(name) => {
                 write!(f, "cannot change a value behind a & reference: {name}")
+            }
+            CheckErrorKind::ChangeBehindReturnedRef => {
+                write!(
+                    f,
+                    "cannot change a value behind a & reference that a call returns"
+                )
             }
             CheckErrorKind::UseBorrowed(name) => {
                 write!(f, "cannot use {name} because it is borrowed as mutable")
@@ -1057,9 +1064,16 @@ struct Frame {
     after: Vec<usize>,
 }
 
-// The variable that a method is called on, with its position and the path
-// to the place in it, as in `a[0].f()`.
-type Receiver<'a> = (&'a str, Pos, &'a [(Pos, Access)]);
+// What a method is called on: a place in a variable, with the position of
+// the variable and the path to the place, as in `a[0].f()`, the place
+// behind a reference that a call returns, which tells whether it is `&mut`,
+// or a value in no variable.
+#[derive(Clone, Copy)]
+enum Receiver<'a> {
+    Place(&'a str, Pos, &'a [(Pos, Access)]),
+    Returned(bool),
+    Value,
+}
 
 // The place `target` names, if it is a variable followed only by fields and
 // indexes.
@@ -1676,22 +1690,44 @@ impl<'a> Checker<'a> {
             ExprKind::Call { args, .. } if self.resolved.ref_calls.contains(&pos) => {
                 Some(self.arg_places(args))
             }
-            ExprKind::Access { target, path } => {
-                let ((method_pos, Access::Method { args, .. }), before) = path.split_last()? else {
-                    return None;
-                };
-                if !self.resolved.ref_calls.contains(method_pos) {
-                    return None;
-                }
-                let mut places = self.arg_places(args);
-                if let Some(mutable) = self.borrowed_receiver(*method_pos)
-                    && let ExprKind::Var(var) = &target.kind
-                {
-                    places.extend(self.loan(var, before, mutable, *method_pos));
-                }
-                Some(places)
-            }
+            ExprKind::Access { target, path } => self.method_places(target, path),
             _ => None,
+        }
+    }
+
+    // `places` for a call of the method that `path` ends with, whose
+    // receiver is `target` followed by the rest of `path`: a place in a
+    // variable, or a reference that a call returns.
+    fn method_places(&self, target: &Expr, path: &[(Pos, Access)]) -> Option<Vec<Loan>> {
+        let ((method_pos, Access::Method { args, .. }), before) = path.split_last()? else {
+            return None;
+        };
+        if !self.resolved.ref_calls.contains(method_pos) {
+            return None;
+        }
+        let mut places = self.arg_places(args);
+        let Some(mutable) = self.borrowed_receiver(*method_pos) else {
+            return Some(places);
+        };
+        let place = before
+            .iter()
+            .all(|(_, step)| matches!(step, Access::Index(_) | Access::Field(_)));
+        match &target.kind {
+            ExprKind::Var(var) if place => {
+                places.extend(self.loan(var, before, mutable, *method_pos))
+            }
+            _ => places.extend(self.returned_places(target, before)?),
+        }
+        Some(places)
+    }
+
+    // The places behind the reference that `target` followed by `path`
+    // gives, if it is a call. Nothing for another value.
+    fn returned_places(&self, target: &Expr, path: &[(Pos, Access)]) -> Option<Vec<Loan>> {
+        match path.last() {
+            None => self.places(target),
+            Some((_, Access::Method { .. })) => self.method_places(target, path),
+            Some(_) => Some(Vec::new()),
         }
     }
 
@@ -2082,12 +2118,10 @@ impl<'a> Checker<'a> {
                     ExprKind::Var(name) => self.variable(name, path, target.pos, None),
                     _ => self.expr_or_ref(target),
                 };
-                let ty = auto_deref(ty);
-                let receiver = match &target.kind {
-                    ExprKind::Var(name) => Some((name.as_str(), target.pos)),
-                    _ => None,
-                };
-                self.access(ty, value_pos(target), path, receiver)
+                // A reference that a call returns can be the receiver of a
+                // method that changes it.
+                let ty = if is_call(target) { ty } else { auto_deref(ty) };
+                self.access(ty, value_pos(target), path, Some(target))
             }
             ExprKind::Block(block) => self.block_for(block, hint),
             ExprKind::If {
@@ -2233,6 +2267,26 @@ impl<'a> Checker<'a> {
             } => {
                 let ty = self.target(name, *deref, path, pos);
                 self.compound(op, ty, pos, value);
+                Type::Unit
+            }
+            // As for a variable, `=` checks the value first and `+=` the
+            // place, in the order they run.
+            ExprKind::AssignThrough { call, op, value } => {
+                let found = op.is_none().then(|| self.expr(value));
+                let ty = match self.expr_or_ref(call) {
+                    Type::Ref {
+                        target,
+                        mutable: true,
+                    } => *target,
+                    Type::Ref { .. } => self.error(CheckErrorKind::ChangeBehindReturnedRef, pos),
+                    ty @ (Type::Error | Type::Never) => ty,
+                    ty => self.error(CheckErrorKind::NotARef(ty), value_pos(call)),
+                };
+                if let Some((op, _)) = op {
+                    self.compound(op, ty, pos, value);
+                } else if let Some(found) = found {
+                    self.expect(&ty, &found, value_pos(value));
+                }
                 Type::Unit
             }
             ExprKind::Break | ExprKind::Continue => {
@@ -2938,25 +2992,35 @@ impl<'a> Checker<'a> {
     }
 
     // `pos` locates the value of type `ty`, so an error can point at the
-    // part of `a[i][j]` that is not an array. `receiver` is the variable that
-    // starts the path, which `push` and `&mut self` methods can change.
+    // part of `a[i][j]` that is not an array. `target` is the expression
+    // that starts the path, if it is the receiver of a method: a variable,
+    // which `push` and `&mut self` methods can change, or a call.
     fn access(
         &mut self,
         mut ty: Type,
         mut pos: Pos,
         path: &[(Pos, Access)],
-        receiver: Option<(&str, Pos)>,
+        target: Option<&Expr>,
     ) -> Type {
+        let receiver = target.and_then(|target| match &target.kind {
+            ExprKind::Var(name) => Some((name.as_str(), target.pos)),
+            _ => None,
+        });
         // Whether the steps so far lead to a place in the variable, which a
         // slice does not.
         let mut place = true;
         for (i, (step_pos, step)) in path.iter().enumerate() {
-            // A method may return a reference, which the next step reads
-            // through.
+            // A call may give a reference, which the next step reads through.
+            let returned = match &ty {
+                Type::Ref { mutable, .. } => Some(*mutable),
+                _ => None,
+            };
             ty = auto_deref(ty);
-            let receiver = receiver
-                .filter(|_| place)
-                .map(|(name, var_pos)| (name, var_pos, &path[..i]));
+            let receiver = match (receiver.filter(|_| place), returned) {
+                (Some((name, var_pos)), _) => Receiver::Place(name, var_pos, &path[..i]),
+                (None, Some(mutable)) => Receiver::Returned(mutable),
+                (None, None) => Receiver::Value,
+            };
             let index = match step {
                 Access::Index(index) => Some((self.expr(index), value_pos(index))),
                 _ => None,
@@ -2976,7 +3040,13 @@ impl<'a> Checker<'a> {
                     self.tuple_field(parts, field, *step_pos)
                 }
                 (ty @ Type::Named(..), Access::Method { name: method, args }) => {
-                    self.method(ty, method, args, receiver, *step_pos)
+                    let held = match (receiver, target) {
+                        (Receiver::Returned(_), Some(target)) => {
+                            self.returned_places(target, &path[..i]).unwrap_or_default()
+                        }
+                        _ => Vec::new(),
+                    };
+                    self.method(ty, method, args, receiver, held, *step_pos)
                 }
                 (
                     ty @ (Type::Str | Type::Array(_) | Type::Char | Type::Int | Type::Range),
@@ -3053,18 +3123,27 @@ impl<'a> Checker<'a> {
     // `a.push(v)` and `c.inc()`, where `inc` takes `&mut self`, borrow `a` and
     // `c` as `&mut a` and `&mut c` would, and `c.get()`, where `get` takes
     // `&self`, as `&c` would. `a.len()` and a method with `self` read it.
-    fn use_receiver(&mut self, receiver: Option<Receiver>, how: Use, pos: Pos) {
-        let Some((name, var_pos, path)) = receiver else {
-            match how {
-                Use::Borrow { mutable: true } => {
-                    self.error(CheckErrorKind::BorrowValue, pos);
-                }
-                Use::Borrow { mutable: false } => {
-                    self.resolved.temporaries.insert(pos);
-                }
-                _ => {}
+    // A reference that a call returns is passed on as it is.
+    fn use_receiver(&mut self, receiver: Receiver, how: Use, pos: Pos) {
+        let (name, var_pos, path) = match receiver {
+            Receiver::Place(name, var_pos, path) => (name, var_pos, path),
+            Receiver::Returned(false) if matches!(how, Use::Borrow { mutable: true }) => {
+                self.error(CheckErrorKind::ChangeBehindReturnedRef, pos);
+                return;
             }
-            return;
+            Receiver::Returned(_) => return,
+            Receiver::Value => {
+                match how {
+                    Use::Borrow { mutable: true } => {
+                        self.error(CheckErrorKind::BorrowValue, pos);
+                    }
+                    Use::Borrow { mutable: false } => {
+                        self.resolved.temporaries.insert(pos);
+                    }
+                    _ => {}
+                }
+                return;
+            }
         };
         if let Use::Borrow { mutable: true } = how {
             self.assign(name, var_pos, CheckErrorKind::BorrowImmutable);
@@ -3146,12 +3225,15 @@ impl<'a> Checker<'a> {
         self.error(kind, pos)
     }
 
+    // `held` are the places behind the reference that a call returns, when
+    // the method is called on it, which the arguments cannot borrow again.
     fn method(
         &mut self,
         ty: Type,
         method: &str,
         args: &[Expr],
-        receiver: Option<Receiver>,
+        receiver: Receiver,
+        held: Vec<Loan>,
         pos: Pos,
     ) -> Type {
         let Type::Named(name, _) = &ty else {
@@ -3182,11 +3264,11 @@ impl<'a> Checker<'a> {
         let Type::Fn { params, ret, .. } = callee.clone() else {
             panic!("a method is a function");
         };
-        let mut loans = Vec::new();
+        let mut loans = held;
         let borrow = match params[0] {
             Type::Ref { mutable, .. } => {
                 self.use_receiver(receiver, Use::Borrow { mutable }, pos);
-                if let Some((name, _, path)) = receiver {
+                if let Receiver::Place(name, _, path) = receiver {
                     loans.extend(self.loan(name, path, mutable, pos));
                 }
                 true
@@ -3223,7 +3305,7 @@ impl<'a> Checker<'a> {
         ty: Type,
         method: &str,
         args: &[Expr],
-        receiver: Option<Receiver>,
+        receiver: Receiver,
         pos: Pos,
     ) -> Type {
         let (resolved, params, ret) = match (&ty, method) {
@@ -3924,6 +4006,39 @@ mod tests {
                 "fn f(a: &mut [int]) -> &mut int { &mut a[0] } let mut a = [1]; print(f(&mut a));"
             ),
             "1:70: a reference can only be passed as an argument, taken with & in a let or returned"
+        );
+        assert_eq!(
+            error("fn f(a: &[int]) -> &int { &a[0] } let a = [1]; *f(&a) = 2;"),
+            "1:49: cannot change a value behind a & reference that a call returns"
+        );
+        assert_eq!(
+            error("fn f(a: &[int]) -> &[int] { a } let a = [1]; f(&a).push(2);"),
+            "1:52: cannot change a value behind a & reference that a call returns"
+        );
+        assert_eq!(
+            error("fn f() -> int { 1 } *f() = 2;"),
+            "1:22: int cannot be dereferenced"
+        );
+        // `b.c()` borrows `b` for the call of `add` on what it returns.
+        assert_eq!(
+            error(
+                "struct C { n: int } impl C { fn add(&mut self, o: &C) { self.n += o.n; } }
+                 struct B { c: C } impl B { fn c(&mut self) -> &mut C { &mut self.c } }
+                 let mut b = B { c: C { n: 1 } }; b.c().add(&b.c);"
+            ),
+            "3:61: cannot borrow b as immutable because it is also borrowed as mutable"
+        );
+        assert_eq!(
+            error(
+                "fn f(a: &mut [int]) -> &mut int { &mut a[0] } let mut a = [1]; *f(&mut a) = true;"
+            ),
+            "1:77: expected int, found bool"
+        );
+        assert_eq!(
+            error(
+                "fn f(a: &mut [int]) -> &mut int { &mut a[0] } let mut a = [1]; let r = f(&mut a); *f(&mut a) = 2; *r = 1;"
+            ),
+            "1:86: cannot borrow a as mutable more than once at a time"
         );
     }
 

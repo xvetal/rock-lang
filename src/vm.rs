@@ -1579,6 +1579,41 @@ mod tests {
         );
     }
 
+    // `*f(a) = v`, `push` and `&mut self` methods change the place behind
+    // the reference that a call returns, also through another such call.
+    #[test]
+    fn changing_through_returned_references() {
+        assert_eq!(
+            output(
+                "struct C { n: int }
+                 impl C { fn inc(&mut self) { self.n += 1; } }
+                 struct B { c: C, xs: [int] }
+                 impl B {
+                     fn c(&mut self) -> &mut C { &mut self.c }
+                     fn xs(&mut self) -> &mut [int] { &mut self.xs }
+                 }
+                 fn first(a: &mut [int]) -> &mut int { &mut a[0] }
+                 fn row(g: &mut [[int]], i: int) -> &mut [int] { &mut g[i] }
+                 let mut a = [1, 2];
+                 *first(&mut a) = 7;
+                 *first(&mut a) += 3;
+                 print(a);
+                 let mut g = [[2, 1], [3]];
+                 row(&mut g, 1).push(5);
+                 row(&mut g, 0).sort();
+                 print(row(&mut g, 1).pop());
+                 print(g);
+                 let mut b = B { c: C { n: 0 }, xs: [3] };
+                 b.c().inc();
+                 b.xs().push(4);
+                 *first(b.xs()) += 100;
+                 print(b.c.n);
+                 print(b.xs);"
+            ),
+            "[10, 2]\nSome(5)\n[[1, 2], [3]]\n1\n[103, 4]\n"
+        );
+    }
+
     #[test]
     fn enums() {
         assert_eq!(

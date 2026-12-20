@@ -300,7 +300,7 @@ impl<'a> Compiler<'a> {
                 // not make one.
                 Stmt::Expr(
                     expr @ Expr {
-                        kind: ExprKind::Assign { .. },
+                        kind: ExprKind::Assign { .. } | ExprKind::AssignThrough { .. },
                         ..
                     },
                 ) => self.assign(expr),
@@ -504,7 +504,7 @@ impl<'a> Compiler<'a> {
             }
             ExprKind::Access { target, path } => self.access(target, path, keep_ref),
             ExprKind::Match { scrutinee, arms } => self.match_expr(scrutinee, arms, pos),
-            ExprKind::Assign { .. } => {
+            ExprKind::Assign { .. } | ExprKind::AssignThrough { .. } => {
                 self.assign(expr);
                 self.chunk.emit(Op::Unit, pos);
             }
@@ -1059,6 +1059,45 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    // Whether the value a method is called on is behind a reference that a
+    // call returns, as in `f(&mut a).push(1)`.
+    fn returned_receiver(&self, target: &Expr, path: &[(Pos, Access)]) -> bool {
+        match path.last() {
+            None => self.ref_call(target),
+            Some((pos, Access::Method { .. })) => self.resolved.ref_calls.contains(pos),
+            Some(_) => false,
+        }
+    }
+
+    fn receiver_ref(&mut self, target: &Expr, path: &[(Pos, Access)]) {
+        if path.is_empty() {
+            self.arg(target);
+        } else {
+            self.access(target, path, true);
+        }
+    }
+
+    // The local and the path to the place that `push` and the like change,
+    // with the indexes on the stack. A reference that a call returns goes
+    // into a local without a name, which leads to its place.
+    fn changed_place(
+        &mut self,
+        target: &Expr,
+        path: &[(Pos, Access)],
+        pos: Pos,
+    ) -> (usize, Vec<Step>) {
+        if self.returned_receiver(target, path) {
+            self.receiver_ref(target, path);
+            self.define_hidden(pos);
+            return (self.locals.len() - 1, Vec::new());
+        }
+        let ExprKind::Var(name) = &target.kind else {
+            panic!("the checker only lets a method change a variable or a returned reference");
+        };
+        let path = self.place_path(path);
+        (self.local(name).expect(RESOLVED), path)
+    }
+
     // `target` and `path` lead to the value the method is called on.
     fn method(&mut self, target: &Expr, path: &[(Pos, Access)], args: &[Expr], pos: Pos) {
         let resolved = self.resolved;
@@ -1071,6 +1110,8 @@ impl<'a> Compiler<'a> {
                 if *borrow && resolved.temporaries.contains(&pos) {
                     self.access(target, path, false);
                     self.borrow_temporary(pos);
+                } else if *borrow && self.returned_receiver(target, path) {
+                    self.receiver_ref(target, path);
                 } else if *borrow {
                     self.borrow_place(target, path, pos);
                 } else {
@@ -1085,25 +1126,17 @@ impl<'a> Compiler<'a> {
                 Op::Call(args.len() + 1)
             }
             Method::Push => {
-                let ExprKind::Var(name) = &target.kind else {
-                    panic!("the checker only lets push change a variable");
-                };
                 let [value] = args else {
                     panic!("the checker gives push one argument");
                 };
-                let path = self.place_path(path);
+                let (slot, path) = self.changed_place(target, path, pos);
                 self.expr(value);
                 self.temps -= indexes(&path);
-                let slot = self.local(name).expect(RESOLVED);
                 Op::Push { slot, path }
             }
             method @ (Method::Pop | Method::Sort | Method::Reverse) => {
-                let ExprKind::Var(name) = &target.kind else {
-                    panic!("the checker only lets {method:?} change a variable");
-                };
-                let path = self.place_path(path);
+                let (slot, path) = self.changed_place(target, path, pos);
                 self.temps -= indexes(&path);
-                let slot = self.local(name).expect(RESOLVED);
                 match method {
                     Method::Pop => Op::ArrayPop {
                         slot,
@@ -1183,6 +1216,9 @@ impl<'a> Compiler<'a> {
     // evaluated once and kept in an unnamed local for both the read and the
     // write. A field needs no local, its place is known here.
     fn assign(&mut self, expr: &Expr) {
+        if let ExprKind::AssignThrough { call, op, value } = &expr.kind {
+            return self.assign_through(call, op.as_ref(), value, expr.pos);
+        }
         let ExprKind::Assign {
             name,
             deref,
@@ -1214,6 +1250,50 @@ impl<'a> Compiler<'a> {
             Op::SetPlace { slot, path }
         };
         self.chunk.emit(op, expr.pos);
+    }
+
+    // `*f(a) = v`, which keeps the reference that the call returns in a
+    // local without a name for `SetPlace` to write through. As in other
+    // assignments, `=` evaluates the value first, and `+=` reads the place
+    // first.
+    fn assign_through(
+        &mut self,
+        call: &Expr,
+        op: Option<&(BinaryOp, Pos)>,
+        value: &Expr,
+        pos: Pos,
+    ) {
+        let outer = self.locals.len();
+        let slot = match op {
+            None => {
+                self.expr(value);
+                self.temps += 1;
+                let slot = self.hold_ref(call);
+                self.temps -= 1;
+                slot
+            }
+            Some((op, op_pos)) => {
+                let slot = self.hold_ref(call);
+                self.chunk.emit(Op::GetLocal(slot), pos);
+                self.chunk.emit(Op::Load, pos);
+                self.temps += 1;
+                self.expr(value);
+                self.temps -= 1;
+                self.chunk.emit(Op::Binary(op.clone()), *op_pos);
+                slot
+            }
+        };
+        let path = Vec::new();
+        self.chunk.emit(Op::SetPlace { slot, path }, pos);
+        self.drop_temporaries(outer, pos);
+    }
+
+    // Puts the reference that `call` returns into a local without a name,
+    // which leads `Op::Ref` and the ops that change a place through it.
+    fn hold_ref(&mut self, call: &Expr) -> usize {
+        self.arg(call);
+        self.define_hidden(call.pos);
+        self.locals.len() - 1
     }
 
     fn compound(

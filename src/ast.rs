@@ -147,6 +147,13 @@ pub enum ExprKind {
         op: Option<(BinaryOp, Pos)>,
         value: Box<Expr>,
     },
+    // `*f(a) = v` or `*p.x() += v`, which writes through the reference that
+    // a call returns. The expression is at the call.
+    AssignThrough {
+        call: Box<Expr>,
+        op: Option<(BinaryOp, Pos)>,
+        value: Box<Expr>,
+    },
     Return(Option<Box<Expr>>),
     Break,
     Continue,
@@ -234,6 +241,9 @@ impl Expr {
                 target == name
                     || path.iter().any(|(_, step)| step.mentions(name))
                     || value.mentions(name)
+            }
+            ExprKind::AssignThrough { call, value, .. } => {
+                call.mentions(name) || value.mentions(name)
             }
         }
     }
@@ -329,6 +339,17 @@ impl Access {
 pub fn has_method(path: &[(Pos, Access)]) -> bool {
     path.iter()
         .any(|(_, step)| matches!(step, Access::Method { .. }))
+}
+
+// A call of a function, as in `f(a)`, or of a method, as in `p.x()`.
+pub fn is_call(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Call { .. } => true,
+        ExprKind::Access { path, .. } => {
+            matches!(path.last(), Some((_, Access::Method { .. })))
+        }
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
