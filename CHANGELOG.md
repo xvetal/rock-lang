@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-20
+
 ### Added
 - Changing the place behind a reference that a call returns: `*first(&mut a) = 1;`, `*p.x() += 1;`, fields and indexes after the call, as in `pick(&mut a, &mut b).x = 1;` and `row(&mut g, 0)[1] += 1;`, and `push`, `pop`, `sort`, `reverse` and methods with `&mut self` on it, as in `row(&mut g, 0).push(1)` and `b.c().inc()`
 - Functions and methods that return references, as in `fn first(a: &mut [int]) -> &mut int { &mut a[0] }` and `fn x(&mut self) -> &mut int { &mut self.x }`: the reference leads where the references passed to the call lead, the receiver of `&self` or `&mut self` included, so `let r = first(&mut a);` borrows `a`, and a function cannot return a reference to its own variable
