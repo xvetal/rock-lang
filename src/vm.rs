@@ -4,8 +4,8 @@ use std::rc::Rc;
 
 use crate::chunk::{Bytecode, Function, Op, Step, indexes};
 use crate::runtime::{
-    MAX_CALL_DEPTH, RuntimeError, RuntimeErrorKind, binary, bounds, find, map, order, range_len,
-    slice, slice_by, unary,
+    MAX_CALL_DEPTH, RuntimeError, RuntimeErrorKind, binary, bounds, find, insert, map, order,
+    range_len, slice, slice_by, unary,
 };
 use crate::value::{Closure, Enum, EnumDef, Key, Place, Struct, Value, inner};
 
@@ -377,9 +377,19 @@ impl<W: Write> Vm<W> {
                     self.stack.push(slice(value, start, end).map_err(at)?);
                 }
                 Op::SetPlace { slot, path } => {
-                    let place = self.resolve(frame.locals + slot, &path);
+                    let mut place = self.resolve(frame.locals + slot, &path);
                     let value = self.pop();
-                    *self.place(&place).map_err(at)? = value;
+                    if let Some(Key::Entry(_)) = place.path.last() {
+                        let Some(Key::Entry(key)) = place.path.pop() else {
+                            unreachable!("matched above");
+                        };
+                        let Value::Map(entries) = self.place(&place).map_err(at)? else {
+                            panic!("the checker only lets maps be indexed by a key");
+                        };
+                        insert(Rc::make_mut(entries), key, value);
+                    } else {
+                        *self.place(&place).map_err(at)? = value;
+                    }
                 }
                 Op::Push { slot, path } => {
                     let value = self.pop();
@@ -406,14 +416,7 @@ impl<W: Write> Vm<W> {
                     let Value::Map(entries) = self.place(&place).map_err(at)? else {
                         panic!("the checker only lets insert change a map");
                     };
-                    let entries = Rc::make_mut(entries);
-                    let old = match find(entries, &key) {
-                        Ok(i) => Some(mem::replace(&mut entries[i].1, value)),
-                        Err(i) => {
-                            entries.insert(i, (key, value));
-                            None
-                        }
-                    };
+                    let old = insert(Rc::make_mut(entries), key, value);
                     self.stack.push(option_value(option, old));
                 }
                 Op::Remove { slot, path, option } => {
@@ -458,7 +461,7 @@ impl<W: Write> Vm<W> {
     }
 
     // The place that `path` leads to from the local in `slot`, taking the
-    // indexes off the stack. A reference on the way, in the local or in a
+    // indexes and keys off the stack. A reference on the way, in the local or in a
     // field, leads to its own place.
     fn resolve(&mut self, slot: usize, path: &[Step]) -> Place {
         let indexes = self.stack.split_off(self.stack.len() - indexes(path));
@@ -472,6 +475,7 @@ impl<W: Write> Vm<W> {
         let mut indexes = indexes.iter();
         place.path.extend(path.iter().map(|step| match step {
             Step::Index => Key::Index(indexes.next().expect("counted above").as_int()),
+            Step::Key => Key::Entry(indexes.next().expect("counted above").clone()),
             Step::Field(field) => Key::Field(*field),
         }));
         self.follow(place)
@@ -503,6 +507,7 @@ impl<W: Write> Vm<W> {
                 (Value::Array(items), Key::Index(index)) => {
                     items.get(usize::try_from(*index).ok()?)?
                 }
+                (Value::Map(entries), Key::Entry(key)) => &entries[find(entries, key).ok()?].1,
                 (Value::Struct(value), Key::Field(field)) => &value.fields[*field],
                 (Value::Tuple(items), Key::Field(field)) => &items[*field],
                 _ => return None,
@@ -511,7 +516,7 @@ impl<W: Write> Vm<W> {
         Some(value)
     }
 
-    // Copies every array and struct on the way that another value still
+    // Copies every array, map and struct on the way that another value still
     // shares, so a change through the result is not seen through that value.
     // Each index is checked again, though no call can pass a `&mut` to an
     // array together with a reference into it.
@@ -519,6 +524,14 @@ impl<W: Write> Vm<W> {
         let mut value = &mut self.locals[place.slot];
         for key in &place.path {
             value = match *key {
+                Key::Entry(ref key) => {
+                    let Value::Map(entries) = value else {
+                        panic!("the checker only lets maps be indexed by a key");
+                    };
+                    let i = find(entries, key)
+                        .map_err(|_| RuntimeErrorKind::KeyNotFound(inner(key)))?;
+                    &mut Rc::make_mut(entries)[i].1
+                }
                 Key::Index(index) => {
                     let Value::Array(items) = value else {
                         panic!("the checker only lets arrays be indexed");
@@ -1071,6 +1084,45 @@ mod tests {
             output(input),
             "(true, false)\n(Some(1), None)\n(None, Some(1))\n([\"a\", \"b\"], [3, 2])\n\
              (Some(3), None, [\"b\": 2])\n"
+        );
+    }
+
+    #[test]
+    fn map_places() {
+        let input = r#"
+            let mut count: Map<str, int> = [:];
+            for w in "a b a".split(" ") {
+                if count.contains(w) { count[w] += 1; } else { count[w] = 1; }
+            }
+            print(count);
+        "#;
+        assert_eq!(output(input), "[\"a\": 2, \"b\": 1]\n");
+        let input = "let mut m = [1: [2]]; m[1].push(3); m[0] = []; \
+            let r = &mut m[1]; r.push(4); print(m);";
+        assert_eq!(output(input), "[0: [], 1: [2, 3, 4]]\n");
+        let input = "let mut m = [\"k\": [1: (2, 3)]]; m[\"k\"][1].0 = 5; m[\"k\"][4] = (0, 0); \
+            print(m);";
+        assert_eq!(output(input), "[\"k\": [1: (5, 3), 4: (0, 0)]]\n");
+        let input = "fn g(r: &mut Map<str, int>) { r[\"x\"] = 1; r[\"x\"] += 1; } \
+            let mut m: Map<str, int> = [:]; g(&mut m); print(m);";
+        assert_eq!(output(input), "[\"x\": 2]\n");
+        let input = "let mut a = [[1: 2]]; let n = a; a[0][1] = 0; print((a, n));";
+        assert_eq!(output(input), "([[1: 0]], [[1: 2]])\n");
+    }
+
+    #[test]
+    fn map_places_need_the_key() {
+        assert_eq!(
+            error("let mut m = [1: 2]; m[5] += 3;"),
+            "1:22: key not found: 5"
+        );
+        assert_eq!(
+            error("let mut m = [1: [2]]; m[2].push(4);"),
+            "1:28: key not found: 2"
+        );
+        assert_eq!(
+            error("let mut m = [1: 2]; let r = &mut m[7]; *r = 1;"),
+            "1:29: key not found: 7"
         );
     }
 

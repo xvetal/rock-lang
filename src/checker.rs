@@ -51,7 +51,6 @@ pub enum CheckErrorKind {
     NotIndexable(Type),
     NotSliceable(Type),
     AssignToSlice,
-    ChangeByKey,
     NotIterable(Type),
     UnknownType(String),
     TypeArgumentCount {
@@ -219,7 +218,6 @@ impl fmt::Display for CheckErrorKind {
             CheckErrorKind::NotIndexable(ty) => write!(f, "cannot index a value of type {ty}"),
             CheckErrorKind::NotSliceable(ty) => write!(f, "cannot slice a value of type {ty}"),
             CheckErrorKind::AssignToSlice => write!(f, "cannot assign to a slice"),
-            CheckErrorKind::ChangeByKey => write!(f, "cannot change a map value by its key"),
             CheckErrorKind::NotIterable(ty) => {
                 write!(f, "cannot iterate over a value of type {ty}")
             }
@@ -622,7 +620,8 @@ pub struct Resolved {
     pub loops: HashMap<Pos, Iteration>,
     // The indexes by a range, as in `a[r]`, which take a slice.
     pub slices: HashSet<Pos>,
-    // The indexes of a map by a key, as in `m[k]`, which only read.
+    // The indexes of a map by a key, as in `m[k]`, which lead to a place
+    // by the key rather than by a position.
     pub keys: HashSet<Pos>,
     // The `&` and the methods with `&self` that borrow a value that is not
     // in a variable, as in `&f()` and `f().get()`, which the borrow keeps
@@ -2571,7 +2570,9 @@ impl<'a> Checker<'a> {
                 let loans = self.loans_of(call).unwrap_or_default();
                 self.held.extend(loans);
                 let ty = self.access(ty, value_pos(call), path, None);
-                self.not_slice_or_key(path);
+                if let Some(bracket) = self.slice_in(path) {
+                    self.error(CheckErrorKind::AssignToSlice, bracket);
+                }
                 if let Some((op, _)) = op {
                     self.compound(op, ty, pos, value);
                 } else if let Some(found) = found {
@@ -3492,23 +3493,6 @@ impl<'a> Checker<'a> {
     // A reference that a call returns is passed on as it is.
     fn use_receiver(&mut self, receiver: Receiver, how: Use, pos: Pos) {
         let changes = matches!(how, Use::Write | Use::Borrow { mutable: true });
-        // `m[k].get()` borrows a copy of the value, as `f().get()` does.
-        if let Receiver::Place(name, var_pos, path) | Receiver::Behind(name, var_pos, path, _) =
-            receiver
-            && let Some(bracket) = self.key_in(path)
-        {
-            if changes {
-                self.error(CheckErrorKind::ChangeByKey, bracket);
-            } else if let Use::Borrow { .. } = how {
-                self.resolved.temporaries.insert(pos);
-            }
-            self.use_place(name, path, Use::Read, var_pos);
-            if let Some(local) = self.local(name) {
-                local.used = true;
-                local.assigned |= changes;
-            }
-            return;
-        }
         let (name, var_pos, path) = match receiver {
             Receiver::Place(name, var_pos, path) => (name, var_pos, path),
             Receiver::Behind(name, _, path, false) if changes => {
@@ -3970,24 +3954,6 @@ impl<'a> Checker<'a> {
         slice.map(|(pos, _)| *pos)
     }
 
-    // Where `path`, already checked, indexes a map, if it does.
-    fn key_in(&self, path: &[(Pos, Access)]) -> Option<Pos> {
-        let key = path
-            .iter()
-            .find(|(pos, _)| self.resolved.keys.contains(pos));
-        key.map(|(pos, _)| *pos)
-    }
-
-    // A slice is a new value, so a change to it would be lost. A map value
-    // is only read by its key.
-    fn not_slice_or_key(&mut self, path: &[(Pos, Access)]) {
-        if let Some(bracket) = self.slice_in(path) {
-            self.error(CheckErrorKind::AssignToSlice, bracket);
-        } else if let Some(bracket) = self.key_in(path) {
-            self.error(CheckErrorKind::ChangeByKey, bracket);
-        }
-    }
-
     // `name = v`, `*name = v` or `name.x = v`. A variable that holds a
     // reference is given another one by `reassign`.
     fn target(&mut self, name: &str, deref: bool, path: &[(Pos, Access)], pos: Pos) -> Type {
@@ -4000,7 +3966,10 @@ impl<'a> Checker<'a> {
         }
         self.use_place(name, path, Use::Write, pos);
         let ty = self.place(name, deref, path, pos, CheckErrorKind::AssignToImmutable);
-        self.not_slice_or_key(path);
+        // A slice is a new value, so a change to it would be lost.
+        if let Some(bracket) = self.slice_in(path) {
+            self.error(CheckErrorKind::AssignToSlice, bracket);
+        }
         ty
     }
 
@@ -4087,11 +4056,6 @@ impl<'a> Checker<'a> {
                 if self.slice_in(path).is_some() {
                     if mutable {
                         return self.error(CheckErrorKind::BorrowValue, value_pos(target));
-                    }
-                    self.resolved.temporaries.insert(pos);
-                } else if let Some(bracket) = self.key_in(path) {
-                    if mutable {
-                        return self.error(CheckErrorKind::ChangeByKey, bracket);
                     }
                     self.resolved.temporaries.insert(pos);
                 }
@@ -5404,20 +5368,24 @@ mod tests {
     #[test]
     fn change_by_key_errors() {
         assert_eq!(
-            error("let mut m = [\"a\": 1]; m[\"a\"] = 2;"),
-            "1:24: cannot change a map value by its key"
+            error("let m = [1: 2]; m[1] = 3;"),
+            "1:17: cannot assign to immutable variable: m"
         );
         assert_eq!(
-            error("let mut m = [\"a\": 1]; m[\"a\"] += 2;"),
-            "1:24: cannot change a map value by its key"
+            error("let m = [1: [2]]; m[1].push(3);"),
+            "1:19: cannot borrow immutable variable as mutable: m"
         );
         assert_eq!(
-            error("let mut m = [\"a\": [1]]; m[\"a\"].push(2);"),
-            "1:26: cannot change a map value by its key"
+            error("let mut m = [1: 2]; m[1] = true;"),
+            "1:28: expected int, found bool"
         );
         assert_eq!(
-            error("let mut m = [\"a\": 1]; let r = &mut m[\"a\"];"),
-            "1:37: cannot change a map value by its key"
+            error("let mut m = [1: 2]; let r = &m[1]; m.insert(1, 5); *r"),
+            "1:36: cannot borrow m as mutable because it is also borrowed as immutable"
+        );
+        assert_eq!(
+            error("let mut m = [1: 2]; let r = &mut m[1]; m[2] = 5; *r = 1;"),
+            "1:40: cannot assign to m because it is borrowed"
         );
     }
 

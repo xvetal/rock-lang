@@ -106,6 +106,8 @@ pub enum Op {
         start: bool,
         end: bool,
     },
+    // A key of a map that the path ends with is put in if it is missing,
+    // while any other step needs its place to be there.
     SetPlace {
         slot: usize,
         path: Vec<Step>,
@@ -158,11 +160,16 @@ pub enum Op {
 pub enum Step {
     // Takes the next index from the stack.
     Index,
+    // Takes the next key of a map from the stack, as `Index` does.
+    Key,
     Field(usize),
 }
 
+// The indexes and keys that `path` takes from the stack.
 pub fn indexes(path: &[Step]) -> usize {
-    path.iter().filter(|step| **step == Step::Index).count()
+    (path.iter())
+        .filter(|step| matches!(step, Step::Index | Step::Key))
+        .count()
 }
 
 #[derive(Debug, Default, PartialEq)]

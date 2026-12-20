@@ -47,6 +47,8 @@ pub struct Place {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Key {
     Index(i64),
+    // A key of a map, which leads to its value wherever the entry is.
+    Entry(Value),
     Field(usize),
 }
 

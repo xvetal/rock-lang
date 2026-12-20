@@ -3,7 +3,7 @@
 ## [Unreleased]
 
 ### Added
-- Maps such as `["a": 1, "b": 2]` of type `Map<str, int>`, with `[:]` for an empty one: the keys are kept in order, so `for (k, v) in m` and `print` go from the least key up; `m[k]` reads a value and stops the program with `key not found` if the key is missing, and the methods `get`, `insert`, `remove`, `contains`, `len`, `keys` and `values` read and change the map; keys are values that `<` orders, maps compare with `==`, and copies are independent, as with arrays
+- Maps such as `["a": 1, "b": 2]` of type `Map<str, int>`, with `[:]` for an empty one: the keys are kept in order, so `for (k, v) in m` and `print` go from the least key up; `m[k]` reads a value and stops the program with `key not found` if the key is missing, `m[k] = v` adds a key or gives it another value, and `m[k] += 1`, `m[k].push(x)` and `&mut m[k]` change the value of a key that is there, and the methods `get`, `insert`, `remove`, `contains`, `len`, `keys` and `values` read and change the map; keys are values that `<` orders, maps compare with `==`, and copies are independent, as with arrays
 
 ## [0.27.0] - 2026-12-20
 

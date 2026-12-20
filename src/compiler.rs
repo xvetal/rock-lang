@@ -1257,13 +1257,21 @@ impl<'a> Compiler<'a> {
                 Access::Index(index) => {
                     self.expr(index);
                     self.temps += 1;
-                    Step::Index
+                    self.index_step(*pos)
                 }
                 Access::Field(_) => Step::Field(self.field(*pos)),
                 Access::Slice { .. } | Access::Method { .. } => panic!("{NOT_A_PLACE}"),
             });
         }
         steps
+    }
+
+    fn index_step(&self, pos: Pos) -> Step {
+        if self.resolved.keys.contains(&pos) {
+            Step::Key
+        } else {
+            Step::Index
+        }
     }
 
     // The place is read before the value is evaluated. Each index is
@@ -1371,7 +1379,7 @@ impl<'a> Compiler<'a> {
                     self.expr(index);
                     self.chunk.emit(Op::DefineLocal, *step_pos);
                     self.locals.push(String::new());
-                    Step::Index
+                    self.index_step(*step_pos)
                 }
                 Access::Field(_) => Step::Field(self.field(*step_pos)),
                 Access::Slice { .. } | Access::Method { .. } => panic!("{NOT_A_PLACE}"),
@@ -1386,7 +1394,7 @@ impl<'a> Compiler<'a> {
         let mut next = first;
         for ((step_pos, _), step) in path.iter().zip(&steps) {
             match step {
-                Step::Index => {
+                Step::Index | Step::Key => {
                     self.chunk.emit(Op::GetLocal(next), *step_pos);
                     self.chunk.emit(Op::Index, *step_pos);
                     next += 1;
@@ -2060,6 +2068,30 @@ mod tests {
                 Op::SetPlace {
                     slot: 0,
                     path: vec![Step::Index, Step::Index]
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn key_assignment() {
+        assert_eq!(
+            code("let mut m = [[1]: [1: 2]]; m[[1]][3] = 4;"),
+            [
+                Op::Int(1),
+                Op::Array(1),
+                Op::Int(1),
+                Op::Int(2),
+                Op::Map(1),
+                Op::Map(1),
+                Op::DefineLocal,
+                Op::Int(4),
+                Op::Int(1),
+                Op::Array(1),
+                Op::Int(3),
+                Op::SetPlace {
+                    slot: 0,
+                    path: vec![Step::Key, Step::Key]
                 }
             ]
         );
