@@ -4,10 +4,10 @@ use std::rc::Rc;
 
 use crate::chunk::{Bytecode, Function, Op, Step, indexes};
 use crate::runtime::{
-    MAX_CALL_DEPTH, RuntimeError, RuntimeErrorKind, binary, bounds, order, range_len, slice,
-    slice_by, unary,
+    MAX_CALL_DEPTH, RuntimeError, RuntimeErrorKind, binary, bounds, find, map, order, range_len,
+    slice, slice_by, unary,
 };
-use crate::value::{Closure, Enum, EnumDef, Key, Place, Struct, Value};
+use crate::value::{Closure, Enum, EnumDef, Key, Place, Struct, Value, inner};
 
 pub struct Vm<W: Write> {
     out: W,
@@ -161,6 +161,7 @@ impl<W: Write> Vm<W> {
                     let len = match self.pop() {
                         Value::Str(s) => s.len() as i64,
                         Value::Array(items) => items.len() as i64,
+                        Value::Map(entries) => entries.len() as i64,
                         Value::Range {
                             start,
                             end,
@@ -221,6 +222,7 @@ impl<W: Write> Vm<W> {
                     let found = match (self.pop(), self.pop()) {
                         (Value::Str(part), Value::Str(s)) => s.contains(&*part),
                         (value, Value::Array(items)) => items.contains(&value),
+                        (key, Value::Map(entries)) => find(&entries, &key).is_ok(),
                         (Value::Int(n), range) => {
                             let (start, end, inclusive) = range.as_range();
                             let below = if inclusive { n <= end } else { n < end };
@@ -267,6 +269,29 @@ impl<W: Write> Vm<W> {
                     let items = self.stack.split_off(self.stack.len() - count);
                     self.stack.push(Value::Array(Rc::new(items)));
                 }
+                Op::Map(count) => {
+                    let values = self.stack.split_off(self.stack.len() - 2 * count);
+                    self.stack.push(map(values));
+                }
+                Op::MapGet(option) => {
+                    let key = self.pop();
+                    let Value::Map(entries) = self.pop() else {
+                        panic!("the checker only lets get take a map");
+                    };
+                    let value = find(&entries, &key).ok().map(|i| entries[i].1.clone());
+                    self.stack.push(option_value(option, value));
+                }
+                Op::Keys | Op::Values | Op::Entries => {
+                    let Value::Map(entries) = self.pop() else {
+                        panic!("the checker only lets {op:?} take a map");
+                    };
+                    let items = entries.iter().map(|(key, value)| match op {
+                        Op::Keys => key.clone(),
+                        Op::Values => value.clone(),
+                        _ => Value::Tuple(Rc::new(vec![key.clone(), value.clone()])),
+                    });
+                    self.stack.push(Value::Array(Rc::new(items.collect())));
+                }
                 Op::Tuple(count) => {
                     let items = self.stack.split_off(self.stack.len() - count);
                     self.stack.push(Value::Tuple(Rc::new(items)));
@@ -301,20 +326,26 @@ impl<W: Write> Vm<W> {
                     self.stack.push(Value::Enum(Rc::new(value)));
                 }
                 Op::Index => {
-                    let index = self.pop().as_int();
-                    let Value::Array(items) = self.pop() else {
-                        panic!("the checker only lets arrays be indexed");
+                    let index = self.pop();
+                    let item = match self.pop() {
+                        Value::Map(entries) => {
+                            let i = find(&entries, &index)
+                                .map_err(|_| at(RuntimeErrorKind::KeyNotFound(inner(&index))))?;
+                            entries[i].1.clone()
+                        }
+                        Value::Array(items) => {
+                            let index = index.as_int();
+                            let item = usize::try_from(index).ok().and_then(|i| items.get(i));
+                            item.cloned().ok_or_else(|| {
+                                at(RuntimeErrorKind::IndexOutOfBounds {
+                                    index,
+                                    len: items.len(),
+                                })
+                            })?
+                        }
+                        _ => panic!("the checker only lets arrays and maps be indexed"),
                     };
-                    let item = usize::try_from(index)
-                        .ok()
-                        .and_then(|i| items.get(i))
-                        .ok_or_else(|| {
-                            at(RuntimeErrorKind::IndexOutOfBounds {
-                                index,
-                                len: items.len(),
-                            })
-                        })?;
-                    self.stack.push(item.clone());
+                    self.stack.push(item);
                 }
                 Op::SliceBy => {
                     let (start, end, inclusive) = self.pop().as_range();
@@ -367,6 +398,33 @@ impl<W: Write> Vm<W> {
                     };
                     let item = Rc::make_mut(items).pop();
                     self.stack.push(option_value(option, item));
+                }
+                Op::Insert { slot, path, option } => {
+                    let value = self.pop();
+                    let key = self.pop();
+                    let place = self.resolve(frame.locals + slot, &path);
+                    let Value::Map(entries) = self.place(&place).map_err(at)? else {
+                        panic!("the checker only lets insert change a map");
+                    };
+                    let entries = Rc::make_mut(entries);
+                    let old = match find(entries, &key) {
+                        Ok(i) => Some(mem::replace(&mut entries[i].1, value)),
+                        Err(i) => {
+                            entries.insert(i, (key, value));
+                            None
+                        }
+                    };
+                    self.stack.push(option_value(option, old));
+                }
+                Op::Remove { slot, path, option } => {
+                    let key = self.pop();
+                    let place = self.resolve(frame.locals + slot, &path);
+                    let Value::Map(entries) = self.place(&place).map_err(at)? else {
+                        panic!("the checker only lets remove change a map");
+                    };
+                    let old = find(entries, &key).ok();
+                    let old = old.map(|i| Rc::make_mut(entries).remove(i).1);
+                    self.stack.push(option_value(option, old));
                 }
                 Op::Sort { slot, ref path } | Op::Reverse { slot, ref path } => {
                     let sort = matches!(op, Op::Sort { .. });
@@ -976,6 +1034,55 @@ mod tests {
             output(r#"print([1, 2]); print([["a, b"], ["c"]]); print([[true]]);"#),
             "[1, 2]\n[[\"a, b\"], [\"c\"]]\n[[true]]\n"
         );
+    }
+
+    #[test]
+    fn maps() {
+        assert_eq!(
+            output(r#"print(['b': 2, 'a': 1, 'b': 3]); print(["k": ["x"]]); print([1: 2][1]);"#),
+            "['a': 1, 'b': 3]\n[\"k\": [\"x\"]]\n2\n"
+        );
+        let empty = "let m: Map<int, int> = [:]; print(m); print(m.len()); print([m]);";
+        assert_eq!(output(empty), "[:]\n0\n[[:]]\n");
+        assert_eq!(vm("[1: 2] == [1: 2]"), Ok(Value::Bool(true)));
+        assert_eq!(vm("[1: 2] != [1: 3]"), Ok(Value::Bool(true)));
+        assert_eq!(vm("[2: 0, 1: 0] == [1: 0, 2: 0]"), Ok(Value::Bool(true)));
+        assert_eq!(
+            output("for (k, v) in [3: \"c\", 1: \"a\", 2: \"b\"] { print((k, v)); }"),
+            "(1, \"a\")\n(2, \"b\")\n(3, \"c\")\n"
+        );
+        assert_eq!(
+            error(r#"let m = ["a": 1]; print(m["b"]);"#),
+            "1:26: key not found: \"b\""
+        );
+    }
+
+    #[test]
+    fn map_methods() {
+        let input = r#"
+            let mut m = ["a": 1];
+            print((m.contains("a"), m.contains("b")));
+            print((m.get("a"), m.get("b")));
+            print((m.insert("b", 2), m.insert("a", 3)));
+            print((m.keys(), m.values()));
+            print((m.remove("a"), m.remove("a"), m));
+        "#;
+        assert_eq!(
+            output(input),
+            "(true, false)\n(Some(1), None)\n(None, Some(1))\n([\"a\", \"b\"], [3, 2])\n\
+             (Some(3), None, [\"b\": 2])\n"
+        );
+    }
+
+    #[test]
+    fn maps_are_copied() {
+        let input = "let mut m = [1: 1]; let n = m; m.insert(2, 2); \
+            fn f(mut m: Map<int, int>) -> int { m.remove(1); m.len() } \
+            print((f(m), m.len(), n));";
+        assert_eq!(output(input), "(1, 2, [1: 1])\n");
+        let input = "fn add(m: &mut Map<int, int>) { m.insert(5, 5); } \
+            let mut a = [[1: 1]]; add(&mut a[0]); a[0].insert(6, 6); print(a);";
+        assert_eq!(output(input), "[[1: 1, 5: 5, 6: 6]]\n");
     }
 
     #[test]

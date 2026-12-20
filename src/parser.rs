@@ -2,7 +2,7 @@ use std::{fmt, mem};
 
 use crate::ast::{
     Access, Arm, BinaryOp, Block, Bound, EnumDecl, Expr, ExprKind, Field, FnDecl, ImplDecl,
-    LogicalOp, Param, Pattern, PatternKind, Program, Stmt, StructDecl, Type, UnaryOp, Variant,
+    LogicalOp, MAP, Param, Pattern, PatternKind, Program, Stmt, StructDecl, Type, UnaryOp, Variant,
     has_method, is_call, qualified_name,
 };
 use crate::lexer::{Located, Pos, Token};
@@ -788,6 +788,7 @@ impl Parser {
                 "str" => Ok(Type::Str),
                 "char" => Ok(Type::Char),
                 "Range" => Ok(Type::Range),
+                MAP => self.map_type(name, pos),
                 _ => match self.type_params.iter().find(|(n, _)| *n == name) {
                     Some(&(_, bound)) => Ok(Type::Param { name, bound }),
                     None => self.named_type(name, pos),
@@ -810,6 +811,19 @@ impl Parser {
                 found: other,
             }
             .at(pos)),
+        }
+    }
+
+    // `Map<K, V>`. With another number of type arguments it is left to the
+    // checker, which reports it as it does for a declared type.
+    fn map_type(&mut self, name: String, pos: Pos) -> Result<Type, ParseError> {
+        match self.named_type(name, pos)? {
+            Type::Named(_, args) if args.len() == 2 => {
+                self.type_names.pop();
+                let [key, value] = args.try_into().expect("two type arguments");
+                Ok(Type::Map(Box::new(key), Box::new(value)))
+            }
+            ty => Ok(ty),
         }
     }
 
@@ -1211,11 +1225,7 @@ impl Parser {
             }
             Token::Ident(name) => self.named(name, pos),
             Token::LBrace => Ok(ExprKind::Block(self.block()?).at(pos)),
-            Token::LBracket => {
-                let items =
-                    self.with_struct_literals(true, |p| p.list(Token::RBracket, Self::expr))?;
-                Ok(ExprKind::Array(items).at(pos))
-            }
+            Token::LBracket => self.with_struct_literals(true, |p| p.array_or_map(pos)),
             Token::If => self.if_expr(pos),
             Token::While => self.while_expr(pos),
             Token::For => self.for_expr(pos),
@@ -1738,6 +1748,35 @@ impl Parser {
         Ok(ExprKind::Return(value).at(pos))
     }
 
+    // `[1, 2]`, or `["a": 1, "b": 2]` and `[:]` for a map. The first item
+    // tells which, and the others follow it.
+    fn array_or_map(&mut self, pos: Pos) -> Result<Expr, ParseError> {
+        if self.peek() == &Token::Colon {
+            self.advance();
+            self.expect(Token::RBracket, "']'")?;
+            return Ok(ExprKind::Map(Vec::new()).at(pos));
+        }
+        let mut map = None;
+        let items = self.list(Token::RBracket, |p| {
+            let key = p.expr()?;
+            let is_map = *map.get_or_insert(p.peek() == &Token::Colon);
+            if !is_map {
+                return Ok((key, None));
+            }
+            p.expect(Token::Colon, "':'")?;
+            Ok((key, Some(p.expr()?)))
+        })?;
+        let kind = if map == Some(true) {
+            let entries = items
+                .into_iter()
+                .map(|(key, value)| (key, value.expect("a map entry has a value")));
+            ExprKind::Map(entries.collect())
+        } else {
+            ExprKind::Array(items.into_iter().map(|(item, _)| item).collect())
+        };
+        Ok(kind.at(pos))
+    }
+
     // Parses items separated by commas up to `close`, the opening bracket
     // already consumed. A comma may follow the last item.
     fn list<T>(
@@ -2027,6 +2066,12 @@ mod tests {
                 args.iter_mut().for_each(strip)
             }
             ExprKind::Array(args) | ExprKind::Tuple(args) => args.iter_mut().for_each(strip),
+            ExprKind::Map(entries) => {
+                for (key, value) in entries {
+                    strip(key);
+                    strip(value);
+                }
+            }
             ExprKind::Struct { fields, base, .. } => {
                 for (_, pos, value) in fields {
                     *pos = NO_POS;
@@ -2636,6 +2681,31 @@ mod tests {
                 bin(Add, var("x"), int(1)),
                 array(vec![int(2)])
             ]))
+        );
+    }
+
+    #[test]
+    fn map_literals() {
+        assert_eq!(parse("[:]"), Ok(ExprKind::Map(vec![]).at(NO_POS)));
+        assert_eq!(
+            parse("[1: x + 1, 2: [3],]"),
+            Ok(ExprKind::Map(vec![
+                (int(1), bin(Add, var("x"), int(1))),
+                (int(2), array(vec![int(3)])),
+            ])
+            .at(NO_POS))
+        );
+        assert_eq!(
+            parse("[1: 2, 3]"),
+            Err(at(expected("':'", Token::RBracket), 1, 9))
+        );
+        assert_eq!(
+            parse("[1, 2: 3]"),
+            Err(at(expected("',' or ']'", Token::Colon), 1, 6))
+        );
+        assert_eq!(
+            parse("[: 1]"),
+            Err(at(expected("']'", Token::Int(1)), 1, 4))
         );
     }
 
@@ -3806,6 +3876,13 @@ mod tests {
         assert_eq!(
             parse_type("[[int]]"),
             Ok(Type::Array(Box::new(Type::Array(Box::new(Type::Int)))))
+        );
+        assert_eq!(
+            parse_type("Map<str, [int]>"),
+            Ok(Type::Map(
+                Box::new(Type::Str),
+                Box::new(Type::Array(Box::new(Type::Int)))
+            ))
         );
         assert_eq!(
             parse_type("fn(int, bool) -> int"),

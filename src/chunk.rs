@@ -54,6 +54,16 @@ pub enum Op {
     // between separators.
     Split,
     Array(usize),
+    // Takes this many keys, each followed by its value.
+    Map(usize),
+    // Takes a map and a key and gives `Some` of its value, or `None`, as
+    // `ToChar` does.
+    MapGet(Rc<EnumDef>),
+    // Replace a map with the array of its keys, of its values, or of its
+    // entries as tuples, ordered by key.
+    Keys,
+    Values,
+    Entries,
     Tuple(usize),
     // Takes the start and the end of a range; the flag tells whether the
     // end is in it.
@@ -62,8 +72,8 @@ pub enum Op {
     // the first is on top. An empty range gives a first int greater than
     // the last.
     Bounds,
-    // Takes a range and an int, an array and a value, or two strings, and
-    // tells whether the first holds the second.
+    // Takes a range and an int, an array and a value, a map and a key, or
+    // two strings, and tells whether the first holds the second.
     Contains,
     // Takes an array of strings and a separator and gives the strings with
     // the separator between them.
@@ -83,6 +93,7 @@ pub enum Op {
         variant: usize,
         fields: Vec<usize>,
     },
+    // Takes an array and an index, or a map and a key.
     Index,
     // Takes a string or an array and a range of indexes, and gives the slice.
     SliceBy,
@@ -107,6 +118,20 @@ pub enum Op {
     // `Some` of it, or `None` if the array is empty. They are the first and
     // the second variant of `option`.
     ArrayPop {
+        slot: usize,
+        path: Vec<Step>,
+        option: Rc<EnumDef>,
+    },
+    // Takes a key and a value, puts them in the map in the place, and gives
+    // `Some` of the value the key had before, or `None`, as `ArrayPop` does.
+    Insert {
+        slot: usize,
+        path: Vec<Step>,
+        option: Rc<EnumDef>,
+    },
+    // Takes a key out of the map in the place and gives its value as
+    // `Insert` does.
+    Remove {
         slot: usize,
         path: Vec<Step>,
         option: Rc<EnumDef>,

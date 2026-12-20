@@ -17,6 +17,9 @@ pub enum Value {
         inclusive: bool,
     },
     Array(Rc<Vec<Value>>),
+    // The entries ordered by key, with no key twice, so that equal maps
+    // have equal vectors.
+    Map(Rc<Vec<(Value, Value)>>),
     Tuple(Rc<Vec<Value>>),
     Struct(Rc<Struct>),
     Enum(Rc<Enum>),
@@ -102,6 +105,19 @@ impl fmt::Display for Value {
                 }
                 write!(f, "]")
             }
+            Value::Map(entries) if entries.is_empty() => write!(f, "[:]"),
+            Value::Map(entries) => {
+                write!(f, "[")?;
+                for (i, (key, value)) in entries.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write_inner(f, key)?;
+                    write!(f, ": ")?;
+                    write_inner(f, value)?;
+                }
+                write!(f, "]")
+            }
             Value::Tuple(items) => {
                 write!(f, "(")?;
                 for (i, item) in items.iter().enumerate() {
@@ -175,6 +191,17 @@ fn write_inner(f: &mut fmt::Formatter, value: &Value) -> fmt::Result {
         Value::Char(c) => write!(f, "{c:?}"),
         _ => write!(f, "{value}"),
     }
+}
+
+// `value` as it is written inside an array.
+pub fn inner(value: &Value) -> String {
+    struct Inner<'a>(&'a Value);
+    impl fmt::Display for Inner<'_> {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            write_inner(f, self.0)
+        }
+    }
+    Inner(value).to_string()
 }
 
 // The checker guarantees the operand types, so a mismatch here is a bug.

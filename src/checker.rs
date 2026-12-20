@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::ast::{
-    Access, Arm, BinaryOp, Block, Bound, Expr, ExprKind, FnDecl, Param, Pattern, PatternKind,
+    Access, Arm, BinaryOp, Block, Bound, Expr, ExprKind, FnDecl, MAP, Param, Pattern, PatternKind,
     Program, Stmt, Type, UnaryOp, is_call, name_id, qualified_name, written,
 };
 use crate::coverage::{Case, Cases, Pat, Search, Witness};
@@ -51,6 +51,7 @@ pub enum CheckErrorKind {
     NotIndexable(Type),
     NotSliceable(Type),
     AssignToSlice,
+    ChangeByKey,
     NotIterable(Type),
     UnknownType(String),
     TypeArgumentCount {
@@ -218,6 +219,7 @@ impl fmt::Display for CheckErrorKind {
             CheckErrorKind::NotIndexable(ty) => write!(f, "cannot index a value of type {ty}"),
             CheckErrorKind::NotSliceable(ty) => write!(f, "cannot slice a value of type {ty}"),
             CheckErrorKind::AssignToSlice => write!(f, "cannot assign to a slice"),
+            CheckErrorKind::ChangeByKey => write!(f, "cannot change a map value by its key"),
             CheckErrorKind::NotIterable(ty) => {
                 write!(f, "cannot iterate over a value of type {ty}")
             }
@@ -620,6 +622,8 @@ pub struct Resolved {
     pub loops: HashMap<Pos, Iteration>,
     // The indexes by a range, as in `a[r]`, which take a slice.
     pub slices: HashSet<Pos>,
+    // The indexes of a map by a key, as in `m[k]`, which only read.
+    pub keys: HashSet<Pos>,
     // The `&` and the methods with `&self` that borrow a value that is not
     // in a variable, as in `&f()` and `f().get()`, which the borrow keeps
     // in a local without a name.
@@ -643,6 +647,8 @@ pub enum Iteration {
     // The characters of a string.
     Str,
     Range,
+    // The keys of a map with their values, as pairs.
+    Map,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -667,6 +673,11 @@ pub enum Method {
     Sort,
     Reverse,
     Join,
+    Get,
+    Insert,
+    Remove,
+    Keys,
+    Values,
 }
 
 #[derive(Debug)]
@@ -801,7 +812,7 @@ fn declare_types(program: &Program, env: &Env) -> (Vec<TypeInfo>, Vec<CheckError
             _ => continue,
         };
         let name = name.clone();
-        if ["int", "bool", "str", "char", "Range"].contains(&name.as_str()) {
+        if ["int", "bool", "str", "char", "Range", MAP].contains(&name.as_str()) {
             errors.push(CheckErrorKind::BuiltinType(name).at(pos));
         } else if types.iter().any(|s| s.name == name) {
             errors.push(CheckErrorKind::DuplicateType(name).at(pos));
@@ -816,6 +827,12 @@ fn declare_types(program: &Program, env: &Env) -> (Vec<TypeInfo>, Vec<CheckError
     }
     for (name, count, pos) in &program.type_names {
         let kind = match types.iter().find(|s| &s.name == name) {
+            // The parser makes `Map` with two type arguments a map type.
+            None if name == MAP => CheckErrorKind::TypeArgumentCount {
+                name: name.clone(),
+                expected: 2,
+                found: *count,
+            },
             None => CheckErrorKind::UnknownType(name.clone()),
             Some(info) if info.params.len() != *count => CheckErrorKind::TypeArgumentCount {
                 name: name.clone(),
@@ -893,6 +910,9 @@ fn borrowing_part(ty: &Type, types: &[TypeInfo]) -> Option<Type> {
         Type::Named(_, parts) | Type::Tuple(parts) => {
             parts.iter().find_map(|part| borrowing_part(part, types))
         }
+        Type::Map(key, value) => {
+            borrowing_part(key, types).or_else(|| borrowing_part(value, types))
+        }
         Type::Array(element)
         | Type::Ref {
             target: element, ..
@@ -914,6 +934,10 @@ fn resolve(ty: &Type, types: &[TypeInfo]) -> Type {
             _ => Type::Error,
         },
         Type::Array(element) => Type::Array(Box::new(resolve(element, types))),
+        Type::Map(key, value) => Type::Map(
+            Box::new(resolve(key, types)),
+            Box::new(resolve(value, types)),
+        ),
         Type::Tuple(parts) => Type::Tuple(parts.iter().map(|p| resolve(p, types)).collect()),
         Type::Ref { target, mutable } => Type::Ref {
             target: Box::new(resolve(target, types)),
@@ -976,6 +1000,10 @@ fn bounds(ty: &Type, found: &mut Vec<(String, Bound)>) {
         | Type::Ref {
             target: element, ..
         } => bounds(element, found),
+        Type::Map(key, value) => {
+            bounds(key, found);
+            bounds(value, found);
+        }
         Type::Tuple(parts) | Type::Named(_, parts) => {
             for part in parts {
                 bounds(part, found);
@@ -998,6 +1026,10 @@ fn substitute(ty: &Type, bindings: &[(String, Type)]) -> Type {
             .find(|(param, _)| param == name)
             .map_or(Type::Never, |(_, ty)| ty.clone()),
         Type::Array(element) => Type::Array(Box::new(substitute(element, bindings))),
+        Type::Map(key, value) => Type::Map(
+            Box::new(substitute(key, bindings)),
+            Box::new(substitute(value, bindings)),
+        ),
         Type::Tuple(parts) => Type::Tuple(parts.iter().map(|p| substitute(p, bindings)).collect()),
         Type::Named(name, args) => {
             let args = args.iter().map(|arg| substitute(arg, bindings)).collect();
@@ -1035,6 +1067,10 @@ fn bind(param: &Type, found: &Type, bindings: &mut Vec<(String, Type)>) {
             None => bindings.push((name.clone(), found.clone())),
         },
         (Type::Array(param), Type::Array(found)) => bind(param, found, bindings),
+        (Type::Map(key, value), Type::Map(found_key, found_value)) => {
+            bind(key, found_key, bindings);
+            bind(value, found_value, bindings);
+        }
         (Type::Tuple(params), Type::Tuple(found)) => {
             for (param, found) in params.iter().zip(found) {
                 bind(param, found, bindings);
@@ -1072,6 +1108,9 @@ fn unify(a: &Type, b: &Type) -> Option<Type> {
         (Type::Never | Type::Error, _) => Some(b.clone()),
         (_, Type::Never | Type::Error) => Some(a.clone()),
         (Type::Array(a), Type::Array(b)) => Some(Type::Array(Box::new(unify(a, b)?))),
+        (Type::Map(a, x), Type::Map(b, y)) => {
+            Some(Type::Map(Box::new(unify(a, b)?), Box::new(unify(x, y)?)))
+        }
         (Type::Tuple(a), Type::Tuple(b)) if a.len() == b.len() => {
             let parts = a.iter().zip(b).map(|(a, b)| unify(a, b));
             Some(Type::Tuple(parts.collect::<Option<_>>()?))
@@ -1291,6 +1330,9 @@ fn case(name: String, fields: Vec<Type>) -> Case {
 fn fits(found: &Type, expected: &Type) -> bool {
     match (found, expected) {
         (Type::Array(found), Type::Array(expected)) => fits(found, expected),
+        (Type::Map(key, found), Type::Map(expected_key, expected)) => {
+            fits(key, expected_key) && fits(found, expected)
+        }
         (Type::Tuple(found), Type::Tuple(expected)) => {
             found.len() == expected.len()
                 && found
@@ -1348,6 +1390,7 @@ fn has_unknown(ty: &Type) -> bool {
     let unknown = |ty: &Type| *ty == Type::Never || has_unknown(ty);
     match ty {
         Type::Array(element) => unknown(element),
+        Type::Map(key, value) => unknown(key) || unknown(value),
         Type::Named(_, args) | Type::Tuple(args) => args.iter().any(unknown),
         Type::Fn { params, ret, .. } => params.iter().any(unknown) || unknown(ret),
         Type::Ref { target, .. } => unknown(target),
@@ -1357,7 +1400,8 @@ fn has_unknown(ty: &Type) -> bool {
 
 // Whether the values of `ty` can be compared with `==` for `Bound::Eq`, and
 // also with `<` for `Bound::Ord`. Arrays, tuples and structs are ordered by
-// their first parts that differ, and enums first by their variants.
+// their first parts that differ, and enums first by their variants. Maps
+// are only compared with `==`.
 // `seen` holds the types already being checked, as a type can contain
 // itself through an array. Their parts are the same whatever the type
 // arguments are, so only the arguments are checked again.
@@ -1372,6 +1416,11 @@ fn satisfies(ty: &Type, bound: Bound, types: &[TypeInfo], seen: &mut Vec<String>
         },
         Type::Ref { .. } | Type::Range => bound == Bound::Eq,
         Type::Array(element) => satisfies(element, bound, types, seen),
+        Type::Map(key, value) => {
+            bound == Bound::Eq
+                && satisfies(key, bound, types, seen)
+                && satisfies(value, bound, types, seen)
+        }
         Type::Tuple(parts) => parts.iter().all(|part| satisfies(part, bound, types, seen)),
         Type::Named(name, args) => {
             if !args.iter().all(|arg| satisfies(arg, bound, types, seen)) {
@@ -1530,6 +1579,7 @@ impl<'a> Checker<'a> {
         (self.resolved.changing_calls).extend(body.resolved.changing_calls);
         self.resolved.loops.extend(body.resolved.loops);
         self.resolved.slices.extend(body.resolved.slices);
+        self.resolved.keys.extend(body.resolved.keys);
         (self.resolved.temporaries).extend(body.resolved.temporaries);
         self.resolved.ref_calls.extend(body.resolved.ref_calls);
         (self.resolved.ref_fields).extend(body.resolved.ref_fields);
@@ -2308,6 +2358,7 @@ impl<'a> Checker<'a> {
                 }
                 Type::Array(Box::new(ty))
             }
+            ExprKind::Map(entries) => self.map_literal(entries, hint),
             ExprKind::Tuple(items) => {
                 let parts = match hint {
                     Some(Type::Tuple(parts)) if parts.len() == items.len() => parts,
@@ -2520,9 +2571,7 @@ impl<'a> Checker<'a> {
                 let loans = self.loans_of(call).unwrap_or_default();
                 self.held.extend(loans);
                 let ty = self.access(ty, value_pos(call), path, None);
-                if let Some(bracket) = self.slice_in(path) {
-                    self.error(CheckErrorKind::AssignToSlice, bracket);
-                }
+                self.not_slice_or_key(path);
                 if let Some((op, _)) = op {
                     self.compound(op, ty, pos, value);
                 } else if let Some(found) = found {
@@ -3331,13 +3380,21 @@ impl<'a> Checker<'a> {
                 Access::Index(index) => Some((self.expr(index), value_pos(index))),
                 _ => None,
             };
-            let by_range = matches!(index, Some((Type::Range, _)));
+            // A map takes a range as a key, not as a slice.
+            let by_range = matches!(index, Some((Type::Range, _))) && !matches!(ty, Type::Map(..));
+            let mut index_type = Type::Int;
             ty = match (ty, step) {
                 (ty @ (Type::Str | Type::Array(_)), Access::Index(_)) if by_range => {
                     self.resolved.slices.insert(*step_pos);
                     ty
                 }
                 (Type::Array(element), Access::Index(_)) => *element,
+                (Type::Map(key, value), Access::Index(_)) => {
+                    self.resolved.keys.insert(*step_pos);
+                    self.key(&key, *step_pos);
+                    index_type = *key;
+                    *value
+                }
                 (ty @ (Type::Str | Type::Array(_)), Access::Slice { .. }) => ty,
                 (Type::Named(name, type_args), Access::Field(field)) => {
                     self.field(&name, &type_args, field, *step_pos)
@@ -3349,7 +3406,12 @@ impl<'a> Checker<'a> {
                     self.method(ty, method, args, receiver, *step_pos)
                 }
                 (
-                    ty @ (Type::Str | Type::Array(_) | Type::Char | Type::Int | Type::Range),
+                    ty @ (Type::Str
+                    | Type::Array(_)
+                    | Type::Map(..)
+                    | Type::Char
+                    | Type::Int
+                    | Type::Range),
                     Access::Method { name: method, args },
                 ) => self.builtin_method(ty, method, args, receiver, *step_pos),
                 (ty @ (Type::Error | Type::Never), _) => ty,
@@ -3368,7 +3430,7 @@ impl<'a> Checker<'a> {
             };
             match (index, step) {
                 (Some((found, index_pos)), _) if !by_range => {
-                    self.expect(&Type::Int, &found, index_pos);
+                    self.expect(&index_type, &found, index_pos);
                 }
                 (_, Access::Slice { .. }) => {
                     for bound in step.exprs() {
@@ -3430,6 +3492,23 @@ impl<'a> Checker<'a> {
     // A reference that a call returns is passed on as it is.
     fn use_receiver(&mut self, receiver: Receiver, how: Use, pos: Pos) {
         let changes = matches!(how, Use::Write | Use::Borrow { mutable: true });
+        // `m[k].get()` borrows a copy of the value, as `f().get()` does.
+        if let Receiver::Place(name, var_pos, path) | Receiver::Behind(name, var_pos, path, _) =
+            receiver
+            && let Some(bracket) = self.key_in(path)
+        {
+            if changes {
+                self.error(CheckErrorKind::ChangeByKey, bracket);
+            } else if let Use::Borrow { .. } = how {
+                self.resolved.temporaries.insert(pos);
+            }
+            self.use_place(name, path, Use::Read, var_pos);
+            if let Some(local) = self.local(name) {
+                local.used = true;
+                local.assigned |= changes;
+            }
+            return;
+        }
         let (name, var_pos, path) = match receiver {
             Receiver::Place(name, var_pos, path) => (name, var_pos, path),
             Receiver::Behind(name, _, path, false) if changes => {
@@ -3615,8 +3694,40 @@ impl<'a> Checker<'a> {
         self.finish_call(ty, loans, args, pos)
     }
 
-    // The methods of `str`, arrays, `char` and `int`. `receiver` is the
-    // variable that `push` changes, if the value is in one.
+    // `["a": 1, "b": 2]`, whose entries take their types from `hint` as the
+    // items of an array do. `[:]` has the type `Map<_, _>`.
+    fn map_literal(&mut self, entries: &[(Expr, Expr)], hint: Option<Type>) -> Type {
+        let (key_hint, value_hint) = match hint {
+            Some(Type::Map(key, value)) => (Some(*key), Some(*value)),
+            _ => (None, None),
+        };
+        let mut key = Type::Never;
+        let mut value = Type::Never;
+        for (k, v) in entries {
+            self.hint = key_hint.clone();
+            let found = self.expr(k);
+            key = self.join(key, found, value_pos(k));
+            self.hint = value_hint.clone();
+            let found = self.expr(v);
+            value = self.join(value, found, value_pos(v));
+        }
+        if let Some((first, _)) = entries.first() {
+            self.key(&key, value_pos(first));
+        }
+        Type::Map(Box::new(key), Box::new(value))
+    }
+
+    // A map keeps its keys in order, so they must be ordered.
+    fn key(&mut self, key: &Type, pos: Pos) {
+        if !matches!(key, Type::Never | Type::Error)
+            && !satisfies(key, Bound::Ord, self.types, &mut Vec::new())
+        {
+            self.error(CheckErrorKind::CannotOrder(key.clone()), pos);
+        }
+    }
+
+    // The methods of `str`, arrays, maps, `char` and `int`. `receiver` is
+    // the variable that `push` changes, if the value is in one.
     fn builtin_method(
         &mut self,
         ty: Type,
@@ -3626,7 +3737,7 @@ impl<'a> Checker<'a> {
         pos: Pos,
     ) -> Type {
         let (resolved, params, ret) = match (&ty, method) {
-            (Type::Str | Type::Array(_) | Type::Range, "len") => {
+            (Type::Str | Type::Array(_) | Type::Map(..) | Type::Range, "len") => {
                 self.use_receiver(receiver, Use::Read, pos);
                 (Method::Len, vec![], Type::Int)
             }
@@ -3668,6 +3779,36 @@ impl<'a> Checker<'a> {
                     self.error(CheckErrorKind::CannotCompare((**element).clone()), pos);
                 }
                 (Method::Contains, vec![(**element).clone()], Type::Bool)
+            }
+            (Type::Map(key, value), "contains" | "get" | "remove") => {
+                let how = if method == "remove" {
+                    Use::Borrow { mutable: true }
+                } else {
+                    Use::Read
+                };
+                self.use_receiver(receiver, how, pos);
+                self.key(key, pos);
+                let found = Type::Named(OPTION.to_string(), vec![(**value).clone()]);
+                match method {
+                    "contains" => (Method::Contains, vec![(**key).clone()], Type::Bool),
+                    "get" => (Method::Get, vec![(**key).clone()], found),
+                    _ => (Method::Remove, vec![(**key).clone()], found),
+                }
+            }
+            (Type::Map(key, value), "insert") => {
+                self.use_receiver(receiver, Use::Borrow { mutable: true }, pos);
+                self.key(key, pos);
+                let old = Type::Named(OPTION.to_string(), vec![(**value).clone()]);
+                let params = vec![(**key).clone(), (**value).clone()];
+                (Method::Insert, params, old)
+            }
+            (Type::Map(key, _), "keys") => {
+                self.use_receiver(receiver, Use::Read, pos);
+                (Method::Keys, vec![], Type::Array(key.clone()))
+            }
+            (Type::Map(_, value), "values") => {
+                self.use_receiver(receiver, Use::Read, pos);
+                (Method::Values, vec![], Type::Array(value.clone()))
             }
             (Type::Array(element), "join") if **element == Type::Str => {
                 self.use_receiver(receiver, Use::Read, pos);
@@ -3715,7 +3856,7 @@ impl<'a> Checker<'a> {
                 return self.error(kind, pos);
             }
         };
-        let changes = matches!(resolved, Method::Push);
+        let changes = matches!(resolved, Method::Push | Method::Insert | Method::Remove);
         self.resolved.methods.insert(pos, resolved);
         let callee = Type::Fn {
             params,
@@ -3829,6 +3970,24 @@ impl<'a> Checker<'a> {
         slice.map(|(pos, _)| *pos)
     }
 
+    // Where `path`, already checked, indexes a map, if it does.
+    fn key_in(&self, path: &[(Pos, Access)]) -> Option<Pos> {
+        let key = path
+            .iter()
+            .find(|(pos, _)| self.resolved.keys.contains(pos));
+        key.map(|(pos, _)| *pos)
+    }
+
+    // A slice is a new value, so a change to it would be lost. A map value
+    // is only read by its key.
+    fn not_slice_or_key(&mut self, path: &[(Pos, Access)]) {
+        if let Some(bracket) = self.slice_in(path) {
+            self.error(CheckErrorKind::AssignToSlice, bracket);
+        } else if let Some(bracket) = self.key_in(path) {
+            self.error(CheckErrorKind::ChangeByKey, bracket);
+        }
+    }
+
     // `name = v`, `*name = v` or `name.x = v`. A variable that holds a
     // reference is given another one by `reassign`.
     fn target(&mut self, name: &str, deref: bool, path: &[(Pos, Access)], pos: Pos) -> Type {
@@ -3841,10 +4000,7 @@ impl<'a> Checker<'a> {
         }
         self.use_place(name, path, Use::Write, pos);
         let ty = self.place(name, deref, path, pos, CheckErrorKind::AssignToImmutable);
-        // A slice is a new value, so a change to it would be lost.
-        if let Some(bracket) = self.slice_in(path) {
-            self.error(CheckErrorKind::AssignToSlice, bracket);
-        }
+        self.not_slice_or_key(path);
         ty
     }
 
@@ -3933,6 +4089,11 @@ impl<'a> Checker<'a> {
                         return self.error(CheckErrorKind::BorrowValue, value_pos(target));
                     }
                     self.resolved.temporaries.insert(pos);
+                } else if let Some(bracket) = self.key_in(path) {
+                    if mutable {
+                        return self.error(CheckErrorKind::ChangeByKey, bracket);
+                    }
+                    self.resolved.temporaries.insert(pos);
                 }
                 ty
             }
@@ -3971,6 +4132,7 @@ impl<'a> Checker<'a> {
             Type::Array(element) => (Iteration::Array, *element),
             Type::Str => (Iteration::Str, Type::Char),
             Type::Range => (Iteration::Range, Type::Int),
+            Type::Map(key, value) => (Iteration::Map, Type::Tuple(vec![*key, *value])),
             ty @ (Type::Error | Type::Never) => return ty,
             other => return self.error(CheckErrorKind::NotIterable(other), pos),
         };
@@ -5186,6 +5348,76 @@ mod tests {
         assert_eq!(
             error("let a = [y]; a[0] + 1"),
             "1:10: undefined variable: y"
+        );
+    }
+
+    #[test]
+    fn maps() {
+        let input = "let mut m: Map<str, int> = [\"a\": 1]; let n: [str] = m.keys(); \
+            let v: [int] = m.values(); let k: Option<int> = m.get(\"a\"); \
+            let old: Option<int> = m.insert(\"b\", 2); let e: Map<int, bool> = [:]; \
+            for (key, value) in m { let p: (str, int) = (key, value); } \
+            n.len() + v.len() + e.len()";
+        assert_eq!(errors(input), Vec::<String>::new());
+    }
+
+    #[test]
+    fn map_errors() {
+        assert_eq!(error("[\"a\": 1][1]"), "1:10: expected str, found int");
+        assert_eq!(error("[1: \"a\", 2: 3]"), "1:13: expected str, found int");
+        assert_eq!(error("[\"a\": 1].get(1)"), "1:14: expected str, found int");
+        assert_eq!(
+            error("let mut m = [\"a\": 1]; m.insert(\"b\", true);"),
+            "1:37: expected int, found bool"
+        );
+        assert_eq!(
+            error("let m = [\"a\": 1]; m.remove(\"a\");"),
+            "1:19: cannot borrow immutable variable as mutable: m"
+        );
+        assert_eq!(
+            error("[\"a\": 1] < [\"a\": 1]"),
+            "1:10: cannot order values of type Map<str, int>"
+        );
+        assert_eq!(
+            error("fn f() {} [1: f] == [1: f]"),
+            "1:18: cannot compare values of type Map<int, fn()>"
+        );
+        assert_eq!(
+            error("fn f() {} [f: 1]"),
+            "1:12: cannot order values of type fn()"
+        );
+        assert_eq!(
+            error("let m: Map<int, int> = [:]; m[0..1]"),
+            "1:31: expected int, found Range"
+        );
+        assert_eq!(
+            error("let m = [:];"),
+            "1:9: type annotations needed for Map<_, _>"
+        );
+        assert_eq!(
+            error("let a: Map<int> = [:];"),
+            "1:8: Map expects 2 type arguments, got 1"
+        );
+        assert_eq!(error("struct Map {}"), "1:8: Map is a built-in type");
+    }
+
+    #[test]
+    fn change_by_key_errors() {
+        assert_eq!(
+            error("let mut m = [\"a\": 1]; m[\"a\"] = 2;"),
+            "1:24: cannot change a map value by its key"
+        );
+        assert_eq!(
+            error("let mut m = [\"a\": 1]; m[\"a\"] += 2;"),
+            "1:24: cannot change a map value by its key"
+        );
+        assert_eq!(
+            error("let mut m = [\"a\": [1]]; m[\"a\"].push(2);"),
+            "1:26: cannot change a map value by its key"
+        );
+        assert_eq!(
+            error("let mut m = [\"a\": 1]; let r = &mut m[\"a\"];"),
+            "1:37: cannot change a map value by its key"
         );
     }
 

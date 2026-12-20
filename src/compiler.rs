@@ -468,6 +468,16 @@ impl<'a> Compiler<'a> {
                 };
                 self.chunk.emit(op, pos);
             }
+            ExprKind::Map(entries) => {
+                for (key, value) in entries {
+                    self.expr(key);
+                    self.temps += 1;
+                    self.expr(value);
+                    self.temps += 1;
+                }
+                self.temps -= 2 * entries.len();
+                self.chunk.emit(Op::Map(entries.len()), pos);
+            }
             ExprKind::Struct { name, fields, base } => {
                 let variant = self.variant(name);
                 let def = self.structs.iter().find(|def| &def.name == name);
@@ -816,7 +826,8 @@ impl<'a> Compiler<'a> {
     // A range runs as `let counter = first; let last = last;` and then
     // `while counter <= last { let var = counter; body; counter = counter + 1; }`.
     // An array goes into a local before them, the counter runs from 0 up to
-    // its length, but not to it, and `var` is `array[counter]`.
+    // its length, but not to it, and `var` is `array[counter]`. A string
+    // runs as the array of its characters, and a map as that of its entries.
     // These locals have no name, so no program can reach them. The increment
     // comes before the condition and is skipped on entry, so `continue` jumps
     // back to it, as in `while`. For a range it checks `counter < last`
@@ -832,9 +843,14 @@ impl<'a> Compiler<'a> {
                 self.define_hidden(iter.pos);
                 (None, true)
             }
-            iteration @ (Iteration::Array | Iteration::Str) => {
-                if *iteration == Iteration::Str {
-                    self.chunk.emit(Op::Chars, iter.pos);
+            iteration @ (Iteration::Array | Iteration::Str | Iteration::Map) => {
+                let items = match iteration {
+                    Iteration::Str => Some(Op::Chars),
+                    Iteration::Map => Some(Op::Entries),
+                    _ => None,
+                };
+                if let Some(op) = items {
+                    self.chunk.emit(op, iter.pos);
                 }
                 self.define_hidden(iter.pos);
                 self.chunk.emit(Op::Int(0), pos);
@@ -1154,6 +1170,19 @@ impl<'a> Compiler<'a> {
                 self.temps -= indexes(&path);
                 Op::Push { slot, path }
             }
+            method @ (Method::Insert | Method::Remove) => {
+                let (slot, path) = self.changed_place(target, path, pos);
+                for arg in args {
+                    self.expr(arg);
+                    self.temps += 1;
+                }
+                self.temps -= args.len() + indexes(&path);
+                let option = self.option();
+                match method {
+                    Method::Insert => Op::Insert { slot, path, option },
+                    _ => Op::Remove { slot, path, option },
+                }
+            }
             method @ (Method::Pop | Method::Sort | Method::Reverse) => {
                 let (slot, path) = self.changed_place(target, path, pos);
                 self.temps -= indexes(&path);
@@ -1181,7 +1210,9 @@ impl<'a> Compiler<'a> {
                     Method::ToChar => Op::ToChar(self.option()),
                     Method::ParseInt => Op::ParseInt(self.option()),
                     Method::Trim => Op::Trim,
-                    Method::Contains | Method::Split | Method::Join => {
+                    Method::Keys => Op::Keys,
+                    Method::Values => Op::Values,
+                    Method::Contains | Method::Get | Method::Split | Method::Join => {
                         let [value] = args else {
                             panic!("the checker gives {method:?} one argument");
                         };
@@ -1190,6 +1221,7 @@ impl<'a> Compiler<'a> {
                         self.temps -= 1;
                         match method {
                             Method::Contains => Op::Contains,
+                            Method::Get => Op::MapGet(self.option()),
                             Method::Split => Op::Split,
                             _ => Op::Join,
                         }
@@ -1198,7 +1230,9 @@ impl<'a> Compiler<'a> {
                     | Method::Push
                     | Method::Pop
                     | Method::Sort
-                    | Method::Reverse => unreachable!(),
+                    | Method::Reverse
+                    | Method::Insert
+                    | Method::Remove => unreachable!(),
                 }
             }
         };
@@ -1949,6 +1983,26 @@ mod tests {
         assert_eq!(
             code("[1, 2][0]"),
             [Op::Int(1), Op::Int(2), Op::Array(2), Op::Int(0), Op::Index]
+        );
+    }
+
+    #[test]
+    fn map_and_index() {
+        assert_eq!(
+            code("[1: 2, 3: 4][3]"),
+            [
+                Op::Int(1),
+                Op::Int(2),
+                Op::Int(3),
+                Op::Int(4),
+                Op::Map(2),
+                Op::Int(3),
+                Op::Index
+            ]
+        );
+        assert_eq!(
+            code("[1: 2].keys()"),
+            [Op::Int(1), Op::Int(2), Op::Map(1), Op::Keys]
         );
     }
 

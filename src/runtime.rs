@@ -31,6 +31,8 @@ pub enum RuntimeErrorKind {
     SliceOutOfBounds { index: i64, len: usize },
     SliceOrder { start: usize, end: usize },
     NotCharBoundary(usize),
+    // The key as an array would print it.
+    KeyNotFound(String),
     Output(io::ErrorKind),
 }
 
@@ -60,6 +62,7 @@ impl fmt::Display for RuntimeErrorKind {
             RuntimeErrorKind::NotCharBoundary(index) => {
                 write!(f, "byte index {index} is not a char boundary")
             }
+            RuntimeErrorKind::KeyNotFound(key) => write!(f, "key not found: {key}"),
             RuntimeErrorKind::Output(kind) => write!(f, "cannot write output: {kind}"),
         }
     }
@@ -203,6 +206,25 @@ pub fn order(l: &Value, r: &Value) -> Ordering {
     }
 }
 
+// The place of `key` among the entries of a map, or where it would go.
+pub fn find(entries: &[(Value, Value)], key: &Value) -> Result<usize, usize> {
+    entries.binary_search_by(|(other, _)| order(other, key))
+}
+
+// The entries of a map literal in order, where a later value for a key
+// takes the place of an earlier one.
+pub fn map(values: Vec<Value>) -> Value {
+    let mut entries: Vec<(Value, Value)> = Vec::new();
+    let mut values = values.into_iter();
+    while let (Some(key), Some(value)) = (values.next(), values.next()) {
+        match find(&entries, &key) {
+            Ok(i) => entries[i].1 = value,
+            Err(i) => entries.insert(i, (key, value)),
+        }
+    }
+    Value::Map(Rc::new(entries))
+}
+
 // By the first values that differ, and a shorter list before a longer one
 // that starts with the same values.
 fn order_all(l: &[Value], r: &[Value]) -> Ordering {
@@ -240,6 +262,10 @@ mod tests {
             (
                 RuntimeErrorKind::NotCharBoundary(1),
                 "byte index 1 is not a char boundary",
+            ),
+            (
+                RuntimeErrorKind::KeyNotFound("\"x\"".to_string()),
+                "key not found: \"x\"",
             ),
             (
                 RuntimeErrorKind::Output(io::ErrorKind::BrokenPipe),

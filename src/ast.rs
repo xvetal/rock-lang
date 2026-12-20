@@ -65,6 +65,8 @@ pub enum ExprKind {
         rest: Vec<(LogicalOp, Pos, Expr)>,
     },
     Array(Vec<Expr>),
+    // `["a": 1, "b": 2]`, or `[:]` without entries.
+    Map(Vec<(Expr, Expr)>),
     // `start..end`, or `start..=end` with `inclusive`.
     Range {
         start: Box<Expr>,
@@ -196,6 +198,9 @@ impl Expr {
             | ExprKind::Return(Some(operand))
             | ExprKind::Closure { body: operand, .. } => operand.mentions(name),
             ExprKind::Array(items) | ExprKind::Tuple(items) => any(items),
+            ExprKind::Map(entries) => {
+                (entries.iter()).any(|(k, v)| k.mentions(name) || v.mentions(name))
+            }
             ExprKind::Struct { fields, base, .. } => {
                 fields.iter().any(|(_, _, e)| e.mentions(name))
                     || base.as_ref().is_some_and(|base| base.mentions(name))
@@ -341,6 +346,9 @@ impl Access {
     }
 }
 
+// The built-in type of maps, which no declaration can take the name of.
+pub const MAP: &str = "Map";
+
 // A change through a method would go to the value it returns and be lost.
 pub fn has_method(path: &[(Pos, Access)]) -> bool {
     path.iter()
@@ -388,6 +396,8 @@ pub enum Type {
     // so one mistake is reported once.
     Error,
     Array(Box<Type>),
+    // `Map<str, int>`, from keys to values, which keeps the keys in order.
+    Map(Box<Type>, Box<Type>),
     // `(int, str)`, or `(int,)` with one part.
     Tuple(Vec<Type>),
     // `fn mut(int) -> int` for a closure that changes its copies of the
@@ -424,6 +434,7 @@ impl fmt::Display for Type {
             Type::Never => write!(f, "_"),
             Type::Error => write!(f, "{{error}}"),
             Type::Array(element) => write!(f, "[{element}]"),
+            Type::Map(key, value) => write!(f, "{MAP}<{key}, {value}>"),
             Type::Tuple(parts) => {
                 let parts: Vec<String> = parts.iter().map(ToString::to_string).collect();
                 let comma = if parts.len() == 1 { "," } else { "" };
