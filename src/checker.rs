@@ -1304,6 +1304,12 @@ struct Checker<'a> {
     // goes on to use it is checked, as the index in `f(&mut a)[i] = v` and
     // the arguments in `f(&mut a).g(x)` are.
     held: Vec<Loan>,
+    // The loans of the references passed to a call, and of the value that a
+    // method is called on, while the arguments after them are checked.
+    // Those can read the places but not change them, as the call has not
+    // started to use the references yet: `f(&mut a, a.len())` is allowed,
+    // `f(&mut a, { a.push(1); 0 })` is not.
+    reserved: Vec<Loan>,
     errors: Vec<CheckError>,
     warnings: Vec<Warning>,
     resolved: Resolved,
@@ -1331,6 +1337,7 @@ impl<'a> Checker<'a> {
             diverges: false,
             frames: Vec::new(),
             held: Vec::new(),
+            reserved: Vec::new(),
             errors: Vec::new(),
             warnings: Vec::new(),
             resolved: Resolved::default(),
@@ -1824,6 +1831,7 @@ impl<'a> Checker<'a> {
             .filter(|&h| self.in_use(h))
             .flat_map(|h| &self.locals[h].loans)
             .chain(&self.held)
+            .chain(self.reserved.iter().filter(|_| changes))
             .find(|loan| (loan.mutable || changes) && loan.overlaps(&place));
         let Some(held) = held else {
             return;
@@ -2023,7 +2031,15 @@ impl<'a> Checker<'a> {
                 // A closure that waits for the types of its parameters takes
                 // those of the arguments.
                 let args_found = self.pending(name).map(|i| {
-                    let found: Vec<Type> = args.iter().map(|arg| self.expr_or_ref(arg)).collect();
+                    let outer = self.reserved.len();
+                    let found: Vec<Type> = (args.iter())
+                        .map(|arg| {
+                            let ty = self.expr_or_ref(arg);
+                            self.reserve(arg);
+                            ty
+                        })
+                        .collect();
+                    self.reserved.truncate(outer);
                     self.settle(i, &found, None);
                     found
                 });
@@ -2797,6 +2813,21 @@ impl<'a> Checker<'a> {
         bindings: Option<Vec<(String, Type)>>,
         bounds: &[(String, Bound)],
     ) -> Type {
+        let outer = self.reserved.len();
+        let ty = self.call_args(name, callee, args, pos, bindings, bounds);
+        self.reserved.truncate(outer);
+        ty
+    }
+
+    fn call_args(
+        &mut self,
+        name: &str,
+        callee: Type,
+        args: &[Expr],
+        pos: Pos,
+        bindings: Option<Vec<(String, Type)>>,
+        bounds: &[(String, Bound)],
+    ) -> Type {
         let Type::Fn { params, ret, .. } = callee else {
             if callee != Type::Error {
                 self.error(CheckErrorKind::NotAFunction(callee), pos);
@@ -2821,6 +2852,7 @@ impl<'a> Checker<'a> {
                     (Some(param), None) => self.expr_for(arg, param),
                     (None, _) => self.expr_or_ref(arg),
                 };
+                self.reserve(arg);
             }
             return match bindings {
                 Some(bindings) => substitute(&ret, &bindings),
@@ -2834,6 +2866,7 @@ impl<'a> Checker<'a> {
             for (arg, param) in args.iter().zip(&params) {
                 let ty = self.expr_for(arg, param);
                 self.expect(param, &ty, value_pos(arg));
+                self.reserve(arg);
             }
             return *ret;
         };
@@ -2846,6 +2879,7 @@ impl<'a> Checker<'a> {
             }
             bind(param, &ty, &mut bindings);
             found.push(ty);
+            self.reserve(arg);
         }
         for ((arg, param), found) in args.iter().zip(&params).zip(&found) {
             self.expect(&substitute(param, &bindings), found, value_pos(arg));
@@ -2925,9 +2959,17 @@ impl<'a> Checker<'a> {
     }
 
     fn args(&mut self, args: &[Expr]) {
+        let outer = self.reserved.len();
         for arg in args {
             self.expr_or_ref(arg);
+            self.reserve(arg);
         }
+        self.reserved.truncate(outer);
+    }
+
+    fn reserve(&mut self, arg: &Expr) {
+        let loans = self.loans_of(arg).unwrap_or_default();
+        self.reserved.extend(loans);
     }
 
     // One call cannot take a `&mut` to a place along with any other reference
@@ -2968,7 +3010,11 @@ impl<'a> Checker<'a> {
                     mutable: loan.mutable,
                     earlier: earlier.mutable,
                 };
-                self.error(kind, loan.pos);
+                // `&mut a` after `&mut a` is already rejected as `reserved`.
+                let error = kind.at(loan.pos);
+                if !self.errors.contains(&error) {
+                    self.errors.push(error);
+                }
             }
         }
     }
@@ -3325,7 +3371,10 @@ impl<'a> Checker<'a> {
             ret,
             mutable: false,
         };
+        let outer = self.reserved.len();
+        self.reserved.extend(loans.iter().cloned());
         let ty = self.call(method, callee, args, pos, Some(bindings), &found);
+        self.reserved.truncate(outer);
         self.finish_call(ty, loans, args, pos)
     }
 
@@ -3429,13 +3478,21 @@ impl<'a> Checker<'a> {
                 return self.error(kind, pos);
             }
         };
+        let changes = matches!(resolved, Method::Push);
         self.resolved.methods.insert(pos, resolved);
         let callee = Type::Fn {
             params,
             ret: Box::new(ret),
             mutable: false,
         };
-        self.call(method, callee, args, pos, None, &[])
+        let outer = self.reserved.len();
+        if changes && let Receiver::Place(name, _, path) = receiver {
+            let loan = self.loan(name, path, true, pos);
+            self.reserved.extend(loan);
+        }
+        let ty = self.call(method, callee, args, pos, None, &[]);
+        self.reserved.truncate(outer);
+        ty
     }
 
     // The type of a variable, possibly followed by indexes and fields, that is
@@ -4162,6 +4219,56 @@ mod tests {
                  ys(&mut v)[k - 1] += k;
                  v.push(v.len());"
             ),
+            Vec::<String>::new()
+        );
+    }
+
+    // The arguments after a reference passed to a call, or after the value
+    // that a method borrows, can read the place but not change it.
+    #[test]
+    fn arguments_cannot_change_borrowed_places() {
+        let decls = "struct P { x: int }
+             impl P { fn inc(&mut self, _n: int) {} fn get(&self, _n: int) -> int { 1 } }
+             fn f(_a: &mut [int], _n: int) {}
+             fn k(_a: &mut [int], _b: &mut [int]) {}
+             let mut a = [1]; let mut p = P { x: 1 };";
+        let cases = [
+            (
+                "f(&mut a, { a.push(1); 0 });",
+                "cannot borrow a as mutable more than once at a time",
+            ),
+            (
+                "f(&mut a, { a = [2]; 0 });",
+                "cannot assign to a because it is borrowed",
+            ),
+            (
+                "p.inc({ p.x = 2; 1 });",
+                "cannot assign to p because it is borrowed",
+            ),
+            (
+                "p.get({ p.x = 2; 1 });",
+                "cannot assign to p because it is borrowed",
+            ),
+            (
+                "a.push({ a.pop(); 1 });",
+                "cannot borrow a as mutable more than once at a time",
+            ),
+            (
+                "let r = &mut a; f(r, { r.push(1); 0 });",
+                "cannot borrow r as mutable more than once at a time",
+            ),
+        ];
+        for (stmt, message) in cases {
+            let found = error(&format!("{decls} {stmt}"));
+            assert!(found.ends_with(message), "{stmt}: {found}");
+        }
+        // Reported once, though both the borrow and the call reject it.
+        let found = check_program(&format!("{decls} k(&mut a, &mut a);"));
+        assert_eq!(found.errors.len(), 1);
+        assert_eq!(
+            warnings(&format!(
+                "{decls} f(&mut a, a.len()); p.inc(p.x); a.push(a.len()); let r = &mut a; f(r, r.len());"
+            )),
             Vec::<String>::new()
         );
     }
