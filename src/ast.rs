@@ -147,10 +147,12 @@ pub enum ExprKind {
         op: Option<(BinaryOp, Pos)>,
         value: Box<Expr>,
     },
-    // `*f(a) = v` or `*p.x() += v`, which writes through the reference that
-    // a call returns. The expression is at the call.
+    // `*f(a) = v`, `*p.x() += v` or `f(a).x[i] = v`, which writes through
+    // the reference that a call returns. The expression is at the call.
     AssignThrough {
         call: Box<Expr>,
+        // The fields and indexes after the call, without `*` before it.
+        path: Vec<(Pos, Access)>,
         op: Option<(BinaryOp, Pos)>,
         value: Box<Expr>,
     },
@@ -242,8 +244,12 @@ impl Expr {
                     || path.iter().any(|(_, step)| step.mentions(name))
                     || value.mentions(name)
             }
-            ExprKind::AssignThrough { call, value, .. } => {
-                call.mentions(name) || value.mentions(name)
+            ExprKind::AssignThrough {
+                call, path, value, ..
+            } => {
+                call.mentions(name)
+                    || path.iter().any(|(_, step)| step.mentions(name))
+                    || value.mentions(name)
             }
         }
     }

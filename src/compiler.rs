@@ -1216,8 +1216,14 @@ impl<'a> Compiler<'a> {
     // evaluated once and kept in an unnamed local for both the read and the
     // write. A field needs no local, its place is known here.
     fn assign(&mut self, expr: &Expr) {
-        if let ExprKind::AssignThrough { call, op, value } = &expr.kind {
-            return self.assign_through(call, op.as_ref(), value, expr.pos);
+        if let ExprKind::AssignThrough {
+            call,
+            path,
+            op,
+            value,
+        } = &expr.kind
+        {
+            return self.assign_through(call, path, op.as_ref(), value, expr.pos);
         }
         let ExprKind::Assign {
             name,
@@ -1229,10 +1235,11 @@ impl<'a> Compiler<'a> {
         else {
             panic!("only an assignment is assigned");
         };
-        if let Some((op, op_pos)) = op {
-            return self.compound(name, path, op, *op_pos, value, expr.pos);
-        }
         let slot = self.local(name).expect(RESOLVED);
+        if let Some(op) = op {
+            let is_ref = self.refs.contains(&slot);
+            return self.compound(slot, is_ref, path, op, value, expr.pos);
+        }
         // `r = &mut b` points `r` at another place.
         if !deref && path.is_empty() && self.refs.contains(&slot) {
             self.arg(value);
@@ -1243,7 +1250,6 @@ impl<'a> Compiler<'a> {
         self.temps += 1;
         let path = self.place_path(path);
         self.temps -= indexes(&path) + 1;
-        let slot = self.local(name).expect(RESOLVED);
         let op = if path.is_empty() && !self.refs.contains(&slot) {
             Op::SetLocal(slot)
         } else {
@@ -1252,39 +1258,33 @@ impl<'a> Compiler<'a> {
         self.chunk.emit(op, expr.pos);
     }
 
-    // `*f(a) = v`, which keeps the reference that the call returns in a
-    // local without a name for `SetPlace` to write through. As in other
-    // assignments, `=` evaluates the value first, and `+=` reads the place
-    // first.
+    // `*f(a) = v` and `f(a).x = v`, which keep the reference that the call
+    // returns in a local without a name for `SetPlace` to write through. As
+    // in other assignments, `=` evaluates the value first, and `+=` reads
+    // the place first.
     fn assign_through(
         &mut self,
         call: &Expr,
+        path: &[(Pos, Access)],
         op: Option<&(BinaryOp, Pos)>,
         value: &Expr,
         pos: Pos,
     ) {
         let outer = self.locals.len();
-        let slot = match op {
+        match op {
             None => {
                 self.expr(value);
                 self.temps += 1;
                 let slot = self.hold_ref(call);
-                self.temps -= 1;
-                slot
+                let path = self.place_path(path);
+                self.temps -= indexes(&path) + 1;
+                self.chunk.emit(Op::SetPlace { slot, path }, pos);
             }
-            Some((op, op_pos)) => {
+            Some(op) => {
                 let slot = self.hold_ref(call);
-                self.chunk.emit(Op::GetLocal(slot), pos);
-                self.chunk.emit(Op::Load, pos);
-                self.temps += 1;
-                self.expr(value);
-                self.temps -= 1;
-                self.chunk.emit(Op::Binary(op.clone()), *op_pos);
-                slot
+                self.compound(slot, true, path, op, value, pos);
             }
-        };
-        let path = Vec::new();
-        self.chunk.emit(Op::SetPlace { slot, path }, pos);
+        }
         self.drop_temporaries(outer, pos);
     }
 
@@ -1296,12 +1296,13 @@ impl<'a> Compiler<'a> {
         self.locals.len() - 1
     }
 
+    // `slot` holds the variable, or a reference to the place if `is_ref`.
     fn compound(
         &mut self,
-        name: &str,
+        slot: usize,
+        is_ref: bool,
         path: &[(Pos, Access)],
-        op: &BinaryOp,
-        op_pos: Pos,
+        (op, op_pos): &(BinaryOp, Pos),
         value: &Expr,
         pos: Pos,
     ) {
@@ -1320,8 +1321,6 @@ impl<'a> Compiler<'a> {
         }
         let depth = indexes(&steps);
         let first = self.locals.len() - depth;
-        let slot = self.local(name).expect(RESOLVED);
-        let is_ref = self.refs.contains(&slot);
         self.chunk.emit(Op::GetLocal(slot), pos);
         if is_ref {
             self.chunk.emit(Op::Load, pos);
@@ -1342,7 +1341,7 @@ impl<'a> Compiler<'a> {
         self.temps += 1;
         self.expr(value);
         self.temps -= 1;
-        self.chunk.emit(Op::Binary(op.clone()), op_pos);
+        self.chunk.emit(Op::Binary(op.clone()), *op_pos);
         if steps.is_empty() && !is_ref {
             self.chunk.emit(Op::SetLocal(slot), pos);
             return;

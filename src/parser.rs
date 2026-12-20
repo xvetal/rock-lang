@@ -848,24 +848,32 @@ impl Parser {
 
     // Only a variable, possibly followed by indexes and fields, can be
     // assigned to, or the place behind the reference that a call returns,
-    // as in `*f(a) = v`. A write into any other value, such as `f()[0]`,
-    // would be lost with that value.
+    // as in `*f(a) = v` and `f(a).x = v`. A write into any other value,
+    // such as `[1, 2][0]`, would be lost with that value. The checker
+    // tells whether a call returns a reference.
     fn assign(&mut self, target: Expr, op: Option<BinaryOp>) -> Result<Expr, ParseError> {
         let op_pos = self.peek_pos();
         let token = self.advance();
         let (var, deref, path) = match target.kind {
             ExprKind::Deref(call) if is_call(&call) => {
-                let value = self.expr()?;
-                return Ok(Expr {
-                    pos: call.pos,
-                    kind: ExprKind::AssignThrough {
-                        call,
-                        op: op.map(|op| (op, op_pos)),
-                        value: Box::new(value),
-                    },
-                });
+                return self.assign_through(*call, Vec::new(), op, op_pos);
             }
-            ExprKind::Access { target, path } => (*target, false, path),
+            ExprKind::Access { target, mut path } => {
+                let method = path
+                    .iter()
+                    .rposition(|(_, step)| matches!(step, Access::Method { .. }));
+                match method {
+                    Some(i) if i + 1 < path.len() => {
+                        let rest = path.split_off(i + 1);
+                        let call = with_path(*target, path);
+                        return self.assign_through(call, rest, op, op_pos);
+                    }
+                    None if matches!(target.kind, ExprKind::Call { .. }) => {
+                        return self.assign_through(*target, path, op, op_pos);
+                    }
+                    _ => (*target, false, path),
+                }
+            }
             ExprKind::Deref(target) => (*target, true, Vec::new()),
             _ => (target, false, Vec::new()),
         };
@@ -885,6 +893,25 @@ impl Parser {
                 value: Box::new(value),
             },
             pos: var.pos,
+        })
+    }
+
+    fn assign_through(
+        &mut self,
+        call: Expr,
+        path: Vec<(Pos, Access)>,
+        op: Option<BinaryOp>,
+        op_pos: Pos,
+    ) -> Result<Expr, ParseError> {
+        let value = self.expr()?;
+        Ok(Expr {
+            pos: call.pos,
+            kind: ExprKind::AssignThrough {
+                call: Box::new(call),
+                path,
+                op: op.map(|op| (op, op_pos)),
+                value: Box::new(value),
+            },
         })
     }
 
@@ -2072,11 +2099,17 @@ mod tests {
                 strip_path(path);
                 strip(value);
             }
-            ExprKind::AssignThrough { call, op, value } => {
+            ExprKind::AssignThrough {
+                call,
+                path,
+                op,
+                value,
+            } => {
                 if let Some((_, pos)) = op {
                     *pos = NO_POS;
                 }
                 strip(call);
+                strip_path(path);
                 strip(value);
             }
         }
@@ -3120,8 +3153,8 @@ mod tests {
         );
     }
 
-    // `*` before a call writes through the reference it returns, while a
-    // call followed by an index or a field is still no place.
+    // `*` before a call writes through the reference it returns, and so do
+    // fields and indexes after it. `*` before them derefs the place instead.
     #[test]
     fn assignment_through_a_call() {
         assert_eq!(
@@ -3130,6 +3163,7 @@ mod tests {
                 stmts: vec![Stmt::Expr(Expr {
                     kind: ExprKind::AssignThrough {
                         call: Box::new(call("f", vec![var("a")])),
+                        path: vec![],
                         op: Some((Add, NO_POS)),
                         value: Box::new(int(1))
                     },
@@ -3140,6 +3174,45 @@ mod tests {
             })
         );
         assert!(parse_program("*p.x() = 1;").is_ok());
+        assert_eq!(
+            parse_program("f(a).x[0] = 1;"),
+            Ok(Program {
+                stmts: vec![Stmt::Expr(Expr {
+                    kind: ExprKind::AssignThrough {
+                        call: Box::new(call("f", vec![var("a")])),
+                        path: vec![
+                            (NO_POS, Access::Field("x".to_string())),
+                            (NO_POS, Access::Index(int(0)))
+                        ],
+                        op: None,
+                        value: Box::new(int(1))
+                    },
+                    pos: NO_POS
+                })],
+                expr: None,
+                type_names: vec![]
+            })
+        );
+        // The call ends at the last method, which the receiver comes before.
+        assert_eq!(
+            parse_program("p.q().r().x = 1;"),
+            Ok(Program {
+                stmts: vec![Stmt::Expr(Expr {
+                    kind: ExprKind::AssignThrough {
+                        call: Box::new(accessed(
+                            var("p"),
+                            vec![method("q", vec![]), method("r", vec![])]
+                        )),
+                        path: vec![(NO_POS, Access::Field("x".to_string()))],
+                        op: None,
+                        value: Box::new(int(1))
+                    },
+                    pos: NO_POS
+                })],
+                expr: None,
+                type_names: vec![]
+            })
+        );
         assert_eq!(
             parse_program("*f()[0] = 1;"),
             Err(at(ParseErrorKind::Unexpected(Token::Eq), 1, 9))
@@ -4939,10 +5012,6 @@ mod tests {
             Err(at(ParseErrorKind::Unexpected(Token::Eq), 1, 11))
         );
         assert_eq!(
-            parse_program("f()[0] = 1;"),
-            Err(at(ParseErrorKind::Unexpected(Token::Eq), 1, 8))
-        );
-        assert_eq!(
             parse_program("{ 1 = 2; }"),
             Err(at(ParseErrorKind::Unexpected(Token::Eq), 1, 5))
         );
@@ -4951,7 +5020,7 @@ mod tests {
             Err(at(ParseErrorKind::Unexpected(Token::PlusEq), 1, 3))
         );
         assert_eq!(
-            parse_program("f()[0] -= 1;"),
+            parse_program("[1][0] -= 1;"),
             Err(at(ParseErrorKind::Unexpected(Token::MinusEq), 1, 8))
         );
     }
@@ -5436,12 +5505,12 @@ mod tests {
             Err(at(expected("',' or ')'", Token::Semicolon), 1, 6))
         );
         assert_eq!(
-            parse_program("p.f().x = 1;"),
-            Err(at(ParseErrorKind::Unexpected(Token::Eq), 1, 9))
+            parse_program("p.f() = 1;"),
+            Err(at(ParseErrorKind::Unexpected(Token::Eq), 1, 7))
         );
         assert_eq!(
-            parse_program("p.f()[0] += 1;"),
-            Err(at(ParseErrorKind::Unexpected(Token::PlusEq), 1, 10))
+            parse_program("p.f() += 1;"),
+            Err(at(ParseErrorKind::Unexpected(Token::PlusEq), 1, 7))
         );
     }
 

@@ -114,6 +114,7 @@ pub enum CheckErrorKind {
     NotARef(Type),
     ChangeBehindRef(String),
     ChangeBehindReturnedRef,
+    AssignToReturnedValue,
     UseBorrowed(String),
     AssignBorrowed(String),
     // A reference cannot lead to a variable that ends before the variable
@@ -301,6 +302,12 @@ impl fmt::Display for CheckErrorKind {
                 write!(
                     f,
                     "cannot change a value behind a & reference that a call returns"
+                )
+            }
+            CheckErrorKind::AssignToReturnedValue => {
+                write!(
+                    f,
+                    "cannot assign to a value that a call returns, only through a &mut reference"
                 )
             }
             CheckErrorKind::UseBorrowed(name) => {
@@ -2271,7 +2278,12 @@ impl<'a> Checker<'a> {
             }
             // As for a variable, `=` checks the value first and `+=` the
             // place, in the order they run.
-            ExprKind::AssignThrough { call, op, value } => {
+            ExprKind::AssignThrough {
+                call,
+                path,
+                op,
+                value,
+            } => {
                 let found = op.is_none().then(|| self.expr(value));
                 let ty = match self.expr_or_ref(call) {
                     Type::Ref {
@@ -2280,8 +2292,15 @@ impl<'a> Checker<'a> {
                     } => *target,
                     Type::Ref { .. } => self.error(CheckErrorKind::ChangeBehindReturnedRef, pos),
                     ty @ (Type::Error | Type::Never) => ty,
-                    ty => self.error(CheckErrorKind::NotARef(ty), value_pos(call)),
+                    ty if path.is_empty() => {
+                        self.error(CheckErrorKind::NotARef(ty), value_pos(call))
+                    }
+                    _ => self.error(CheckErrorKind::AssignToReturnedValue, value_pos(call)),
                 };
+                let ty = self.access(ty, value_pos(call), path, None);
+                if let Some(bracket) = self.slice_in(path) {
+                    self.error(CheckErrorKind::AssignToSlice, bracket);
+                }
                 if let Some((op, _)) = op {
                     self.compound(op, ty, pos, value);
                 } else if let Some(found) = found {
@@ -4039,6 +4058,40 @@ mod tests {
                 "fn f(a: &mut [int]) -> &mut int { &mut a[0] } let mut a = [1]; let r = f(&mut a); *f(&mut a) = 2; *r = 1;"
             ),
             "1:86: cannot borrow a as mutable more than once at a time"
+        );
+    }
+
+    // `f(a).x = v` needs `f` to return a `&mut`, and the fields and indexes
+    // after the call to lead to a place.
+    #[test]
+    fn assignment_after_a_call_errors() {
+        assert_eq!(
+            error("struct P { x: int } fn f(p: &P) -> &P { p } let p = P { x: 1 }; f(&p).x = 2;"),
+            "1:65: cannot change a value behind a & reference that a call returns"
+        );
+        assert_eq!(
+            error("fn f() -> [int] { [1] } f()[0] = 2;"),
+            "1:25: cannot assign to a value that a call returns, only through a &mut reference"
+        );
+        assert_eq!(
+            error("fn f() -> [int] { [1] } f()[0] += 2;"),
+            "1:25: cannot assign to a value that a call returns, only through a &mut reference"
+        );
+        assert_eq!(
+            error(
+                "fn f(a: &mut [int]) -> &mut [int] { a } let mut a = [1, 2]; f(&mut a)[0..1] = [3];"
+            ),
+            "1:70: cannot assign to a slice"
+        );
+        assert_eq!(
+            error("fn f(a: &mut [int]) -> &mut [int] { a } let mut a = [1]; f(&mut a).x = 3;"),
+            "1:68: [int] has no fields"
+        );
+        assert_eq!(
+            error(
+                "struct P { x: int } impl P { fn me(&mut self) -> &mut P { self } } let mut p = P { x: 1 }; p.me().x = true;"
+            ),
+            "1:103: expected int, found bool"
         );
     }
 

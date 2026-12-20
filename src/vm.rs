@@ -1614,6 +1614,38 @@ mod tests {
         );
     }
 
+    // Fields and indexes after a call lead into the place behind the
+    // reference that it returns. `+=` evaluates the index once.
+    #[test]
+    fn assignment_after_a_call() {
+        assert_eq!(
+            output(
+                "struct P { x: int, ys: [int] }
+                 impl P { fn me(&mut self) -> &mut P { self } }
+                 fn pick(a: &mut P, b: &mut P, first: bool) -> &mut P {
+                     if first { return a; }
+                     b
+                 }
+                 fn row(g: &mut [[int]], i: int) -> &mut [int] { &mut g[i] }
+                 let mut a = P { x: 1, ys: [1, 2] };
+                 let mut b = P { x: 2, ys: [3, 4] };
+                 pick(&mut a, &mut b, true).x = 10;
+                 pick(&mut a, &mut b, false).ys[1] += 5;
+                 a.me().me().x -= 4;
+                 a.me().ys[0] = 7;
+                 print(a);
+                 print(b);
+                 let mut g = [[1, 2], [3, 4]];
+                 let mut i = 0;
+                 row(&mut g, 1)[{ i += 1; i }] *= 10;
+                 row(&mut g, 0)[0] = 9;
+                 print(g);
+                 print(i);"
+            ),
+            "P { x: 6, ys: [7, 2] }\nP { x: 2, ys: [3, 9] }\n[[9, 2], [3, 40]]\n1\n"
+        );
+    }
+
     #[test]
     fn enums() {
         assert_eq!(
