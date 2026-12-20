@@ -1549,6 +1549,36 @@ mod tests {
         );
     }
 
+    // A returned reference is passed on into a variable or an argument and
+    // read through elsewhere.
+    #[test]
+    fn returned_references() {
+        assert_eq!(
+            output(
+                "struct P { x: int, y: int }
+                 impl P { fn x(&mut self) -> &mut int { &mut self.x } fn y(&self) -> &int { &self.y } }
+                 fn first(a: &mut [int]) -> &mut int { let r = &mut a[0]; r }
+                 fn second(a: &mut [int]) -> &mut int { return &mut a[1]; }
+                 fn inc(x: &mut int) { *x += 1; }
+                 let mut a = [1, 2];
+                 let r = first(&mut a);
+                 *r = 5;
+                 inc(second(&mut a));
+                 print(a);
+                 print(*first(&mut a) + 1);
+                 let mut p = P { x: 1, y: 2 };
+                 let x = p.x();
+                 *x += 10;
+                 inc(p.x());
+                 print(p);
+                 let y = p.y();
+                 print(*y + 1);
+                 print(p.y().to_char());"
+            ),
+            "[5, 3]\n6\nP { x: 12, y: 2 }\n3\nSome('\\u{2}')\n"
+        );
+    }
+
     #[test]
     fn enums() {
         assert_eq!(

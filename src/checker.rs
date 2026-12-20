@@ -121,6 +121,9 @@ pub enum CheckErrorKind {
         borrowed: Option<String>,
         holder: String,
     },
+    // A function returns a reference to its own variable, or to a value
+    // that is in none.
+    ReturnedBorrow(Option<String>),
     // `mutable` tells how `name` is borrowed a second time, `earlier` how it
     // was borrowed before in the same call.
     BorrowConflict {
@@ -280,7 +283,7 @@ impl fmt::Display for CheckErrorKind {
             CheckErrorKind::RefAsValue => {
                 write!(
                     f,
-                    "a reference can only be passed as an argument or taken with & in a let"
+                    "a reference can only be passed as an argument, taken with & in a let or returned"
                 )
             }
             CheckErrorKind::BorrowValue => {
@@ -310,6 +313,18 @@ impl fmt::Display for CheckErrorKind {
                 f,
                 "a value that is in no variable does not live as long as {holder}"
             ),
+            CheckErrorKind::ReturnedBorrow(Some(name)) => {
+                write!(
+                    f,
+                    "cannot return a reference to {name}, which ends with the function"
+                )
+            }
+            CheckErrorKind::ReturnedBorrow(None) => {
+                write!(
+                    f,
+                    "cannot return a reference to a value that is in no variable"
+                )
+            }
             CheckErrorKind::BorrowConflict {
                 name,
                 mutable: true,
@@ -573,6 +588,10 @@ pub struct Resolved {
     // in a variable, as in `&f()` and `f().get()`, which the borrow keeps
     // in a local without a name.
     pub temporaries: HashSet<Pos>,
+    // The calls, and the methods by their positions, that return a
+    // reference, which is passed on where a reference goes and read
+    // through elsewhere.
+    pub ref_calls: HashSet<Pos>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1042,10 +1061,6 @@ struct Frame {
 // to the place in it, as in `a[0].f()`.
 type Receiver<'a> = (&'a str, Pos, &'a [(Pos, Access)]);
 
-// The variable that a reference is borrowed from, the path to the place in
-// it and whether the reference is `&mut`.
-type Borrowed<'a> = (&'a str, &'a [(Pos, Access)], bool);
-
 // The place `target` names, if it is a variable followed only by fields and
 // indexes.
 fn place_of(target: &Expr) -> Option<(&str, &[(Pos, Access)])> {
@@ -1247,6 +1262,9 @@ struct Checker<'a> {
     types: &'a [TypeInfo],
     locals: Vec<Local>,
     ret: Type,
+    // In the body of a function, the number of its first locals that are
+    // its parameters.
+    params: usize,
     // Whether `ret` comes from the values, as in a closure without its
     // return type declared.
     infer_ret: bool,
@@ -1280,6 +1298,7 @@ impl<'a> Checker<'a> {
             types,
             locals,
             ret,
+            params: 0,
             infer_ret: false,
             captures: 0,
             changes_captures: false,
@@ -1329,8 +1348,13 @@ impl<'a> Checker<'a> {
             params,
             ret.clone(),
         );
-        let ty = body.block_for(&decl.body, Some(ret.clone()));
+        body.params = decl.params.len();
+        let outer = body.locals.len();
+        let ty = body.block_value(&decl.body, outer, Some(ret.clone()));
         body.expect(&ret, &ty, block_value_pos(&decl.body, decl.pos));
+        if let (Type::Ref { .. }, Some(value)) = (&ty, &decl.body.expr) {
+            body.returned(value);
+        }
         body.end_scope(0);
         self.absorb(body);
     }
@@ -1346,6 +1370,7 @@ impl<'a> Checker<'a> {
         self.resolved.loops.extend(body.resolved.loops);
         self.resolved.slices.extend(body.resolved.slices);
         (self.resolved.temporaries).extend(body.resolved.temporaries);
+        self.resolved.ref_calls.extend(body.resolved.ref_calls);
     }
 
     // `expr` where a value of type `expected` goes.
@@ -1510,9 +1535,9 @@ impl<'a> Checker<'a> {
                     let mut local = Local::new(name, ty, *mutable, *pos);
                     local.block = Some(outer);
                     if matches!(local.ty, Type::Ref { .. })
-                        && let Some((var, path, mutable)) = self.borrowed(value)
+                        && let Some(loans) = self.loans_of(value)
                     {
-                        local.loans = self.lend(var, path, mutable, value.pos);
+                        local.loans = loans;
                     }
                     self.locals.push(local);
                 }
@@ -1553,8 +1578,15 @@ impl<'a> Checker<'a> {
         let expr = expr?;
         let f = frame(self, stmts.len());
         self.frames.push(f);
+        // A block gives a reference where one is expected, though only the
+        // body of a function passes it on.
+        let wants_ref = matches!(hint, Some(Type::Ref { .. }));
         self.hint = hint;
-        let ty = self.expr(expr);
+        let ty = if wants_ref {
+            self.value(expr)
+        } else {
+            self.expr(expr)
+        };
         self.frames.pop();
         Some(ty)
     }
@@ -1612,14 +1644,102 @@ impl<'a> Checker<'a> {
     }
 
     // The loans of `let r = &a.x`: `a.x`, and the places `a` leads to, as
-    // `r` leads there through `a`.
-    fn lend(&mut self, var: &str, path: &[(Pos, Access)], mutable: bool, pos: Pos) -> Vec<Loan> {
-        let Some(loan) = self.loan(var, path, mutable, pos) else {
-            return Vec::new();
+    // `r` leads there through `a`. `None` for a value in no variable.
+    fn loans_of(&self, value: &Expr) -> Option<Vec<Loan>> {
+        let places = self.places(value)?;
+        let through = |loan: Loan| {
+            let mut loans = self.locals[loan.var].loans.clone();
+            loans.push(loan);
+            loans
         };
-        let mut loans = self.locals[loan.var].loans.clone();
-        loans.push(loan);
-        loans
+        Some(places.into_iter().flat_map(through).collect())
+    }
+
+    // The places that a reference leads to right away: the one that `&a.x`,
+    // `r` or `&mut *r` borrows, and for a call that returns a reference,
+    // those that the references it takes lead to, including the receiver
+    // of a method with `&self`. `None` for a value in no variable.
+    fn places(&self, value: &Expr) -> Option<Vec<Loan>> {
+        let pos = value.pos;
+        match &value.kind {
+            _ if self.resolved.temporaries.contains(&pos) => None,
+            ExprKind::Ref { target, mutable } => {
+                let (var, path) = place_of(target)?;
+                Some(Vec::from_iter(self.loan(var, path, *mutable, pos)))
+            }
+            ExprKind::Var(name) => match &self.locals[self.ref_local(name)?].ty {
+                Type::Ref { mutable, .. } => {
+                    Some(Vec::from_iter(self.loan(name, &[], *mutable, pos)))
+                }
+                _ => None,
+            },
+            ExprKind::Call { args, .. } if self.resolved.ref_calls.contains(&pos) => {
+                Some(self.arg_places(args))
+            }
+            ExprKind::Access { target, path } => {
+                let ((method_pos, Access::Method { args, .. }), before) = path.split_last()? else {
+                    return None;
+                };
+                if !self.resolved.ref_calls.contains(method_pos) {
+                    return None;
+                }
+                let mut places = self.arg_places(args);
+                if let Some(mutable) = self.borrowed_receiver(*method_pos)
+                    && let ExprKind::Var(var) = &target.kind
+                {
+                    places.extend(self.loan(var, before, mutable, *method_pos));
+                }
+                Some(places)
+            }
+            _ => None,
+        }
+    }
+
+    // The places that the references among `args` lead to.
+    fn arg_places(&self, args: &[Expr]) -> Vec<Loan> {
+        args.iter()
+            .filter_map(|arg| self.places(arg))
+            .flatten()
+            .collect()
+    }
+
+    // Whether the method at `pos` borrows the value it is called on, with
+    // `&mut self` or `&self`.
+    fn borrowed_receiver(&self, pos: Pos) -> Option<bool> {
+        let Some(Method::User { name, borrow: true }) = self.resolved.methods.get(&pos) else {
+            return None;
+        };
+        let (_, callee) = self.functions.iter().rev().find(|(f, _)| f == name)?;
+        match callee {
+            Type::Fn { params, .. } => match params.first()? {
+                Type::Ref { mutable, .. } => Some(*mutable),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    // A reference that a function returns can only lead where its
+    // reference parameters lead, as its other variables end with the call.
+    // A variable of the function that holds a reference leads there too,
+    // unless it borrows a value that is in no variable, which it then keeps.
+    fn returned(&mut self, value: &Expr) {
+        let Some(loans) = self.loans_of(value) else {
+            self.error(CheckErrorKind::ReturnedBorrow(None), value_pos(value));
+            return;
+        };
+        let ends = loans.iter().find_map(|loan| {
+            let local = &self.locals[loan.var];
+            match local.ty {
+                _ if loan.var < self.params && matches!(local.ty, Type::Ref { .. }) => None,
+                Type::Ref { .. } if local.loans.is_empty() => Some((None, loan.pos)),
+                Type::Ref { .. } => None,
+                _ => Some((Some(loan.name.clone()), loan.pos)),
+            }
+        });
+        if let Some((name, pos)) = ends {
+            self.error(CheckErrorKind::ReturnedBorrow(name), pos);
+        }
     }
 
     fn loan(&self, name: &str, path: &[(Pos, Access)], mutable: bool, pos: Pos) -> Option<Loan> {
@@ -1668,12 +1788,18 @@ impl<'a> Checker<'a> {
         self.error(kind, pos);
     }
 
-    // `let` and `=` can take a new reference, as in `let r = &a;`, though
-    // not one that is already in a variable.
+    // `let`, `=` and `return` can take a reference made by `&`, one in a
+    // variable or one that a call returns, as in `let r = &a;`, though not
+    // one that is the value of a block or another expression.
     fn value(&mut self, value: &Expr) -> Type {
         match &value.kind {
-            ExprKind::Ref { .. } => self.expr_or_ref(value),
+            ExprKind::Ref { .. } | ExprKind::Call { .. } => self.expr_or_ref(value),
             ExprKind::Var(name) if self.ref_local(name).is_some() => self.expr_or_ref(value),
+            ExprKind::Access { path, .. }
+                if matches!(path.last(), Some((_, Access::Method { .. }))) =>
+            {
+                self.expr_or_ref(value)
+            }
             _ => self.expr(value),
         }
     }
@@ -1682,23 +1808,6 @@ impl<'a> Checker<'a> {
     fn ref_local(&self, name: &str) -> Option<usize> {
         let i = self.locals.iter().rposition(|local| local.name == name)?;
         matches!(self.locals[i].ty, Type::Ref { .. }).then_some(i)
-    }
-
-    // The place that a reference given to a variable leads to, through the
-    // variable it is borrowed from: `a` for `&mut a` and `r` for `r`, which
-    // is like `&mut *r` and so leads to `r` and on to where `r` leads.
-    fn borrowed<'e>(&self, value: &'e Expr) -> Option<Borrowed<'e>> {
-        match &value.kind {
-            _ if self.resolved.temporaries.contains(&value.pos) => None,
-            ExprKind::Ref { target, mutable } => {
-                place_of(target).map(|(var, path)| (var, path, *mutable))
-            }
-            ExprKind::Var(name) => match &self.locals[self.ref_local(name)?].ty {
-                Type::Ref { mutable, .. } => Some((name.as_str(), &[][..], *mutable)),
-                _ => None,
-            },
-            _ => None,
-        }
     }
 
     // `r = &mut b` or `r = s`, which points the variable `r`, the local `i`,
@@ -1721,8 +1830,8 @@ impl<'a> Checker<'a> {
         }
         self.expect(&ty, &found, value_pos(value));
         self.use_place(&name, &[], Use::Write, pos);
-        let loans = match self.borrowed(value) {
-            Some((var, path, mutable)) => self.lend(var, path, mutable, value.pos),
+        let loans = match self.loans_of(value) {
+            Some(loans) => loans,
             None if matches!(value.kind, ExprKind::Ref { .. }) => {
                 let kind = CheckErrorKind::OutlivedBorrow {
                     borrowed: None,
@@ -1760,13 +1869,18 @@ impl<'a> Checker<'a> {
     // A block whose value goes where `hint` is expected.
     fn block_for(&mut self, block: &Block, hint: Option<Type>) -> Type {
         let outer = self.locals.len();
-        let ty = match self.stmts(&block.stmts, block.expr.as_deref(), outer, hint) {
+        let ty = self.block_value(block, outer, hint);
+        self.end_scope(outer);
+        ty
+    }
+
+    // The type of a block, whose scope the caller ends.
+    fn block_value(&mut self, block: &Block, outer: usize, hint: Option<Type>) -> Type {
+        match self.stmts(&block.stmts, block.expr.as_deref(), outer, hint) {
             Some(ty) => ty,
             None if self.diverges => Type::Never,
             None => Type::Unit,
-        };
-        self.end_scope(outer);
-        ty
+        }
     }
 
     fn end_scope(&mut self, outer: usize) {
@@ -1851,9 +1965,7 @@ impl<'a> Checker<'a> {
                     self.changing_call(callee, &ty, pos);
                     let name = ty.to_string();
                     let ty = self.call(&name, ty, args, pos, None, &[]);
-                    let loans = self.loans(args);
-                    self.exclusive(loans);
-                    return ty;
+                    return self.finish_call(ty, Vec::new(), args, pos);
                 };
                 // A closure that waits for the types of its parameters takes
                 // those of the arguments.
@@ -1890,9 +2002,7 @@ impl<'a> Checker<'a> {
                         self.call(name, ty, args, pos, bindings, &found)
                     }
                 };
-                let loans = self.loans(args);
-                self.exclusive(loans);
-                ty
+                self.finish_call(ty, Vec::new(), args, pos)
             }
             ExprKind::Unary { op, operand } => {
                 let ty = match op {
@@ -2066,6 +2176,14 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Return(value) => {
                 let (found, pos) = match value {
+                    Some(value) if !self.infer_ret && matches!(self.ret, Type::Ref { .. }) => {
+                        self.hint = Some(self.ret.clone());
+                        let found = self.value(value);
+                        if matches!(found, Type::Ref { .. }) {
+                            self.returned(value);
+                        }
+                        (found, value_pos(value))
+                    }
                     Some(value) => {
                         self.hint = (!self.infer_ret).then(|| self.ret.clone());
                         (self.expr(value), value_pos(value))
@@ -2725,27 +2843,33 @@ impl<'a> Checker<'a> {
         }
     }
 
-    // The places that the references among `args` lead to.
-    fn loans(&mut self, args: &[Expr]) -> Vec<Loan> {
-        let mut loans = Vec::new();
-        for arg in args {
-            let loan = match &arg.kind {
-                ExprKind::Ref { .. } if self.resolved.temporaries.contains(&arg.pos) => None,
-                ExprKind::Ref { target, mutable } => place_of(target)
-                    .and_then(|(name, path)| self.loan(name, path, *mutable, arg.pos)),
-                ExprKind::Var(name) => match self.local(name).map(|local| local.ty.clone()) {
-                    Some(Type::Ref { mutable, .. }) => self.loan(name, &[], mutable, arg.pos),
-                    _ => None,
-                },
-                _ => None,
-            };
-            loans.extend(loan);
+    // One call cannot take a `&mut` to a place along with any other reference
+    // to it, `receiver` being the place of the value a method is called on.
+    // A reference that the call returns leads where the references it takes
+    // do, so none of them can borrow a value that the call drops.
+    fn finish_call(&mut self, ty: Type, receiver: Vec<Loan>, args: &[Expr], pos: Pos) -> Type {
+        let mut loans = receiver;
+        loans.extend(self.arg_places(args));
+        self.exclusive(loans);
+        if !matches!(ty, Type::Ref { .. }) {
+            return ty;
         }
-        loans
+        self.resolved.ref_calls.insert(pos);
+        let temporaries = &self.resolved.temporaries;
+        let temporary = args
+            .iter()
+            .find(|arg| temporaries.contains(&arg.pos))
+            .map_or(pos, |arg| arg.pos);
+        if temporaries.contains(&temporary) {
+            let kind = CheckErrorKind::OutlivedBorrow {
+                borrowed: None,
+                holder: "the reference that the call returns".to_string(),
+            };
+            self.error(kind, temporary);
+        }
+        ty
     }
 
-    // One call cannot take a `&mut` to a place along with any other reference
-    // to it.
     fn exclusive(&mut self, loans: Vec<Loan>) {
         for (i, loan) in loans.iter().enumerate() {
             let earlier = loans[..i]
@@ -2827,6 +2951,9 @@ impl<'a> Checker<'a> {
         // slice does not.
         let mut place = true;
         for (i, (step_pos, step)) in path.iter().enumerate() {
+            // A method may return a reference, which the next step reads
+            // through.
+            ty = auto_deref(ty);
             let receiver = receiver
                 .filter(|_| place)
                 .map(|(name, var_pos)| (name, var_pos, &path[..i]));
@@ -3086,9 +3213,7 @@ impl<'a> Checker<'a> {
             mutable: false,
         };
         let ty = self.call(method, callee, args, pos, Some(bindings), &found);
-        loans.extend(self.loans(args));
-        self.exclusive(loans);
-        ty
+        self.finish_call(ty, loans, args, pos)
     }
 
     // The methods of `str`, arrays, `char` and `int`. `receiver` is the
@@ -3726,6 +3851,79 @@ mod tests {
                  g(&mut a) + *q"
             ),
             [] as [String; 0]
+        );
+    }
+
+    // A returned reference borrows what the references passed to the call
+    // lead to, the receiver of `&mut self` included.
+    #[test]
+    fn returning_references() {
+        assert_eq!(
+            warnings(
+                "struct P { x: int }
+                 impl P { fn x(&mut self) -> &mut int { &mut self.x } }
+                 fn first(a: &mut [int]) -> &mut int { let r = &mut a[0]; r }
+                 fn pick(a: &int, b: &int, c: bool) -> &int { if c { return a; } b }
+                 fn inc(x: &mut int) { *x += 1; }
+                 let mut a = [1];
+                 let r = first(&mut a);
+                 *r = 2;
+                 inc(first(&mut a));
+                 let mut p = P { x: 1 };
+                 let x = p.x();
+                 *x += a[0];
+                 let g = first;
+                 *pick(&a[0], &p.x, true) + *g(&mut a)"
+            ),
+            [] as [String; 0]
+        );
+    }
+
+    #[test]
+    fn returned_reference_errors() {
+        assert_eq!(
+            error("fn f(a: [int]) -> &int { &a[0] }"),
+            "1:26: cannot return a reference to a, which ends with the function"
+        );
+        assert_eq!(
+            error("fn f(a: &int) -> &int { let x = 1; let r = &x; if true { return r; } a }"),
+            "1:44: cannot return a reference to x, which ends with the function"
+        );
+        assert_eq!(
+            error(
+                "fn f(a: &mut [int]) -> &mut int { let mut b = [1]; g(&mut b) } fn g(a: &mut [int]) -> &mut int { &mut a[0] }"
+            ),
+            "1:54: cannot return a reference to b, which ends with the function"
+        );
+        assert_eq!(
+            error("fn mk() -> int { 1 } fn f(_a: &int) -> &int { &mk() }"),
+            "1:47: cannot return a reference to a value that is in no variable"
+        );
+        assert_eq!(
+            error("fn f(_a: &int) -> &int { let r = &[1][0]; r }"),
+            "1:43: cannot return a reference to a value that is in no variable"
+        );
+        assert_eq!(
+            error("fn f(a: &[int]) -> &int { &a[0] } let r = f(&[1]); print(*r);"),
+            "1:45: a value that is in no variable does not live as long as the reference that the call returns"
+        );
+        assert_eq!(
+            error(
+                "fn f(a: &mut [int]) -> &mut int { &mut a[0] } let mut a = [1]; let r = f(&mut a); print(a); *r = 2;"
+            ),
+            "1:89: cannot use a because it is borrowed as mutable"
+        );
+        assert_eq!(
+            error(
+                "fn f(a: &mut [int]) -> &mut int { &mut a[0] } fn g(_x: &mut int, _y: &[int]) {} let mut a = [1]; g(f(&mut a), &a);"
+            ),
+            "1:111: cannot borrow a as immutable because it is also borrowed as mutable"
+        );
+        assert_eq!(
+            error(
+                "fn f(a: &mut [int]) -> &mut int { &mut a[0] } let mut a = [1]; print(f(&mut a));"
+            ),
+            "1:70: a reference can only be passed as an argument, taken with & in a let or returned"
         );
     }
 
@@ -4590,14 +4788,14 @@ mod tests {
     fn reference_errors() {
         assert_eq!(
             error("let mut a = 1; let r = &mut a; let s = (r, 1);"),
-            "1:41: a reference can only be passed as an argument or taken with & in a let"
+            "1:41: a reference can only be passed as an argument, taken with & in a let or returned"
         );
         assert_eq!(
             errors("fn f(x: &mut int) -> bool { print(x); x == x }"),
             [
-                "1:35: a reference can only be passed as an argument or taken with & in a let",
-                "1:39: a reference can only be passed as an argument or taken with & in a let",
-                "1:44: a reference can only be passed as an argument or taken with & in a let"
+                "1:35: a reference can only be passed as an argument, taken with & in a let or returned",
+                "1:39: a reference can only be passed as an argument, taken with & in a let or returned",
+                "1:44: a reference can only be passed as an argument, taken with & in a let or returned"
             ]
         );
         assert_eq!(
@@ -4665,7 +4863,7 @@ mod tests {
         );
         assert_eq!(
             error("struct C {} impl C { fn f(&mut self) -> C { self } }"),
-            "1:45: a reference can only be passed as an argument or taken with & in a let"
+            "1:45: a reference can only be passed as an argument, taken with & in a let or returned"
         );
     }
 
@@ -4700,7 +4898,7 @@ mod tests {
         );
         assert_eq!(
             error("let a = 1; let b = [&a];"),
-            "1:21: a reference can only be passed as an argument or taken with & in a let"
+            "1:21: a reference can only be passed as an argument, taken with & in a let or returned"
         );
     }
 

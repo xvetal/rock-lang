@@ -76,7 +76,7 @@ impl fmt::Display for ParseErrorKind {
             ParseErrorKind::MisplacedRef => {
                 write!(
                     f,
-                    "a reference can only be the type of a parameter or a variable"
+                    "a reference can only be the type of a parameter, a variable or what a function returns"
                 )
             }
             ParseErrorKind::BreakOutsideLoop => write!(f, "'break' outside of a loop"),
@@ -495,7 +495,14 @@ impl Parser {
             Some(ty) => p.self_param(ty),
             None => p.param(),
         })?;
-        let ret = self.ret_type()?;
+        // Only a declared function can return a reference, as the checker
+        // knows from its parameters where the reference leads.
+        let ret = if self.peek() == &Token::Arrow {
+            self.advance();
+            self.binding_type()?
+        } else {
+            Type::Unit
+        };
         self.expect(Token::LBrace, "'{'")?;
         self.in_fn = true;
         self.in_method = method;
@@ -5408,8 +5415,12 @@ mod tests {
             Err(at(expected("parameter name", Token::Amp), 1, 19))
         );
         assert_eq!(
-            parse_program("fn f() -> &mut int {}"),
-            Err(at(ParseErrorKind::MisplacedRef, 1, 11))
+            parse_program("let f: fn() -> &int = g;"),
+            Err(at(ParseErrorKind::MisplacedRef, 1, 16))
+        );
+        assert_eq!(
+            parse_program("let f = |x: &int| -> &int { x };"),
+            Err(at(ParseErrorKind::MisplacedRef, 1, 22))
         );
         assert_eq!(
             parse_program("let a: [&mut int] = [];"),

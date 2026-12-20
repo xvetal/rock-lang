@@ -23,7 +23,7 @@ pub enum Value {
     Unit,
     Function(Rc<Function>),
     Closure(Rc<Closure>),
-    // Only a parameter holds one, so it never outlives its place.
+    // The checker makes sure that it never outlives its place.
     Ref(Rc<Place>),
 }
 

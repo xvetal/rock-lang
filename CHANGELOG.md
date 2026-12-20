@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Added
+- Functions and methods that return references, as in `fn first(a: &mut [int]) -> &mut int { &mut a[0] }` and `fn x(&mut self) -> &mut int { &mut self.x }`: the reference leads where the references passed to the call lead, the receiver of `&self` or `&mut self` included, so `let r = first(&mut a);` borrows `a`, and a function cannot return a reference to its own variable
 - A reference in a variable stops borrowing in a branch of `if` or `match` that does not mention it, if nothing after the branch does, so `if c { r.push(1); } else { a.push(2); }` is allowed; in a loop, the next round counts as after
 
 ## [0.25.0] - 2026-12-20

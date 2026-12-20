@@ -102,7 +102,13 @@ fn function(
     compiler.refs = (0..decl.params.len())
         .filter(|&slot| matches!(decl.params[slot].ty, Type::Ref { .. }))
         .collect();
-    compiler.block(&decl.body, decl.pos);
+    compiler.returns_ref = matches!(decl.ret, Type::Ref { .. });
+    let value = if compiler.returns_ref {
+        Compiler::arg
+    } else {
+        Compiler::expr
+    };
+    compiler.block_then(&decl.body, decl.pos, value);
     compiler.chunk.emit(Op::Return, decl.pos);
     Rc::new(Function {
         name: name.to_string(),
@@ -145,6 +151,11 @@ struct Compiler<'a> {
     refs: Vec<usize>,
     temps: usize,
     loops: Vec<Loop>,
+    // Whether the code is the body of a function that returns a reference.
+    returns_ref: bool,
+    // Whether the reference that the next call gives is passed on instead
+    // of read through. Only that call sees it.
+    keep_ref: bool,
 }
 
 struct Loop {
@@ -255,6 +266,8 @@ impl<'a> Compiler<'a> {
             refs: Vec::new(),
             temps: 0,
             loops: Vec::new(),
+            returns_ref: false,
+            keep_ref: false,
         }
     }
 
@@ -301,10 +314,15 @@ impl<'a> Compiler<'a> {
     }
 
     fn block(&mut self, block: &Block, pos: Pos) {
+        self.block_then(block, pos, Self::expr);
+    }
+
+    // A block whose value `value` compiles.
+    fn block_then(&mut self, block: &Block, pos: Pos, value: fn(&mut Self, &Expr)) {
         let outer = self.locals.len();
         self.stmts(&block.stmts);
         match &block.expr {
-            Some(value) => self.expr(value),
+            Some(expr) => value(self, expr),
             None => {
                 self.chunk.emit(Op::Unit, pos);
             }
@@ -347,6 +365,7 @@ impl<'a> Compiler<'a> {
 
     fn expr(&mut self, expr: &Expr) {
         let pos = expr.pos;
+        let keep_ref = std::mem::take(&mut self.keep_ref);
         match &expr.kind {
             ExprKind::Int(n) => {
                 self.chunk.emit(Op::Int(*n), pos);
@@ -391,6 +410,9 @@ impl<'a> Compiler<'a> {
                 self.temps -= args.len() + 1;
                 self.chunk.emit(Op::Call(args.len()), pos);
                 self.drop_temporaries(outer, pos);
+                if self.resolved.ref_calls.contains(&pos) && !keep_ref {
+                    self.chunk.emit(Op::Load, pos);
+                }
             }
             // Outside of an argument, as in `(&mut a).x`, a reference is only
             // read through, so `&f()` is the value of `f()`.
@@ -480,7 +502,7 @@ impl<'a> Compiler<'a> {
                 };
                 self.chunk.emit(op, pos);
             }
-            ExprKind::Access { target, path } => self.access(target, path),
+            ExprKind::Access { target, path } => self.access(target, path, keep_ref),
             ExprKind::Match { scrutinee, arms } => self.match_expr(scrutinee, arms, pos),
             ExprKind::Assign { .. } => {
                 self.assign(expr);
@@ -547,6 +569,7 @@ impl<'a> Compiler<'a> {
             ExprKind::Closure { params, body, .. } => self.closure(params, body, pos),
             ExprKind::Return(value) => {
                 match value {
+                    Some(value) if self.returns_ref => self.arg(value),
                     Some(value) => self.expr(value),
                     None => {
                         self.chunk.emit(Op::Unit, pos);
@@ -883,16 +906,28 @@ impl<'a> Compiler<'a> {
         self.locals.push(String::new());
     }
 
-    // Whether `value` gives a reference: `&a`, or a variable that holds one,
-    // which is passed on.
+    // Whether `value` gives a reference: `&a`, a variable that holds one,
+    // which is passed on, or a call that returns one.
     fn holds_ref(&self, value: &Expr) -> bool {
         match &value.kind {
             ExprKind::Ref { .. } => true,
             ExprKind::Var(name) => self
                 .local(name)
                 .is_some_and(|slot| self.refs.contains(&slot)),
-            _ => false,
+            _ => self.ref_call(value),
         }
+    }
+
+    fn ref_call(&self, value: &Expr) -> bool {
+        let pos = match &value.kind {
+            ExprKind::Call { .. } => value.pos,
+            ExprKind::Access { path, .. } => match path.last() {
+                Some((pos, Access::Method { .. })) => *pos,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        self.resolved.ref_calls.contains(&pos)
     }
 
     // A reference is passed on, not read through.
@@ -905,7 +940,10 @@ impl<'a> Compiler<'a> {
             {
                 self.chunk.emit(Op::GetLocal(slot), arg.pos);
             }
-            _ => self.expr(arg),
+            _ => {
+                self.keep_ref = self.ref_call(arg);
+                self.expr(arg);
+            }
         }
     }
 
@@ -969,7 +1007,7 @@ impl<'a> Compiler<'a> {
     // A method takes the value before it as its first argument, which must
     // follow the function on the stack, so the path is compiled from its
     // last method backwards.
-    fn access(&mut self, target: &Expr, path: &[(Pos, Access)]) {
+    fn access(&mut self, target: &Expr, path: &[(Pos, Access)], keep_ref: bool) {
         let last = path
             .iter()
             .rposition(|(_, step)| matches!(step, Access::Method { .. }));
@@ -979,7 +1017,11 @@ impl<'a> Compiler<'a> {
                     unreachable!("rposition finds a method");
                 };
                 self.method(target, &path[..i], args, *pos);
-                &path[i + 1..]
+                let rest = &path[i + 1..];
+                if self.resolved.ref_calls.contains(pos) && !(keep_ref && rest.is_empty()) {
+                    self.chunk.emit(Op::Load, *pos);
+                }
+                rest
             }
             None => {
                 self.expr(target);
@@ -1027,12 +1069,12 @@ impl<'a> Compiler<'a> {
                 self.chunk.emit(callee, pos);
                 self.temps += 1;
                 if *borrow && resolved.temporaries.contains(&pos) {
-                    self.access(target, path);
+                    self.access(target, path, false);
                     self.borrow_temporary(pos);
                 } else if *borrow {
                     self.borrow_place(target, path, pos);
                 } else {
-                    self.access(target, path);
+                    self.access(target, path, false);
                 }
                 self.temps += 1;
                 for arg in args {
@@ -1074,7 +1116,7 @@ impl<'a> Compiler<'a> {
             }
             // The other methods only read the value.
             method => {
-                self.access(target, path);
+                self.access(target, path, false);
                 match method {
                     Method::Len => Op::Len,
                     Method::Bytes => Op::Bytes,
