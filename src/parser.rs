@@ -867,7 +867,9 @@ impl Parser {
         let op_pos = self.peek_pos();
         let token = self.advance();
         let (var, deref, path) = match target.kind {
-            ExprKind::Deref(call) if is_call(&call) => {
+            // `*f(a) = v`, and `*f(a).r = v` through a reference in a field
+            // of what the call returns.
+            ExprKind::Deref(call) if is_call(&call) || calls_in(&call) => {
                 return self.assign_through(*call, Vec::new(), op, op_pos);
             }
             ExprKind::Access { target, mut path } => {
@@ -1921,6 +1923,15 @@ fn logical_node(left: Expr, rest: Vec<(LogicalOp, Pos, Expr)>) -> Expr {
         }
         .at(pos),
         None => left,
+    }
+}
+
+// Whether `expr` reads a field or an element of what a call returns, as in
+// `f(a).r` and `p.x().r`.
+fn calls_in(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Access { target, path } => is_call(target) || has_method(path),
+        _ => false,
     }
 }
 
@@ -3232,9 +3243,26 @@ mod tests {
                 type_names: vec![]
             })
         );
+        // `*` writes through what `f().r` gives, so the call takes the field
+        // along. The checker tells whether it holds a reference.
         assert_eq!(
-            parse_program("*f()[0] = 1;"),
-            Err(at(ParseErrorKind::Unexpected(Token::Eq), 1, 9))
+            parse_program("*f().r = 1;"),
+            Ok(Program {
+                stmts: vec![Stmt::Expr(Expr {
+                    kind: ExprKind::AssignThrough {
+                        call: Box::new(accessed(
+                            call("f", vec![]),
+                            vec![Access::Field("r".to_string())]
+                        )),
+                        path: vec![],
+                        op: None,
+                        value: Box::new(int(1))
+                    },
+                    pos: NO_POS
+                })],
+                expr: None,
+                type_names: vec![]
+            })
         );
         // The checker tells whether `p.x` holds a reference.
         assert_eq!(

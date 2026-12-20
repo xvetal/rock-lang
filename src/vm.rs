@@ -1506,10 +1506,20 @@ mod tests {
                  print(c.items.len()); print(c.items[3]);
                  let mut n = 0;
                  let k = Counter { n: &mut n };
-                 *k.n = 5; *k.n += 1; bump(k.n);
-                 print(*k.n); print(n); print(a);"
+                 *k.n = 5; *k.n += 1; bump(k.n); bump(&mut *k.n);
+                 let r = &*k.n;
+                 print(*r); print(n); print(a);"
             ),
-            "4\n10\n7\n7\n[2, 4, 6, 10]\n"
+            "4\n10\n8\n8\n[2, 4, 6, 10]\n"
+        );
+        // `(*r).x` reads through `r` first, `*w.r` last.
+        assert_eq!(
+            output(
+                "struct S { x: int }
+                 fn f(r: &mut S) { let p = &mut (*r).x; *p += 4; let q = &(*r).x; print(*q); }
+                 let mut s = S { x: 1 }; f(&mut s); print(s.x);"
+            ),
+            "5\n5\n"
         );
     }
 
@@ -1528,9 +1538,10 @@ mod tests {
                  c.add(5); c.items().push(0);
                  let d = c; let r = d.items; r.push(9); *d.items = [d.items.len()];
                  make(&mut a[0]).items.push(4); make(&mut a[0]).items[0] += 1;
+                 print(a[0]); *make(&mut a[0]).items = [9];
                  print(a);"
             ),
-            "[[2, 4], [4]]\n"
+            "[2, 4]\n[[9], [4]]\n"
         );
     }
 

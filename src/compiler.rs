@@ -959,6 +959,14 @@ impl<'a> Compiler<'a> {
             self.borrow_temporary(pos);
             return;
         }
+        // `&mut *w.r` borrows what the reference in `w.r` leads to, which
+        // `Op::Ref` follows to.
+        let target = match &target.kind {
+            ExprKind::Deref(operand) if matches!(operand.kind, ExprKind::Access { .. }) => {
+                &**operand
+            }
+            _ => target,
+        };
         let (var, path) = match &target.kind {
             ExprKind::Access { target, path } => (&**target, &path[..]),
             _ => (target, &[][..]),

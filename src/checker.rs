@@ -1198,6 +1198,11 @@ fn field_path(name: &str, path: &[(Pos, Access)]) -> String {
 // The place `target` names, if it is a variable followed only by fields and
 // indexes.
 fn place_of(target: &Expr) -> Option<(&str, &[(Pos, Access)])> {
+    // `*w.r` is the place that the reference in `w.r` leads to.
+    let target = match &target.kind {
+        ExprKind::Deref(operand) if matches!(operand.kind, ExprKind::Access { .. }) => operand,
+        _ => target,
+    };
     let (var, path) = match &target.kind {
         ExprKind::Access { target, path } => (&**target, &path[..]),
         _ => (target, &[][..]),
@@ -3742,6 +3747,16 @@ impl<'a> Checker<'a> {
         }
         // Only a reference can be written through, so a variable of another
         // type is not reported as immutable as well.
+        // `*a.x` would write through `a.x`, which is not a reference.
+        if deref
+            && !path.is_empty()
+            && let Some((ty, _)) = self.lookup(name)
+        {
+            return match self.access(auto_deref(ty), pos, path, None) {
+                ty @ (Type::Error | Type::Never) => ty,
+                ty => self.error(CheckErrorKind::NotARef(ty), pos),
+            };
+        }
         if deref
             && let Some(local) = self.local(name)
             && !matches!(local.ty, Type::Ref { .. } | Type::Error)
@@ -3755,12 +3770,7 @@ impl<'a> Checker<'a> {
         } else {
             ty
         };
-        let ty = self.access(ty, pos, path, None);
-        // `*r.x` would write through `r.x`, which is not a reference.
-        if deref && !path.is_empty() && !matches!(ty, Type::Error | Type::Never) {
-            return self.error(CheckErrorKind::NotARef(ty), pos);
-        }
-        ty
+        self.access(ty, pos, path, None)
     }
 
     // `w.r.x` or `*w.r`, a place behind the reference in the field `r`,
@@ -3867,14 +3877,30 @@ impl<'a> Checker<'a> {
     // variable, though its name reads as one.
     fn borrow(&mut self, target: &Expr, mutable: bool, pos: Pos) -> Type {
         let place = place_of(target).filter(|(name, _)| self.local(name).is_some());
-        let start = match &target.kind {
-            ExprKind::Access { target, .. } => target,
-            _ => target,
+        // `*` before the variable, as in `&mut *r` and `&mut (*r).x`, or
+        // before the whole place, as in `&mut *w.r`.
+        let (start, deref_end) = match &target.kind {
+            ExprKind::Access { target, .. } => (&**target, false),
+            ExprKind::Deref(operand) => match &operand.kind {
+                ExprKind::Access { target, .. } => (&**target, true),
+                _ => (target, false),
+            },
+            _ => (target, false),
         };
-        let deref = matches!(start.kind, ExprKind::Deref(_));
+        let deref_var = matches!(start.kind, ExprKind::Deref(_));
         let ty = match place {
             Some((name, path)) => {
                 self.use_place(name, path, Use::Borrow { mutable }, pos);
+                if deref_var
+                    && let Some((ty, _)) = self.lookup(name)
+                    && !matches!(ty, Type::Ref { .. } | Type::Error)
+                {
+                    return self.error(CheckErrorKind::NotARef(ty), start.pos);
+                }
+                // With a path, `place` reads through a reference in the
+                // variable anyway, so `deref` only tells it to write
+                // through the place itself.
+                let deref = deref_end || (deref_var && path.is_empty());
                 let ty = if mutable {
                     let kind = CheckErrorKind::BorrowImmutable;
                     let ty = self.place(name, deref, path, target.pos, kind);
@@ -3884,17 +3910,22 @@ impl<'a> Checker<'a> {
                     ty
                 } else {
                     let (ty, _) = self.lookup(name).expect("only a local is borrowed");
-                    if deref && !matches!(ty, Type::Ref { .. } | Type::Error) {
-                        return self.error(CheckErrorKind::NotARef(ty), start.pos);
-                    }
                     let ty = if path.is_empty() && !deref {
                         ty
                     } else {
                         auto_deref(ty)
                     };
                     let ty = self.access(ty, target.pos, path, None);
-                    // `&w.r` borrows what the reference in `w.r` leads to.
-                    if path.is_empty() { ty } else { auto_deref(ty) }
+                    match ty {
+                        // `&w.r` and `&*w.r` borrow what the reference in
+                        // `w.r` leads to.
+                        Type::Ref { .. } if !path.is_empty() => auto_deref(ty),
+                        Type::Error | Type::Never => ty,
+                        ty if deref_end => {
+                            return self.error(CheckErrorKind::NotARef(ty), target.pos);
+                        }
+                        ty => ty,
+                    }
                 };
                 // `a[r]` with a range `r` is a slice, so it is not a place.
                 if self.slice_in(path).is_some() {
@@ -4360,6 +4391,10 @@ mod tests {
             "let mut a = [1]; let mut b = [2]; let mut c = C { r: &mut a, n: 0 };
              c = C { r: &mut b, n: 1 }; a.push(1); c.r.push(2);",
             "let mut n = 0; struct K { n: &mut int } let k = K { n: &mut n }; *k.n += 1; print(n);",
+            "fn bump(n: &mut int) { *n += 1; } struct K { n: &mut int } let mut n = 0;
+             let k = K { n: &mut n }; bump(&mut *k.n); let r = &*k.n; print(*r);",
+            "fn g(a: &mut [int]) -> C { C { r: a, n: 0 } } let mut a = [1]; *g(&mut a).r = [2];",
+            "struct S { x: int } fn f(r: &mut S) { let p = &mut (*r).x; *p = 1; }",
         ] {
             assert_eq!(
                 warnings(&format!("{c} {input}")),
@@ -4431,6 +4466,26 @@ mod tests {
             (
                 "struct C { r: &mut [int] } let mut a = [1]; let c = C { r: &mut a }; *c.r[0] = 1;",
                 "1:71: int cannot be dereferenced",
+            ),
+            (
+                "struct K { n: &int } fn bump(n: &mut int) {} let n = 0; let k = K { n: &n }; bump(&mut *k.n);",
+                "1:88: cannot change a value behind a & reference: k.n",
+            ),
+            (
+                "struct S { x: int } let s = S { x: 1 }; let _p = &mut *s.x;",
+                "1:55: int cannot be dereferenced",
+            ),
+            (
+                "struct S { x: int } let s = S { x: 1 }; *s.x = 2;",
+                "1:42: int cannot be dereferenced",
+            ),
+            (
+                "struct V { r: &[int] } fn f(r: &[int]) -> V { V { r: r } } let a = [1]; *f(&a).r = [2];",
+                "1:80: cannot change a value behind a & reference that a call returns",
+            ),
+            (
+                "fn f() -> [int] { [1] } *f()[0] = 1;",
+                "1:29: int cannot be dereferenced",
             ),
             (
                 "struct V { r: &[int] } fn f(r: &[int]) -> V { V { r: r } } let a = [1]; f(&a).r[0] = 9;",
