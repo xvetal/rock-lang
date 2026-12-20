@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- References in struct fields, as in `struct Cursor { items: &mut [int], at: int }` made as `Cursor { items: &mut a, at: 0 }`: the struct borrows what its references lead to, as a reference does, so it can only be passed as an argument, kept in a variable or returned; `c.items.push(1)`, `c.items[0] = 5`, `*k.n += 1` and `make(&mut a).items[0] = 5` change the place behind a `&mut` field, and `let r = c.items;` takes the reference out; such a struct cannot be a field of another struct or a variant, be borrowed or get another reference in a field after it is made
+
 ## [0.26.0] - 2026-12-20
 
 ### Added

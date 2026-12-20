@@ -400,8 +400,8 @@ impl<W: Write> Vm<W> {
     }
 
     // The place that `path` leads to from the local in `slot`, taking the
-    // indexes off the stack. A reference in the local leads to its own place
-    // first.
+    // indexes off the stack. A reference on the way, in the local or in a
+    // field, leads to its own place.
     fn resolve(&mut self, slot: usize, path: &[Step]) -> Place {
         let indexes = self.stack.split_off(self.stack.len() - indexes(path));
         let mut place = match &self.locals[slot] {
@@ -416,7 +416,41 @@ impl<W: Write> Vm<W> {
             Step::Index => Key::Index(indexes.next().expect("counted above").as_int()),
             Step::Field(field) => Key::Field(*field),
         }));
-        place
+        self.follow(place)
+    }
+
+    // `place` with each reference on the way replaced by the place it leads
+    // to, so that a reference to a field that holds one leads past it, and a
+    // returned reference does not lead into a local of the function.
+    fn follow(&self, place: Place) -> Place {
+        let mut followed = Place {
+            slot: place.slot,
+            path: Vec::new(),
+        };
+        for key in place.path {
+            followed.path.push(key);
+            if let Some(Value::Ref(target)) = self.peek(&followed) {
+                followed = Place::clone(target);
+            }
+        }
+        followed
+    }
+
+    // The value at `place`, if it is there. A missing one is reported when
+    // the place is used.
+    fn peek(&self, place: &Place) -> Option<&Value> {
+        let mut value = &self.locals[place.slot];
+        for key in &place.path {
+            value = match (value, key) {
+                (Value::Array(items), Key::Index(index)) => {
+                    items.get(usize::try_from(*index).ok()?)?
+                }
+                (Value::Struct(value), Key::Field(field)) => &value.fields[*field],
+                (Value::Tuple(items), Key::Field(field)) => &items[*field],
+                _ => return None,
+            };
+        }
+        Some(value)
     }
 
     // Copies every array and struct on the way that another value still
@@ -1456,6 +1490,47 @@ mod tests {
                  print(c.n); print(a); print(b); print((&mut c).n + *&mut a[0]);"
             ),
             "13\n[3, 7, 3]\n[1, 2]\n16\n"
+        );
+    }
+
+    #[test]
+    fn references_in_fields() {
+        assert_eq!(
+            output(
+                "struct Cursor { items: &mut [int], at: int }
+                 struct Counter { n: &mut int }
+                 fn bump(n: &mut int) { *n += 1; }
+                 let mut a = [3, 1, 2];
+                 let c = Cursor { items: &mut a, at: 1 };
+                 c.items.push(4); c.items[0] = 10; c.items[c.at] += 5; c.items.sort();
+                 print(c.items.len()); print(c.items[3]);
+                 let mut n = 0;
+                 let k = Counter { n: &mut n };
+                 *k.n = 5; *k.n += 1; bump(k.n);
+                 print(*k.n); print(n); print(a);"
+            ),
+            "4\n10\n7\n7\n[2, 4, 6, 10]\n"
+        );
+    }
+
+    #[test]
+    fn struct_with_references_passed_on() {
+        assert_eq!(
+            output(
+                "struct Cursor { items: &mut [int], at: int }
+                 impl Cursor {
+                     fn add(self, x: int) { self.items.push(x + self.at); }
+                     fn items(self) -> &mut [int] { self.items }
+                 }
+                 fn make(items: &mut [int]) -> Cursor { Cursor { items: items, at: 0 } }
+                 let mut a = [[1], [2]];
+                 let c = Cursor { items: &mut a[1], at: 2 };
+                 c.add(5); c.items().push(0);
+                 let d = c; let r = d.items; r.push(9); *d.items = [d.items.len()];
+                 make(&mut a[0]).items.push(4); make(&mut a[0]).items[0] += 1;
+                 print(a);"
+            ),
+            "[[2, 4], [4]]\n"
         );
     }
 

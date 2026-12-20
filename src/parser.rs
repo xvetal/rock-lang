@@ -76,7 +76,7 @@ impl fmt::Display for ParseErrorKind {
             ParseErrorKind::MisplacedRef => {
                 write!(
                     f,
-                    "a reference can only be the type of a parameter, a variable or what a function returns"
+                    "a reference can only be the type of a parameter, a variable, a struct field or what a function returns"
                 )
             }
             ParseErrorKind::BreakOutsideLoop => write!(f, "'break' outside of a loop"),
@@ -613,7 +613,7 @@ impl Parser {
         let name = self.type_name(name);
         let result = self.type_params(false).and_then(|type_params| {
             self.expect(Token::LBrace, "'{'")?;
-            let fields = self.list(Token::RBrace, Self::field)?;
+            let fields = self.list(Token::RBrace, Self::struct_field)?;
             Ok(Stmt::Struct(StructDecl {
                 name,
                 pos,
@@ -723,10 +723,22 @@ impl Parser {
     }
 
     fn field(&mut self) -> Result<Field, ParseError> {
+        self.field_with(Self::ty)
+    }
+
+    // A field of a struct can hold a reference, unlike one of a variant.
+    fn struct_field(&mut self) -> Result<Field, ParseError> {
+        self.field_with(Self::binding_type)
+    }
+
+    fn field_with(
+        &mut self,
+        ty: fn(&mut Self) -> Result<Type, ParseError>,
+    ) -> Result<Field, ParseError> {
         let pos = self.peek_pos();
         let name = self.ident("field name")?;
         self.expect(Token::Colon, "':'")?;
-        let ty = self.ty()?;
+        let ty = ty(self)?;
         Ok(Field { name, ty, pos })
     }
 
@@ -874,7 +886,14 @@ impl Parser {
                     _ => (*target, false, path),
                 }
             }
-            ExprKind::Deref(target) => (*target, true, Vec::new()),
+            // `*w.r = v` writes through the reference in `w.r`.
+            ExprKind::Deref(target) => match *target {
+                Expr {
+                    kind: ExprKind::Access { target, path },
+                    ..
+                } => (*target, true, path),
+                target => (target, true, Vec::new()),
+            },
             _ => (target, false, Vec::new()),
         };
         let name = match var.kind {
@@ -3217,9 +3236,23 @@ mod tests {
             parse_program("*f()[0] = 1;"),
             Err(at(ParseErrorKind::Unexpected(Token::Eq), 1, 9))
         );
+        // The checker tells whether `p.x` holds a reference.
         assert_eq!(
             parse_program("*p.x = 1;"),
-            Err(at(ParseErrorKind::Unexpected(Token::Eq), 1, 6))
+            Ok(Program {
+                stmts: vec![Stmt::Expr(Expr {
+                    kind: ExprKind::Assign {
+                        name: "p".to_string(),
+                        deref: true,
+                        path: vec![(NO_POS, Access::Field("x".to_string()))],
+                        op: None,
+                        value: Box::new(int(1))
+                    },
+                    pos: NO_POS
+                })],
+                expr: None,
+                type_names: vec![]
+            })
         );
     }
 
@@ -3869,6 +3902,40 @@ mod tests {
                 expr: None,
                 type_names: vec![("P".to_string(), 0, NO_POS)]
             })
+        );
+    }
+
+    #[test]
+    fn struct_with_references() {
+        let field = |name: &str, mutable| Field {
+            name: name.to_string(),
+            ty: Type::Ref {
+                target: Box::new(Type::Int),
+                mutable,
+            },
+            pos: NO_POS,
+        };
+        assert_eq!(
+            parse_program("struct W { r: &int, m: &mut int }"),
+            Ok(Program {
+                stmts: vec![Stmt::Struct(StructDecl {
+                    name: "W".to_string(),
+                    pos: NO_POS,
+                    type_params: vec![],
+                    fields: vec![field("r", false), field("m", true)],
+                })],
+                expr: None,
+                type_names: vec![]
+            })
+        );
+        let misplaced = "a reference can only be the type of a parameter, a variable, a struct field or what a function returns";
+        assert_eq!(
+            errors("struct W { r: [&int] }")[0],
+            format!("1:16: {misplaced}")
+        );
+        assert_eq!(
+            errors("enum E { A(&int) }")[0],
+            format!("1:12: {misplaced}")
         );
     }
 
@@ -5547,10 +5614,6 @@ mod tests {
         assert_eq!(
             parse_program("fn f(x: &mut &mut int) {}"),
             Err(at(ParseErrorKind::MisplacedRef, 1, 14))
-        );
-        assert_eq!(
-            parse_program("*r.x = 1;"),
-            Err(at(ParseErrorKind::Unexpected(Token::Eq), 1, 6))
         );
     }
 

@@ -28,6 +28,10 @@ pub enum CheckErrorKind {
     AssignToImmutable(String),
     CallImmutable(String),
     CaptureRef(String),
+    NestedBorrowing(Type),
+    BorrowingAsValue(Type),
+    RefToBorrowing(Type),
+    RepointField(String),
     CannotInferParam(String),
     DuplicateFunction(String),
     Mismatch {
@@ -172,6 +176,21 @@ impl fmt::Display for CheckErrorKind {
                     "a closure cannot capture {name}, which holds a reference"
                 )
             }
+            CheckErrorKind::NestedBorrowing(ty) => {
+                write!(f, "a field cannot hold {ty}, which holds references")
+            }
+            CheckErrorKind::BorrowingAsValue(ty) => {
+                write!(
+                    f,
+                    "{ty} holds references, so it can only be passed as an argument, taken by a let or returned"
+                )
+            }
+            CheckErrorKind::RefToBorrowing(ty) => {
+                write!(f, "cannot take a reference to {ty}, which holds references")
+            }
+            CheckErrorKind::RepointField(name) => {
+                write!(f, "cannot point {name} at another place")
+            }
             CheckErrorKind::DuplicateFunction(name) => write!(f, "duplicate function: {name}"),
             CheckErrorKind::Mismatch { expected, found } => {
                 write!(f, "expected {expected}, found {found}")
@@ -270,7 +289,10 @@ impl fmt::Display for CheckErrorKind {
             }
             CheckErrorKind::NoMethods(ty) => write!(f, "{ty} has no methods"),
             CheckErrorKind::RefForTypeParam => {
-                write!(f, "a type parameter cannot stand for a reference")
+                write!(
+                    f,
+                    "a type parameter cannot stand for a reference or a struct that holds one"
+                )
             }
             CheckErrorKind::Unsatisfied { param, bound, ty } => {
                 let what = match bound {
@@ -606,6 +628,13 @@ pub struct Resolved {
     // reference, which is passed on where a reference goes and read
     // through elsewhere.
     pub ref_calls: HashSet<Pos>,
+    // The fields that hold references, by the positions where they are
+    // read, and whether the reference is `&mut`.
+    pub ref_fields: HashMap<Pos, bool>,
+    // The calls that return a struct with references, which leads where
+    // the references passed to the call do, as one that returns a
+    // reference does.
+    pub borrowing_calls: HashSet<Pos>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -811,7 +840,65 @@ fn declare_types(program: &Program, env: &Env) -> (Vec<TypeInfo>, Vec<CheckError
             errors.push(CheckErrorKind::RecursiveType(info.name.clone()).at(info.pos));
         }
     }
+    // A field can hold a reference, but not a struct that holds one, nor a
+    // reference to such a struct.
+    for stmt in &program.stmts {
+        let parts: Vec<(&Type, Pos)> = match stmt {
+            Stmt::Struct(decl) => decl.fields.iter().map(|f| (&f.ty, f.pos)).collect(),
+            Stmt::Enum(decl) => (decl.variants.iter())
+                .flat_map(|v| v.fields.iter().map(move |ty| (ty, v.pos)))
+                .collect(),
+            _ => continue,
+        };
+        for (ty, pos) in parts {
+            let ty = resolve(ty, &types);
+            let inner = match &ty {
+                Type::Ref { target, .. } => target,
+                ty => ty,
+            };
+            if let Some(found) = borrowing_part(inner, &types) {
+                errors.push(CheckErrorKind::NestedBorrowing(found).at(pos));
+            }
+        }
+    }
     (types, errors)
+}
+
+// Whether a value of type `ty` holds references, so that it goes only where
+// a reference can: a reference, or a struct with a field that is one.
+// `Some(true)` if one of them is `&mut`.
+fn borrows(ty: &Type, types: &[TypeInfo]) -> Option<bool> {
+    match ty {
+        Type::Ref { mutable, .. } => Some(*mutable),
+        Type::Named(name, _) => {
+            let info = types.iter().find(|s| &s.name == name)?;
+            let TypeKind::Struct(fields) = &info.kind else {
+                return None;
+            };
+            (fields.iter())
+                .filter_map(|(_, ty)| match ty {
+                    Type::Ref { mutable, .. } => Some(*mutable),
+                    _ => None,
+                })
+                .reduce(|a, b| a || b)
+        }
+        _ => None,
+    }
+}
+
+// A struct with references that `ty` holds, other than in a function.
+fn borrowing_part(ty: &Type, types: &[TypeInfo]) -> Option<Type> {
+    match ty {
+        Type::Named(..) if borrows(ty, types).is_some() => Some(ty.clone()),
+        Type::Named(_, parts) | Type::Tuple(parts) => {
+            parts.iter().find_map(|part| borrowing_part(part, types))
+        }
+        Type::Array(element)
+        | Type::Ref {
+            target: element, ..
+        } => borrowing_part(element, types),
+        _ => None,
+    }
 }
 
 // An unknown type name, or one with the wrong number of type arguments, is
@@ -1038,6 +1125,10 @@ struct Loan {
     fields: Vec<String>,
     mutable: bool,
     pos: Pos,
+    // Whether the variable is a struct with references, and the loan is of
+    // where they lead, as for `w.r`, `&mut w.r[0]` and `w` itself, which
+    // copies them. Such a loan does not end with the variable.
+    through_ref: bool,
 }
 
 impl Loan {
@@ -1074,12 +1165,34 @@ struct Frame {
 // What a method is called on: a place in a variable, with the position of
 // the variable and the path to the place, as in `a[0].f()`, the place
 // behind a reference that a call returns, which tells whether it is `&mut`,
-// or a value in no variable.
+// or a value in no variable. A place behind a reference in a field, as in
+// `w.r.push(1)`, is named by the path through the field, but changes
+// through `&mut` without the variable being `mut`.
 #[derive(Clone, Copy)]
 enum Receiver<'a> {
     Place(&'a str, Pos, &'a [(Pos, Access)]),
+    Behind(&'a str, Pos, &'a [(Pos, Access)], bool),
     Returned(bool),
     Value,
+}
+
+impl<'a> Receiver<'a> {
+    fn place(self) -> Option<(&'a str, &'a [(Pos, Access)])> {
+        match self {
+            Receiver::Place(name, _, path) | Receiver::Behind(name, _, path, _) => {
+                Some((name, path))
+            }
+            _ => None,
+        }
+    }
+}
+
+// `w.r`, the variable and the field that `path` starts with.
+fn field_path(name: &str, path: &[(Pos, Access)]) -> String {
+    match path.first() {
+        Some((_, Access::Field(field))) => format!("{name}.{field}"),
+        _ => name.to_string(),
+    }
 }
 
 // The place `target` names, if it is a variable followed only by fields and
@@ -1372,8 +1485,16 @@ impl<'a> Checker<'a> {
             .params
             .iter()
             .map(|p| Local::new(&p.name, resolve(&p.ty, self.types), p.mutable, p.pos))
-            .collect();
+            .collect::<Vec<_>>();
         let ret = resolve(&decl.ret, self.types);
+        let types = (params.iter().map(|p| (&p.ty, p.pos))).chain([(&ret, decl.pos)]);
+        for (ty, pos) in types {
+            if let Type::Ref { target, .. } = ty
+                && borrows(target, self.types).is_some()
+            {
+                self.error(CheckErrorKind::RefToBorrowing((**target).clone()), pos);
+            }
+        }
         let mut body = Checker::new(
             self.functions,
             self.methods,
@@ -1385,7 +1506,9 @@ impl<'a> Checker<'a> {
         let outer = body.locals.len();
         let ty = body.block_value(&decl.body, outer, Some(ret.clone()));
         body.expect(&ret, &ty, block_value_pos(&decl.body, decl.pos));
-        if let (Type::Ref { .. }, Some(value)) = (&ty, &decl.body.expr) {
+        if let Some(value) = &decl.body.expr
+            && borrows(&ty, self.types).is_some()
+        {
             body.returned(value);
         }
         body.end_scope(0);
@@ -1404,6 +1527,8 @@ impl<'a> Checker<'a> {
         self.resolved.slices.extend(body.resolved.slices);
         (self.resolved.temporaries).extend(body.resolved.temporaries);
         self.resolved.ref_calls.extend(body.resolved.ref_calls);
+        (self.resolved.ref_fields).extend(body.resolved.ref_fields);
+        (self.resolved.borrowing_calls).extend(body.resolved.borrowing_calls);
     }
 
     // `expr` where a value of type `expected` goes.
@@ -1487,7 +1612,7 @@ impl<'a> Checker<'a> {
         }
         self.absorb(inner);
         for (name, ty) in &captures {
-            if let Type::Ref { .. } = ty {
+            if borrows(ty, self.types).is_some() {
                 self.error(CheckErrorKind::CaptureRef(name.clone()), pos);
             }
         }
@@ -1567,7 +1692,7 @@ impl<'a> Checker<'a> {
                     let ty = self.let_type(ty.as_ref(), found, value);
                     let mut local = Local::new(name, ty, *mutable, *pos);
                     local.block = Some(outer);
-                    if matches!(local.ty, Type::Ref { .. })
+                    if borrows(&local.ty, self.types).is_some()
                         && let Some(loans) = self.loans_of(value)
                     {
                         local.loans = loans;
@@ -1613,7 +1738,9 @@ impl<'a> Checker<'a> {
         self.frames.push(f);
         // A block gives a reference where one is expected, though only the
         // body of a function passes it on.
-        let wants_ref = matches!(hint, Some(Type::Ref { .. }));
+        let wants_ref = hint
+            .as_ref()
+            .is_some_and(|ty| borrows(ty, self.types).is_some());
         self.hint = hint;
         let ty = if wants_ref {
             self.value(expr)
@@ -1628,7 +1755,7 @@ impl<'a> Checker<'a> {
     // later one takes it.
     fn holders(&self) -> impl Iterator<Item = usize> + '_ {
         (0..self.locals.len())
-            .filter(|&h| matches!(self.locals[h].ty, Type::Ref { .. }) && self.visible(h))
+            .filter(|&h| borrows(&self.locals[h].ty, self.types).is_some() && self.visible(h))
     }
 
     fn visible(&self, h: usize) -> bool {
@@ -1695,7 +1822,9 @@ impl<'a> Checker<'a> {
     // The places that a reference leads to right away: the one that `&a.x`,
     // `r` or `&mut *r` borrows, and for a call that returns a reference,
     // those that the references it takes lead to, including the receiver
-    // of a method with `&self`. `None` for a value in no variable.
+    // of a method with `&self`. A struct with references leads where they
+    // do, and `w.r` borrows the field `r` of `w`. `None` for a value in no
+    // variable.
     fn places(&self, value: &Expr) -> Option<Vec<Loan>> {
         let pos = value.pos;
         match &value.kind {
@@ -1704,18 +1833,40 @@ impl<'a> Checker<'a> {
                 let (var, path) = place_of(target)?;
                 Some(Vec::from_iter(self.loan(var, path, *mutable, pos)))
             }
-            ExprKind::Var(name) => match &self.locals[self.ref_local(name)?].ty {
-                Type::Ref { mutable, .. } => {
-                    Some(Vec::from_iter(self.loan(name, &[], *mutable, pos)))
-                }
-                _ => None,
-            },
-            ExprKind::Call { args, .. } if self.resolved.ref_calls.contains(&pos) => {
-                Some(self.arg_places(args))
+            ExprKind::Var(name) => {
+                let i = self.ref_local(name)?;
+                let mutable = borrows(&self.locals[i].ty, self.types)?;
+                let loan = match self.locals[i].ty {
+                    Type::Ref { .. } => self.loan(name, &[], mutable, pos),
+                    _ => self.loan_through(name, &[], mutable, pos),
+                };
+                Some(Vec::from_iter(loan))
             }
-            ExprKind::Access { target, path } => self.method_places(target, path),
+            ExprKind::Call { args, .. } if self.gives_loans(pos) => Some(self.arg_places(args)),
+            ExprKind::Struct { fields, base, .. } => {
+                let values = fields.iter().map(|(_, _, value)| value);
+                let places = values.chain(base.as_deref()).filter_map(|v| self.places(v));
+                Some(places.flatten().collect())
+            }
+            ExprKind::Access { target, path } => match path.as_slice() {
+                [(field_pos, Access::Field(_))] => {
+                    let mutable = *self.resolved.ref_fields.get(field_pos)?;
+                    match &target.kind {
+                        ExprKind::Var(var) => {
+                            Some(Vec::from_iter(self.loan(var, path, mutable, *field_pos)))
+                        }
+                        _ => self.places(target),
+                    }
+                }
+                _ => self.method_places(target, path),
+            },
             _ => None,
         }
+    }
+
+    // Whether the call at `pos` returns a reference or a struct with them.
+    fn gives_loans(&self, pos: Pos) -> bool {
+        self.resolved.ref_calls.contains(&pos) || self.resolved.borrowing_calls.contains(&pos)
     }
 
     // `places` for a call of the method that `path` ends with, whose
@@ -1725,7 +1876,7 @@ impl<'a> Checker<'a> {
         let ((method_pos, Access::Method { args, .. }), before) = path.split_last()? else {
             return None;
         };
-        if !self.resolved.ref_calls.contains(method_pos) {
+        if !self.gives_loans(*method_pos) {
             return None;
         }
         let mut places = self.arg_places(args);
@@ -1745,11 +1896,17 @@ impl<'a> Checker<'a> {
     }
 
     // The places behind the reference that `target` followed by `path`
-    // gives, if it is a call. Nothing for another value.
+    // gives, if it is a call, or a field of a struct that a call returns.
+    // Nothing for another value.
     fn returned_places(&self, target: &Expr, path: &[(Pos, Access)]) -> Option<Vec<Loan>> {
-        match path.last() {
+        match path.split_last() {
             None => self.places(target),
-            Some((_, Access::Method { .. })) => self.method_places(target, path),
+            Some(((_, Access::Method { .. }), _)) => self.method_places(target, path),
+            Some(((pos, Access::Field(_)), before))
+                if self.resolved.ref_fields.contains_key(pos) =>
+            {
+                self.returned_places(target, before)
+            }
             Some(_) => Some(Vec::new()),
         }
     }
@@ -1793,6 +1950,7 @@ impl<'a> Checker<'a> {
                 _ if loan.var < self.params && matches!(local.ty, Type::Ref { .. }) => None,
                 Type::Ref { .. } if local.loans.is_empty() => Some((None, loan.pos)),
                 Type::Ref { .. } => None,
+                _ if loan.through_ref => None,
                 _ => Some((Some(loan.name.clone()), loan.pos)),
             }
         });
@@ -1816,7 +1974,23 @@ impl<'a> Checker<'a> {
             fields,
             mutable,
             pos,
+            through_ref: (path.first())
+                .is_some_and(|(p, _)| self.resolved.ref_fields.contains_key(p)),
         })
+    }
+
+    // A loan of the places that the references in the struct in `name`
+    // lead to, which a copy of the struct holds.
+    fn loan_through(
+        &self,
+        name: &str,
+        path: &[(Pos, Access)],
+        mutable: bool,
+        pos: Pos,
+    ) -> Option<Loan> {
+        let mut loan = self.loan(name, path, mutable, pos)?;
+        loan.through_ref = true;
+        Some(loan)
     }
 
     // A place cannot be used in a way that a reference held to it forbids:
@@ -1852,23 +2026,23 @@ impl<'a> Checker<'a> {
     // `let`, `=` and `return` can take a reference made by `&`, one in a
     // variable or one that a call returns, as in `let r = &a;`, though not
     // one that is the value of a block or another expression.
+    // The same goes for a struct with references, and for a reference in a
+    // field, as in `let r = w.r;`.
     fn value(&mut self, value: &Expr) -> Type {
         match &value.kind {
-            ExprKind::Ref { .. } | ExprKind::Call { .. } => self.expr_or_ref(value),
+            ExprKind::Ref { .. }
+            | ExprKind::Call { .. }
+            | ExprKind::Access { .. }
+            | ExprKind::Struct { .. } => self.expr_or_ref(value),
             ExprKind::Var(name) if self.ref_local(name).is_some() => self.expr_or_ref(value),
-            ExprKind::Access { path, .. }
-                if matches!(path.last(), Some((_, Access::Method { .. }))) =>
-            {
-                self.expr_or_ref(value)
-            }
             _ => self.expr(value),
         }
     }
 
-    // The local `name` if it holds a reference.
+    // The local `name` if it holds a reference or a struct with them.
     fn ref_local(&self, name: &str) -> Option<usize> {
         let i = self.locals.iter().rposition(|local| local.name == name)?;
-        matches!(self.locals[i].ty, Type::Ref { .. }).then_some(i)
+        borrows(&self.locals[i].ty, self.types).map(|_| i)
     }
 
     // `r = &mut b` or `r = s`, which points the variable `r`, the local `i`,
@@ -1882,7 +2056,7 @@ impl<'a> Checker<'a> {
         self.changes_captures |= i < self.captures;
         let ty = self.locals[i].ty.clone();
         self.locals[i].assigned = true;
-        if !matches!(found, Type::Ref { .. }) {
+        if borrows(&found, self.types).is_none() {
             self.expect(&ty, &found, value_pos(value));
             return;
         }
@@ -2007,6 +2181,9 @@ impl<'a> Checker<'a> {
     fn expr(&mut self, expr: &Expr) -> Type {
         match self.expr_or_ref(expr) {
             Type::Ref { .. } => self.error(CheckErrorKind::RefAsValue, value_pos(expr)),
+            ty if borrows(&ty, self.types).is_some() => {
+                self.error(CheckErrorKind::BorrowingAsValue(ty), value_pos(expr))
+            }
             ty => ty,
         }
     }
@@ -2318,6 +2495,17 @@ impl<'a> Checker<'a> {
                     } => *target,
                     Type::Ref { .. } => self.error(CheckErrorKind::ChangeBehindReturnedRef, pos),
                     ty @ (Type::Error | Type::Never) => ty,
+                    // `f(a).r[0] = v` writes through the reference in the
+                    // field `r` of the struct that `f` returns.
+                    ty if path.len() > 1
+                        && let Some((_, Access::Field(field))) = path.first()
+                        && let Some(mutable) = self.ref_field_of(&ty, field) =>
+                    {
+                        if !mutable {
+                            self.error(CheckErrorKind::ChangeBehindReturnedRef, pos);
+                        }
+                        ty
+                    }
                     ty if path.is_empty() => {
                         self.error(CheckErrorKind::NotARef(ty), value_pos(call))
                     }
@@ -2712,9 +2900,26 @@ impl<'a> Checker<'a> {
         {
             self.error(CheckErrorKind::UpdateVariant(name.to_string()), base.pos);
         }
+        // A field that holds a reference takes one as `let` does.
         let found: Vec<Type> = fields
             .iter()
-            .map(|(_, _, value)| self.expr(value))
+            .map(|(field, field_pos, value)| {
+                let Some((_, Type::Ref { mutable, .. })) =
+                    declared.iter().find(|(n, _)| n == field)
+                else {
+                    return self.expr(value);
+                };
+                self.resolved.ref_fields.insert(*field_pos, *mutable);
+                let ty = self.value(value);
+                if self.resolved.temporaries.contains(&value.pos) {
+                    let kind = CheckErrorKind::OutlivedBorrow {
+                        borrowed: None,
+                        holder: name.to_string(),
+                    };
+                    self.error(kind, value_pos(value));
+                }
+                ty
+            })
             .collect();
         let mut bindings = Vec::new();
         for ((field, _, _), found) in fields.iter().zip(&found) {
@@ -2727,7 +2932,7 @@ impl<'a> Checker<'a> {
             info.params.iter().map(|p| param(p)).collect(),
         );
         let base = base.map(|base| {
-            let found = self.expr(base);
+            let found = self.value(base);
             bind(&generic, &found, &mut bindings);
             (found, value_pos(base))
         });
@@ -2874,7 +3079,7 @@ impl<'a> Checker<'a> {
             let mut ty = self.expr_for(arg, &substitute(param, &bindings));
             // A type parameter stands for the type of a value, so a reference
             // passed for it could outlive what it borrows.
-            if let (Type::Param { .. }, Type::Ref { .. }) = (param, &ty) {
+            if matches!(param, Type::Param { .. }) && borrows(&ty, self.types).is_some() {
                 ty = self.error(CheckErrorKind::RefForTypeParam, value_pos(arg));
             }
             bind(param, &ty, &mut bindings);
@@ -2980,10 +3185,11 @@ impl<'a> Checker<'a> {
         let mut loans = receiver;
         loans.extend(self.arg_places(args));
         self.exclusive(loans);
-        if !matches!(ty, Type::Ref { .. }) {
-            return ty;
-        }
-        self.resolved.ref_calls.insert(pos);
+        match ty {
+            Type::Ref { .. } => self.resolved.ref_calls.insert(pos),
+            _ if borrows(&ty, self.types).is_some() => self.resolved.borrowing_calls.insert(pos),
+            _ => return ty,
+        };
         let temporaries = &self.resolved.temporaries;
         let temporary = args
             .iter()
@@ -3088,18 +3294,28 @@ impl<'a> Checker<'a> {
         // Whether the steps so far lead to a place in the variable, which a
         // slice does not.
         let mut place = true;
+        // Whether the steps so far went through a field that holds a
+        // reference, and if it is `&mut`.
+        let mut behind = None;
         let outer = self.held.len();
         for (i, (step_pos, step)) in path.iter().enumerate() {
-            // A call may give a reference, which the next step reads through.
+            // A call or a field may give a reference, which the next step
+            // reads through.
             let returned = match &ty {
                 Type::Ref { mutable, .. } => Some(*mutable),
                 _ => None,
             };
             ty = auto_deref(ty);
-            let receiver = match (receiver.filter(|_| place), returned) {
-                (Some((name, var_pos)), _) => Receiver::Place(name, var_pos, &path[..i]),
-                (None, Some(mutable)) => Receiver::Returned(mutable),
-                (None, None) => Receiver::Value,
+            if place && returned.is_some() {
+                behind = returned;
+            }
+            let receiver = match (receiver.filter(|_| place), behind, returned) {
+                (Some((name, var_pos)), Some(mutable), _) => {
+                    Receiver::Behind(name, var_pos, &path[..i], mutable)
+                }
+                (Some((name, var_pos)), None, _) => Receiver::Place(name, var_pos, &path[..i]),
+                (None, _, Some(mutable)) => Receiver::Returned(mutable),
+                (None, _, None) => Receiver::Value,
             };
             if let (Receiver::Returned(_), Some(target)) = (receiver, target) {
                 let places = self.returned_places(target, &path[..i]);
@@ -3180,6 +3396,9 @@ impl<'a> Checker<'a> {
             return self.error(kind, pos);
         };
         self.resolved.fields.insert(pos, place);
+        if let Type::Ref { mutable, .. } = fields[place].1 {
+            self.resolved.ref_fields.insert(pos, mutable);
+        }
         info.part(&fields[place].1, args)
     }
 
@@ -3205,8 +3424,21 @@ impl<'a> Checker<'a> {
     // `&self`, as `&c` would. `a.len()` and a method with `self` read it.
     // A reference that a call returns is passed on as it is.
     fn use_receiver(&mut self, receiver: Receiver, how: Use, pos: Pos) {
+        let changes = matches!(how, Use::Write | Use::Borrow { mutable: true });
         let (name, var_pos, path) = match receiver {
             Receiver::Place(name, var_pos, path) => (name, var_pos, path),
+            Receiver::Behind(name, _, path, false) if changes => {
+                let kind = CheckErrorKind::ChangeBehindRef(field_path(name, path));
+                self.error(kind, pos);
+                return;
+            }
+            Receiver::Behind(name, var_pos, path, _) => {
+                if let Some(local) = self.local(name) {
+                    local.used = true;
+                }
+                self.use_place(name, path, how, var_pos);
+                return;
+            }
             Receiver::Returned(false) if matches!(how, Use::Borrow { mutable: true }) => {
                 self.error(CheckErrorKind::ChangeBehindReturnedRef, pos);
                 return;
@@ -3345,7 +3577,7 @@ impl<'a> Checker<'a> {
         let borrow = match params[0] {
             Type::Ref { mutable, .. } => {
                 self.use_receiver(receiver, Use::Borrow { mutable }, pos);
-                if let Receiver::Place(name, _, path) = receiver {
+                if let Some((name, path)) = receiver.place() {
                     loans.extend(self.loan(name, path, mutable, pos));
                 }
                 true
@@ -3486,7 +3718,7 @@ impl<'a> Checker<'a> {
             mutable: false,
         };
         let outer = self.reserved.len();
-        if changes && let Receiver::Place(name, _, path) = receiver {
+        if changes && let Some((name, path)) = receiver.place() {
             let loan = self.loan(name, path, true, pos);
             self.reserved.extend(loan);
         }
@@ -3505,6 +3737,9 @@ impl<'a> Checker<'a> {
         pos: Pos,
         immutable: fn(String) -> CheckErrorKind,
     ) -> Type {
+        if let Some(mutable) = self.ref_field(name, path) {
+            return self.place_behind_field(name, deref, path, pos, mutable);
+        }
         // Only a reference can be written through, so a variable of another
         // type is not reported as immutable as well.
         if deref
@@ -3520,7 +3755,60 @@ impl<'a> Checker<'a> {
         } else {
             ty
         };
-        self.access(ty, pos, path, None)
+        let ty = self.access(ty, pos, path, None);
+        // `*r.x` would write through `r.x`, which is not a reference.
+        if deref && !path.is_empty() && !matches!(ty, Type::Error | Type::Never) {
+            return self.error(CheckErrorKind::NotARef(ty), pos);
+        }
+        ty
+    }
+
+    // `w.r.x` or `*w.r`, a place behind the reference in the field `r`,
+    // which changes without `w` being `mut`, as long as the reference is
+    // `&mut`.
+    fn place_behind_field(
+        &mut self,
+        name: &str,
+        deref: bool,
+        path: &[(Pos, Access)],
+        pos: Pos,
+        mutable: bool,
+    ) -> Type {
+        let (ty, _) = self.lookup(name).expect("a local has a field");
+        if !mutable {
+            self.error(CheckErrorKind::ChangeBehindRef(field_path(name, path)), pos);
+        }
+        let ty = self.access(ty, pos, path, None);
+        if deref && path.len() > 1 && !matches!(ty, Type::Error | Type::Never) {
+            return self.error(CheckErrorKind::NotARef(ty), pos);
+        }
+        auto_deref(ty)
+    }
+
+    // Whether `path` starts with a field of the struct in the local `name`
+    // that holds a reference, and if that reference is `&mut`.
+    fn ref_field(&self, name: &str, path: &[(Pos, Access)]) -> Option<bool> {
+        let Some((_, Access::Field(field))) = path.first() else {
+            return None;
+        };
+        let local = self.locals.iter().rfind(|local| local.name == name)?;
+        self.ref_field_of(&local.ty, field)
+    }
+
+    // Whether `field` of a struct of type `ty` holds a reference, and if it
+    // is `&mut`.
+    fn ref_field_of(&self, ty: &Type, field: &str) -> Option<bool> {
+        let Type::Named(ty, _) = ty else {
+            return None;
+        };
+        let info = self.types.iter().find(|info| &info.name == ty)?;
+        let TypeKind::Struct(fields) = &info.kind else {
+            return None;
+        };
+        match fields.iter().find(|(n, _)| n == field)? {
+            (_, Type::Ref { mutable, .. }) => Some(*mutable),
+            _ => None,
+        }
     }
 
     // Where `path`, already checked, takes a slice, if it does.
@@ -3534,6 +3822,13 @@ impl<'a> Checker<'a> {
     // `name = v`, `*name = v` or `name.x = v`. A variable that holds a
     // reference is given another one by `reassign`.
     fn target(&mut self, name: &str, deref: bool, path: &[(Pos, Access)], pos: Pos) -> Type {
+        // A struct keeps the references it is made with, so the places it
+        // borrows are known from its literal.
+        if !deref && path.len() == 1 && self.ref_field(name, path).is_some() {
+            self.lookup(name);
+            let kind = CheckErrorKind::RepointField(field_path(name, path));
+            return self.error(kind, pos);
+        }
         self.use_place(name, path, Use::Write, pos);
         let ty = self.place(name, deref, path, pos, CheckErrorKind::AssignToImmutable);
         // A slice is a new value, so a change to it would be lost.
@@ -3597,7 +3892,9 @@ impl<'a> Checker<'a> {
                     } else {
                         auto_deref(ty)
                     };
-                    self.access(ty, target.pos, path, None)
+                    let ty = self.access(ty, target.pos, path, None);
+                    // `&w.r` borrows what the reference in `w.r` leads to.
+                    if path.is_empty() { ty } else { auto_deref(ty) }
                 };
                 // `a[r]` with a range `r` is a slice, so it is not a place.
                 if self.slice_in(path).is_some() {
@@ -3622,6 +3919,9 @@ impl<'a> Checker<'a> {
         };
         match ty {
             Type::Error => Type::Error,
+            ty if !matches!(ty, Type::Ref { .. }) && borrows(&ty, self.types).is_some() => {
+                self.error(CheckErrorKind::RefToBorrowing(ty), pos)
+            }
             ty => Type::Ref {
                 target: Box::new(ty),
                 mutable,
@@ -4046,6 +4346,112 @@ mod tests {
                  *pick(&a[0], &p.x, true) + *g(&mut a)"
             ),
             [] as [String; 0]
+        );
+    }
+
+    #[test]
+    fn struct_with_references() {
+        let c = "struct C { r: &mut [int], n: int } struct V { r: &[int] }";
+        for input in [
+            "let mut a = [1]; let c = C { r: &mut a, n: 2 }; c.r.push(c.n); a.push(3);",
+            "let a = [1]; let v = V { r: &a }; let w = V { r: v.r }; print(v.r[0] + w.r.len());",
+            "fn f(c: C) -> &mut [int] { c.r } fn g(a: &mut [int]) -> C { C { r: a, n: 0 } }
+             let mut a = [1]; f(g(&mut a)).push(2); g(&mut a).r[0] = 3;",
+            "let mut a = [1]; let mut b = [2]; let mut c = C { r: &mut a, n: 0 };
+             c = C { r: &mut b, n: 1 }; a.push(1); c.r.push(2);",
+            "let mut n = 0; struct K { n: &mut int } let k = K { n: &mut n }; *k.n += 1; print(n);",
+        ] {
+            assert_eq!(
+                warnings(&format!("{c} {input}")),
+                Vec::<String>::new(),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn struct_with_references_errors() {
+        let cases = [
+            (
+                "struct C { r: &mut [int] } let mut a = [1]; let c = C { r: &mut a }; a.push(2); c.r.push(3);",
+                "1:70: cannot borrow a as mutable more than once at a time",
+            ),
+            (
+                "struct C { r: &mut [int] } let mut a = [1]; let c = C { r: &mut a }; let d = c; print(a.len()); d.r.push(3);",
+                "1:87: cannot use a because it is borrowed as mutable",
+            ),
+            (
+                "struct V { r: &[int] } let a = [1]; let v = V { r: &a }; v.r.push(1);",
+                "1:62: cannot change a value behind a & reference: v.r",
+            ),
+            (
+                "struct V { r: &[int] } let a = [1]; let v = V { r: &a }; v.r[0] = 1;",
+                "1:58: cannot change a value behind a & reference: v.r",
+            ),
+            (
+                "struct C { r: &mut [int] } let mut a = [1]; let mut b = [2]; let c = C { r: &mut a }; c.r = &mut b;",
+                "1:87: cannot point c.r at another place",
+            ),
+            (
+                "struct C { r: &mut [int] } let mut a = [1]; let c = C { r: &mut a }; print(c);",
+                "1:76: C holds references, so it can only be passed as an argument, taken by a let or returned",
+            ),
+            (
+                "struct C { r: &mut [int] } struct D { c: C }",
+                "1:39: a field cannot hold C, which holds references",
+            ),
+            (
+                "struct C { r: &mut [int] } enum E { A([C]) }",
+                "1:37: a field cannot hold C, which holds references",
+            ),
+            (
+                "struct C { r: &mut [int] } fn f() -> C { let mut a = [1]; C { r: &mut a } }",
+                "1:66: cannot return a reference to a, which ends with the function",
+            ),
+            (
+                "struct C { r: &mut [int] } fn f(_c: &C) {}",
+                "1:33: cannot take a reference to C, which holds references",
+            ),
+            (
+                "struct C { r: &mut [int] } let mut a = [1]; let c = C { r: &mut a }; let _p = &c;",
+                "1:79: cannot take a reference to C, which holds references",
+            ),
+            (
+                "struct C { r: &mut [int] } fn id<T>(x: T) -> T { x } let mut a = [1]; let _c = id(C { r: &mut a });",
+                "1:83: a type parameter cannot stand for a reference or a struct that holds one",
+            ),
+            (
+                "struct V { r: &int } let _v = V { r: &1 };",
+                "1:38: a value that is in no variable does not live as long as V",
+            ),
+            (
+                "struct C { r: &mut [int] } let mut a = [1]; let c = C { r: &mut a }; let q = c.r; c.r.push(1); q.push(2);",
+                "1:83: cannot borrow c as mutable more than once at a time",
+            ),
+            (
+                "struct C { r: &mut [int] } let mut a = [1]; let c = C { r: &mut a }; *c.r[0] = 1;",
+                "1:71: int cannot be dereferenced",
+            ),
+            (
+                "struct V { r: &[int] } fn f(r: &[int]) -> V { V { r: r } } let a = [1]; f(&a).r[0] = 9;",
+                "1:73: cannot change a value behind a & reference that a call returns",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(error(input), expected, "{input}");
+        }
+        assert_eq!(
+            errors(
+                "struct C { r: &mut [int] } let mut a = [1]; let c = C { r: &mut a }; let _f = || c.r.len();"
+            ),
+            ["1:79: a closure cannot capture c, which holds a reference"]
+        );
+        assert_eq!(
+            errors(
+                "struct C { r: &mut [int] } let mut x = [1]; let mut c = C { r: &mut x };
+                 { let mut b = [2]; c = C { r: &mut b }; } c.r.push(1);"
+            ),
+            ["2:48: b does not live as long as c"]
         );
     }
 
@@ -5875,7 +6281,7 @@ mod tests {
         );
         assert_eq!(
             error("fn id<T>(x: T) -> T { x } fn g(_r: &int) {} let a = 1; g(id(&a));"),
-            "1:61: a type parameter cannot stand for a reference"
+            "1:61: a type parameter cannot stand for a reference or a struct that holds one"
         );
         assert_eq!(
             error("struct P<T> { x: T } impl P {}"),

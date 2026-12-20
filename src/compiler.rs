@@ -476,8 +476,12 @@ impl<'a> Compiler<'a> {
                     None => &def.expect(RESOLVED).fields,
                 };
                 let mut places = Vec::new();
-                for (field, _, value) in fields {
-                    self.expr(value);
+                for (field, field_pos, value) in fields {
+                    if self.resolved.ref_fields.contains_key(field_pos) {
+                        self.arg(value);
+                    } else {
+                        self.expr(value);
+                    }
                     self.temps += 1;
                     let place = names.iter().position(|f| f == field);
                     places.push(place.expect(RESOLVED));
@@ -907,7 +911,7 @@ impl<'a> Compiler<'a> {
     }
 
     // Whether `value` gives a reference: `&a`, a variable that holds one,
-    // which is passed on, or a call that returns one.
+    // which is passed on, a call that returns one, or a field that holds one.
     fn holds_ref(&self, value: &Expr) -> bool {
         match &value.kind {
             ExprKind::Ref { .. } => true,
@@ -918,16 +922,18 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    // Whether `value` gives a reference that is in no variable: one that a
+    // call returns, or one in a field, as in `w.r`.
     fn ref_call(&self, value: &Expr) -> bool {
-        let pos = match &value.kind {
-            ExprKind::Call { .. } => value.pos,
+        match &value.kind {
+            ExprKind::Call { .. } => self.resolved.ref_calls.contains(&value.pos),
             ExprKind::Access { path, .. } => match path.last() {
-                Some((pos, Access::Method { .. })) => *pos,
-                _ => return false,
+                Some((pos, Access::Method { .. })) => self.resolved.ref_calls.contains(pos),
+                Some((pos, Access::Field(_))) => self.resolved.ref_fields.contains_key(pos),
+                _ => false,
             },
-            _ => return false,
-        };
-        self.resolved.ref_calls.contains(&pos)
+            _ => false,
+        }
     }
 
     // A reference is passed on, not read through.
@@ -1028,7 +1034,7 @@ impl<'a> Compiler<'a> {
                 path
             }
         };
-        for (pos, step) in rest {
+        for (i, (pos, step)) in rest.iter().enumerate() {
             self.temps += 1;
             let op = match step {
                 Access::Index(index) => {
@@ -1056,15 +1062,21 @@ impl<'a> Compiler<'a> {
             };
             self.temps -= 1;
             self.chunk.emit(op, *pos);
+            let last = i + 1 == rest.len();
+            if self.resolved.ref_fields.contains_key(pos) && !(keep_ref && last) {
+                self.chunk.emit(Op::Load, *pos);
+            }
         }
     }
 
     // Whether the value a method is called on is behind a reference that a
-    // call returns, as in `f(&mut a).push(1)`.
+    // call returns, as in `f(&mut a).push(1)`, or one in a field, as in
+    // `w.r.push(1)`.
     fn returned_receiver(&self, target: &Expr, path: &[(Pos, Access)]) -> bool {
         match path.last() {
             None => self.ref_call(target),
             Some((pos, Access::Method { .. })) => self.resolved.ref_calls.contains(pos),
+            Some((pos, Access::Field(_))) => self.resolved.ref_fields.contains_key(pos),
             Some(_) => false,
         }
     }
@@ -1281,15 +1293,19 @@ impl<'a> Compiler<'a> {
                 self.chunk.emit(Op::SetPlace { slot, path }, pos);
             }
             Some(op) => {
+                // A struct that the call returns holds the reference in a
+                // field, which `compound` reads through.
+                let is_ref = self.ref_call(call);
                 let slot = self.hold_ref(call);
-                self.compound(slot, true, path, op, value, pos);
+                self.compound(slot, is_ref, path, op, value, pos);
             }
         }
         self.drop_temporaries(outer, pos);
     }
 
-    // Puts the reference that `call` returns into a local without a name,
-    // which leads `Op::Ref` and the ops that change a place through it.
+    // Puts the reference that `call` returns, or the struct that holds one,
+    // into a local without a name, which leads `Op::Ref` and the ops that
+    // change a place through it.
     fn hold_ref(&mut self, call: &Expr) -> usize {
         self.arg(call);
         self.define_hidden(call.pos);
@@ -1335,6 +1351,9 @@ impl<'a> Compiler<'a> {
                 }
                 Step::Field(place) => {
                     self.chunk.emit(Op::Field(*place), *step_pos);
+                    if self.resolved.ref_fields.contains_key(step_pos) {
+                        self.chunk.emit(Op::Load, *step_pos);
+                    }
                 }
             }
         }
