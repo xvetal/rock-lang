@@ -1300,6 +1300,10 @@ struct Checker<'a> {
     hint: Option<Type>,
     diverges: bool,
     frames: Vec<Frame>,
+    // The loans of a reference that a call returns, while the code that
+    // goes on to use it is checked, as the index in `f(&mut a)[i] = v` and
+    // the arguments in `f(&mut a).g(x)` are.
+    held: Vec<Loan>,
     errors: Vec<CheckError>,
     warnings: Vec<Warning>,
     resolved: Resolved,
@@ -1326,6 +1330,7 @@ impl<'a> Checker<'a> {
             hint: None,
             diverges: false,
             frames: Vec::new(),
+            held: Vec::new(),
             errors: Vec::new(),
             warnings: Vec::new(),
             resolved: Resolved::default(),
@@ -1667,13 +1672,17 @@ impl<'a> Checker<'a> {
     // The loans of `let r = &a.x`: `a.x`, and the places `a` leads to, as
     // `r` leads there through `a`. `None` for a value in no variable.
     fn loans_of(&self, value: &Expr) -> Option<Vec<Loan>> {
-        let places = self.places(value)?;
+        Some(self.through(self.places(value)?))
+    }
+
+    // The places, and those that the references in them lead to.
+    fn through(&self, places: Vec<Loan>) -> Vec<Loan> {
         let through = |loan: Loan| {
             let mut loans = self.locals[loan.var].loans.clone();
             loans.push(loan);
             loans
         };
-        Some(places.into_iter().flat_map(through).collect())
+        places.into_iter().flat_map(through).collect()
     }
 
     // The places that a reference leads to right away: the one that `&a.x`,
@@ -1814,6 +1823,7 @@ impl<'a> Checker<'a> {
         let held = (0..self.locals.len())
             .filter(|&h| self.in_use(h))
             .flat_map(|h| &self.locals[h].loans)
+            .chain(&self.held)
             .find(|loan| (loan.mutable || changes) && loan.overlaps(&place));
         let Some(held) = held else {
             return;
@@ -2297,6 +2307,9 @@ impl<'a> Checker<'a> {
                     }
                     _ => self.error(CheckErrorKind::AssignToReturnedValue, value_pos(call)),
                 };
+                let outer = self.held.len();
+                let loans = self.loans_of(call).unwrap_or_default();
+                self.held.extend(loans);
                 let ty = self.access(ty, value_pos(call), path, None);
                 if let Some(bracket) = self.slice_in(path) {
                     self.error(CheckErrorKind::AssignToSlice, bracket);
@@ -2306,6 +2319,7 @@ impl<'a> Checker<'a> {
                 } else if let Some(found) = found {
                     self.expect(&ty, &found, value_pos(value));
                 }
+                self.held.truncate(outer);
                 Type::Unit
             }
             ExprKind::Break | ExprKind::Continue => {
@@ -3028,6 +3042,7 @@ impl<'a> Checker<'a> {
         // Whether the steps so far lead to a place in the variable, which a
         // slice does not.
         let mut place = true;
+        let outer = self.held.len();
         for (i, (step_pos, step)) in path.iter().enumerate() {
             // A call may give a reference, which the next step reads through.
             let returned = match &ty {
@@ -3040,6 +3055,11 @@ impl<'a> Checker<'a> {
                 (None, Some(mutable)) => Receiver::Returned(mutable),
                 (None, None) => Receiver::Value,
             };
+            if let (Receiver::Returned(_), Some(target)) = (receiver, target) {
+                let places = self.returned_places(target, &path[..i]);
+                let loans = self.through(places.unwrap_or_default());
+                self.held.extend(loans);
+            }
             let index = match step {
                 Access::Index(index) => Some((self.expr(index), value_pos(index))),
                 _ => None,
@@ -3059,13 +3079,7 @@ impl<'a> Checker<'a> {
                     self.tuple_field(parts, field, *step_pos)
                 }
                 (ty @ Type::Named(..), Access::Method { name: method, args }) => {
-                    let held = match (receiver, target) {
-                        (Receiver::Returned(_), Some(target)) => {
-                            self.returned_places(target, &path[..i]).unwrap_or_default()
-                        }
-                        _ => Vec::new(),
-                    };
-                    self.method(ty, method, args, receiver, held, *step_pos)
+                    self.method(ty, method, args, receiver, *step_pos)
                 }
                 (
                     ty @ (Type::Str | Type::Array(_) | Type::Char | Type::Int | Type::Range),
@@ -3100,6 +3114,7 @@ impl<'a> Checker<'a> {
             place = place && !by_range && matches!(step, Access::Index(_) | Access::Field(_));
             pos = *step_pos;
         }
+        self.held.truncate(outer);
         ty
     }
 
@@ -3244,15 +3259,12 @@ impl<'a> Checker<'a> {
         self.error(kind, pos)
     }
 
-    // `held` are the places behind the reference that a call returns, when
-    // the method is called on it, which the arguments cannot borrow again.
     fn method(
         &mut self,
         ty: Type,
         method: &str,
         args: &[Expr],
         receiver: Receiver,
-        held: Vec<Loan>,
         pos: Pos,
     ) -> Type {
         let Type::Named(name, _) = &ty else {
@@ -3283,7 +3295,7 @@ impl<'a> Checker<'a> {
         let Type::Fn { params, ret, .. } = callee.clone() else {
             panic!("a method is a function");
         };
-        let mut loans = held;
+        let mut loans = Vec::new();
         let borrow = match params[0] {
             Type::Ref { mutable, .. } => {
                 self.use_receiver(receiver, Use::Borrow { mutable }, pos);
@@ -4092,6 +4104,65 @@ mod tests {
                 "struct P { x: int } impl P { fn me(&mut self) -> &mut P { self } } let mut p = P { x: 1 }; p.me().x = true;"
             ),
             "1:103: expected int, found bool"
+        );
+    }
+
+    // While a statement goes on to use the reference that a call returns,
+    // as the index, the value of `+=` and the arguments of a method on it
+    // do, nothing else uses the places that it leads to. Those of a
+    // reference passed to the call count too.
+    #[test]
+    fn returned_reference_borrows_for_the_rest_of_the_statement() {
+        let decls = "struct P { x: int }
+             impl P { fn me(&mut self) -> &mut P { self } fn set(&mut self, x: int) { self.x = x; } }
+             fn id(p: &mut int) -> &mut int { p }
+             fn ys(p: &mut [int]) -> &mut [int] { p }
+             let mut a = 1; let mut v = [1]; let mut p = P { x: 1 };";
+        let cases = [
+            (
+                "*id(&mut a) += { a = 5; 1 };",
+                "cannot assign to a because it is borrowed",
+            ),
+            (
+                "ys(&mut v)[0] += { v.pop(); 1 };",
+                "cannot borrow v as mutable more than once at a time",
+            ),
+            (
+                "ys(&mut v)[v.len()] = 0;",
+                "cannot use v because it is borrowed as mutable",
+            ),
+            (
+                "p.me().set(p.x);",
+                "cannot use p because it is borrowed as mutable",
+            ),
+            (
+                "ys(&mut v).push(v.len());",
+                "cannot use v because it is borrowed as mutable",
+            ),
+            (
+                "print(ys(&mut v)[v.len()]);",
+                "cannot use v because it is borrowed as mutable",
+            ),
+            (
+                "let r = &mut v; ys(r).push(v.len());",
+                "cannot use v because it is borrowed as mutable",
+            ),
+        ];
+        for (stmt, message) in cases {
+            let found = error(&format!("{decls} {stmt}"));
+            assert!(found.ends_with(message), "{stmt}: {found}");
+        }
+        // The value of `=` comes first, and so do the arguments of the call.
+        assert_eq!(
+            warnings(
+                "fn ys(p: &mut [int]) -> &mut [int] { p }
+                 let mut v = [1, 2];
+                 ys(&mut v)[0] = v.len();
+                 let k = v.len();
+                 ys(&mut v)[k - 1] += k;
+                 v.push(v.len());"
+            ),
+            Vec::<String>::new()
         );
     }
 
