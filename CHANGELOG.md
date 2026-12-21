@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- The method `to_str` of `int` and `char`, which returns the string that writes the value, as in `"n = " + n.to_str()`
+
 ## [0.28.0] - 2026-12-21
 
 ### Added

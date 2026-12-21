@@ -1208,6 +1208,7 @@ impl<'a> Compiler<'a> {
                     Method::IsSpace => Op::IsSpace,
                     Method::ToInt => Op::ToInt,
                     Method::ToChar => Op::ToChar(self.option()),
+                    Method::ToStr => Op::ToStr,
                     Method::ParseInt => Op::ParseInt(self.option()),
                     Method::Trim => Op::Trim,
                     Method::Keys => Op::Keys,

@@ -665,6 +665,7 @@ pub enum Method {
     IsSpace,
     ToInt,
     ToChar,
+    ToStr,
     Contains,
     ParseInt,
     Trim,
@@ -3826,6 +3827,10 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
+            (Type::Int | Type::Char, "to_str") => {
+                self.use_receiver(receiver, Use::Read, pos);
+                (Method::ToStr, vec![], Type::Str)
+            }
             (Type::Int, "to_char") => {
                 self.use_receiver(receiver, Use::Read, pos);
                 let ret = Type::Named(OPTION.to_string(), vec![Type::Char]);
@@ -6282,6 +6287,15 @@ mod tests {
         assert_eq!(
             error("let n: bool = 'a'.to_int();"),
             "1:19: expected bool, found int"
+        );
+        assert_eq!(
+            error("let s: int = 1.to_str();"),
+            "1:16: expected int, found str"
+        );
+        assert_eq!(error("\"a\".to_str();"), "1:5: no method to_str on str");
+        assert_eq!(
+            error("'a'.to_str(1);"),
+            "1:5: to_str expects 0 arguments, got 1"
         );
     }
 

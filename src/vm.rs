@@ -232,6 +232,13 @@ impl<W: Write> Vm<W> {
                     };
                     self.stack.push(Value::Bool(found));
                 }
+                Op::ToStr => {
+                    let value = self.pop();
+                    if !matches!(value, Value::Int(_) | Value::Char(_)) {
+                        panic!("the checker only lets to_str take an int or a char");
+                    }
+                    self.stack.push(Value::Str(value.to_string().into()));
+                }
                 Op::ParseInt(option) => {
                     let Value::Str(s) = self.pop() else {
                         panic!("the checker only lets to_int take a string");
@@ -2659,6 +2666,18 @@ mod tests {
              [65, 1078]\n\
              [Some('A'), None, None, Some('Ж')]\n"
         );
+    }
+
+    #[test]
+    fn to_str() {
+        assert_eq!(
+            output(
+                r#"print((-12).to_str() + "|" + 'ж'.to_str() + "|" + 0.to_str()); print(['\n'.to_str()]);"#
+            ),
+            "-12|ж|0\n[\"\\n\"]\n"
+        );
+        let input = r#"let mut out = ""; for (k, v) in ["a": 1, "b": 22] { out = out + k + "=" + v.to_str() + ";"; } out"#;
+        assert_eq!(vm(input), Ok(Value::Str("a=1;b=22;".into())));
     }
 
     #[test]
