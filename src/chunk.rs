@@ -45,7 +45,7 @@ pub enum Op {
     // Replaces a code with `Some` of its character, or `None` if no
     // character has it, as `ArrayPop` does with `option`.
     ToChar(Rc<EnumDef>),
-    // Replaces an int or a char with the string that writes it.
+    // Replaces an int, a char or a bool with the string that writes it.
     ToStr,
     // Replaces a string with `Some` of the int it writes, or `None`, as
     // `ToChar` does.

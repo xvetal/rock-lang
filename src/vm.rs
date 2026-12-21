@@ -234,8 +234,8 @@ impl<W: Write> Vm<W> {
                 }
                 Op::ToStr => {
                     let value = self.pop();
-                    if !matches!(value, Value::Int(_) | Value::Char(_)) {
-                        panic!("the checker only lets to_str take an int or a char");
+                    if !matches!(value, Value::Int(_) | Value::Char(_) | Value::Bool(_)) {
+                        panic!("the checker only lets to_str take an int, a char or a bool");
                     }
                     self.stack.push(Value::Str(value.to_string().into()));
                 }
@@ -2724,9 +2724,9 @@ mod tests {
     fn to_str() {
         assert_eq!(
             output(
-                r#"print((-12).to_str() + "|" + 'ж'.to_str() + "|" + 0.to_str()); print(['\n'.to_str()]);"#
+                r#"print((-12).to_str() + "|" + 'ж'.to_str() + "|" + 0.to_str()); print(['\n'.to_str()]); print(true.to_str() + (1 > 2).to_str());"#
             ),
-            "-12|ж|0\n[\"\\n\"]\n"
+            "-12|ж|0\n[\"\\n\"]\ntruefalse\n"
         );
         let input = r#"let mut out = ""; for (k, v) in ["a": 1, "b": 22] { out = out + k + "=" + v.to_str() + ";"; } out"#;
         assert_eq!(vm(input), Ok(Value::Str("a=1;b=22;".into())));

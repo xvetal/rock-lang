@@ -3493,6 +3493,7 @@ impl<'a> Checker<'a> {
                     | Type::Map(..)
                     | Type::Char
                     | Type::Int
+                    | Type::Bool
                     | Type::Range),
                     Access::Method { name: method, args },
                 ) => self.builtin_method(ty, method, args, receiver, *step_pos),
@@ -3905,7 +3906,7 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-            (Type::Int | Type::Char, "to_str") => {
+            (Type::Int | Type::Char | Type::Bool, "to_str") => {
                 self.use_receiver(receiver, Use::Read, pos);
                 (Method::ToStr, vec![], Type::Str)
             }
@@ -5379,7 +5380,8 @@ mod tests {
     #[test]
     fn len_errors() {
         assert_eq!(error("1.len();"), "1:3: no method len on int");
-        assert_eq!(error("true.len();"), "1:6: bool has no methods");
+        assert_eq!(error("true.len();"), "1:6: no method len on bool");
+        assert_eq!(error("fn f() {} f.len();"), "1:13: fn() has no methods");
         assert_eq!(
             error(r#""a".len(1);"#),
             "1:5: len expects 0 arguments, got 1"
@@ -6416,6 +6418,10 @@ mod tests {
         assert_eq!(
             error("let s: int = 1.to_str();"),
             "1:16: expected int, found str"
+        );
+        assert_eq!(
+            error("let s: int = true.to_str();"),
+            "1:19: expected int, found str"
         );
         assert_eq!(error("\"a\".to_str();"), "1:5: no method to_str on str");
         assert_eq!(
