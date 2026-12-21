@@ -92,6 +92,8 @@ pub enum ExprKind {
         mutable: bool,
     },
     Deref(Box<Expr>),
+    // `e?`, located at the `?`.
+    Try(Box<Expr>),
     // `Point { x: 1, y: 2 }`, located at the struct name. Each field keeps
     // the position of its name. `Point { x: 1, ..p }` takes the other
     // fields from `base`.
@@ -198,6 +200,7 @@ impl Expr {
                 target: operand, ..
             }
             | ExprKind::Deref(operand)
+            | ExprKind::Try(operand)
             | ExprKind::Return(Some(operand))
             | ExprKind::Closure { body: operand, .. } => operand.mentions(name),
             ExprKind::Array(items) | ExprKind::Tuple(items) | ExprKind::Interp(items) => any(items),

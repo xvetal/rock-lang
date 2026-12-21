@@ -7,6 +7,7 @@ use crate::parser::Parser;
 use crate::vm::Vm;
 
 pub const OPTION: &str = "Option";
+pub const RESULT: &str = "Result";
 
 // The declarations that every program starts with, as if an earlier line of
 // the REPL had made them. `None` comes first so that it is less than any

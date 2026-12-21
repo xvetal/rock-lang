@@ -7,7 +7,7 @@ use crate::ast::{
 };
 use crate::coverage::{Case, Cases, Pat, Search, Witness};
 use crate::lexer::Pos;
-use crate::prelude::OPTION;
+use crate::prelude::{OPTION, RESULT};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckError {
@@ -106,6 +106,17 @@ pub enum CheckErrorKind {
     NotInEveryAlternative(String),
     MutInSomeAlternatives(String),
     NoMethods(Type),
+    NotTryable(Type),
+    // `?` on an `Option` or a `Result`, named by `needs`, where the
+    // function returns `ret`.
+    TryReturn {
+        needs: &'static str,
+        ret: Type,
+    },
+    TryError {
+        error: Type,
+        ret: Type,
+    },
     RefAsValue,
     RefForTypeParam,
     Unsatisfied {
@@ -288,6 +299,19 @@ impl fmt::Display for CheckErrorKind {
                 write!(f, "{name} is mut in only some alternatives")
             }
             CheckErrorKind::NoMethods(ty) => write!(f, "{ty} has no methods"),
+            CheckErrorKind::NotTryable(ty) => write!(f, "cannot use '?' on {ty}"),
+            CheckErrorKind::TryReturn { needs, ret } => {
+                write!(
+                    f,
+                    "'?' needs the function to return {needs}, but it returns {ret}"
+                )
+            }
+            CheckErrorKind::TryError { error, ret } => {
+                write!(
+                    f,
+                    "'?' passes on Err({error}), but the function returns {ret}"
+                )
+            }
             CheckErrorKind::RefForTypeParam => {
                 write!(
                     f,
@@ -631,6 +655,8 @@ pub struct Resolved {
     pub changing_calls: HashSet<Pos>,
     // What each `for` loop goes over, at the value after `in`.
     pub loops: HashMap<Pos, Iteration>,
+    // The place of `Some` or `Ok` among the variants, for each `?`.
+    pub tries: HashMap<Pos, usize>,
     // The indexes by a range, as in `a[r]`, which take a slice.
     pub slices: HashSet<Pos>,
     // The indexes of a map by a key, as in `m[k]`, which lead to a place
@@ -1655,6 +1681,7 @@ impl<'a> Checker<'a> {
         self.resolved.closures.extend(body.resolved.closures);
         (self.resolved.changing_calls).extend(body.resolved.changing_calls);
         self.resolved.loops.extend(body.resolved.loops);
+        self.resolved.tries.extend(body.resolved.tries);
         self.resolved.slices.extend(body.resolved.slices);
         self.resolved.keys.extend(body.resolved.keys);
         (self.resolved.temporaries).extend(body.resolved.temporaries);
@@ -2311,7 +2338,12 @@ impl<'a> Checker<'a> {
     // through, as in `*r` and `r.x`, so only those places check it with
     // `expr_or_ref`.
     fn expr(&mut self, expr: &Expr) -> Type {
-        match self.expr_or_ref(expr) {
+        let ty = self.expr_or_ref(expr);
+        self.as_value(ty, expr)
+    }
+
+    fn as_value(&mut self, ty: Type, expr: &Expr) -> Type {
+        match ty {
             Type::Ref { .. } => self.error(CheckErrorKind::RefAsValue, value_pos(expr)),
             ty if borrows(&ty, self.types).is_some() => {
                 self.error(CheckErrorKind::BorrowingAsValue(ty), value_pos(expr))
@@ -2583,6 +2615,7 @@ impl<'a> Checker<'a> {
                 Type::Never
             }
             ExprKind::Match { scrutinee, arms } => self.match_expr(scrutinee, arms, pos, hint),
+            ExprKind::Try(operand) => self.try_expr(operand, pos),
             ExprKind::Assign {
                 name,
                 deref: false,
@@ -4188,6 +4221,51 @@ impl<'a> Checker<'a> {
         item
     }
 
+    // `e?` returns `None` or `Err(e)` from the function as it is, so the
+    // function must return the same kind of enum, with the same error.
+    fn try_expr(&mut self, operand: &Expr, pos: Pos) -> Type {
+        let found = match self.expr_or_ref(operand) {
+            ty @ Type::Ref { .. } => return self.error(CheckErrorKind::NotTryable(ty), pos),
+            ty => self.as_value(ty, operand),
+        };
+        let (name, ok, error) = match &found {
+            Type::Named(name, _) if name == OPTION => (OPTION, "Some", None),
+            Type::Named(name, args) if name == RESULT => (RESULT, "Ok", Some(args[1].clone())),
+            Type::Error | Type::Never => return found,
+            _ => return self.error(CheckErrorKind::NotTryable(found), pos),
+        };
+        let Some(TypeKind::Enum(variants)) = (self.types.iter())
+            .find(|info| info.name == name)
+            .map(|info| &info.kind)
+        else {
+            panic!("the prelude declares {name}");
+        };
+        let index = variants.iter().position(|v| v.name == ok);
+        (self.resolved.tries).insert(pos, index.expect("the prelude declares the variant"));
+        let ret = self.ret.clone();
+        if self.infer_ret {
+            let passed = std::iter::once(Type::Never).chain(error).collect();
+            self.ret = self.join(ret, Type::Named(name.to_string(), passed), pos);
+        } else {
+            match (&ret, error) {
+                (Type::Error, _) => {}
+                (Type::Named(n, args), Some(error)) if n == name => {
+                    if unify(&args[1], &error).is_none() {
+                        self.error(CheckErrorKind::TryError { error, ret }, pos);
+                    }
+                }
+                (Type::Named(n, _), None) if n == name => {}
+                _ => {
+                    self.error(CheckErrorKind::TryReturn { needs: name, ret }, pos);
+                }
+            }
+        }
+        let Type::Named(_, mut args) = found else {
+            unreachable!("matched above");
+        };
+        args.swap_remove(0)
+    }
+
     fn print(&mut self, args: &[Expr], pos: Pos) -> Type {
         if let [arg] = args {
             self.expr(arg);
@@ -4237,6 +4315,39 @@ mod tests {
             panic!("expected one error in {input}, got {errors:?}");
         });
         error
+    }
+
+    #[test]
+    fn try_operator() {
+        let ok = "fn p(s: str) -> Result<int, str> { Result::Ok(s.len()) }
+            fn f(s: str) -> Option<int> { Option::Some(s.to_int()? + 1) }
+            fn g(s: str) -> Result<[int], str> { Result::Ok([p(s)?]) }
+            fn h(r: &Option<int>) -> Option<str> { let n: int = (*r)?; Option::Some(\"{n}\") }
+            let c = |s: str| Option::Some(s.to_int()?);
+            let d: Option<int> = c(\"1\");
+            f(\"1\"); g(\"1\"); h(&d);";
+        assert_eq!(warnings(ok), Vec::<String>::new());
+        let p = "fn p() -> Result<int, int> { Result::Ok(1) }\n";
+        assert_eq!(
+            errors(&format!(
+                "{p}fn a() -> int {{ 1? }}
+fn b(s: str) -> int {{ s.to_int()? }}
+fn c() -> Option<int> {{ Option::Some(p()?) }}
+fn d() -> Result<int, str> {{ Result::Ok(p()?) }}
+fn e(s: str) -> Result<int, int> {{ Result::Ok(s.to_int()?) }}
+fn f(r: &Option<int>) -> Option<int> {{ r? }}
+fn g() -> Option<bool> {{ let x: str = \"1\".to_int()?; Option::None }}"
+            )),
+            [
+                "2:18: cannot use '?' on int",
+                "3:33: '?' needs the function to return Option, but it returns int",
+                "4:41: '?' needs the function to return Result, but it returns Option<int>",
+                "5:44: '?' passes on Err(int), but the function returns Result<int, str>",
+                "6:57: '?' needs the function to return Option, but it returns Result<int, int>",
+                "7:41: cannot use '?' on &Option<int>",
+                "8:51: expected str, found int",
+            ]
+        );
     }
 
     #[test]

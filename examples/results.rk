@@ -17,10 +17,8 @@ fn parse(s: str) -> Result<int, str> {
 fn sum(words: [str]) -> Result<int, str> {
     let mut total = 0;
     for w in words {
-        match parse(w) {
-            Result::Ok(n) => total += n,
-            Result::Err(e) => return Result::Err(e),
-        }
+        // `?` returns the error of `parse` from `sum`.
+        total += parse(w)?;
     }
     Result::Ok(total)
 }

@@ -50,6 +50,7 @@ pub enum Token {
     OrOr,
     Pipe,
     At,
+    Question,
     Semicolon,
     Comma,
     Colon,
@@ -136,6 +137,7 @@ impl fmt::Display for Token {
             Token::OrOr => write!(f, "||"),
             Token::Pipe => write!(f, "|"),
             Token::At => write!(f, "@"),
+            Token::Question => write!(f, "?"),
             Token::Semicolon => write!(f, ";"),
             Token::Comma => write!(f, ","),
             Token::Colon => write!(f, ":"),
@@ -247,6 +249,7 @@ fn lex(
             '|' if eat(chars, pos, '|') => Token::OrOr,
             '|' => Token::Pipe,
             '@' => Token::At,
+            '?' => Token::Question,
             '<' if eat(chars, pos, '=') => Token::LtEq,
             '<' => Token::Lt,
             '>' if eat(chars, pos, '=') => Token::GtEq,
@@ -1116,6 +1119,22 @@ mod tests {
                 Token::Pipe,
                 Token::OrOr,
                 Token::Pipe,
+                Token::Eof
+            ])
+        );
+    }
+
+    #[test]
+    fn question() {
+        assert_eq!(
+            tokens("f()?.x"),
+            Ok(vec![
+                ident("f"),
+                Token::LParen,
+                Token::RParen,
+                Token::Question,
+                Token::Dot,
+                ident("x"),
                 Token::Eof
             ])
         );

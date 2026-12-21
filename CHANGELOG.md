@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- The operator `?`: in a function or a closure `e?` gives the value in `Option::Some` or `Result::Ok`, and otherwise returns `Option::None` or the same `Result::Err` from it, as in `total += parse(w)?;`; the function must return an `Option`, or a `Result` with the same error type
+
 ## [0.29.0] - 2026-12-21
 
 ### Added

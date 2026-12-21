@@ -90,6 +90,20 @@ impl<W: Write> Vm<W> {
                     self.stack.push(binary(&op, l, r).map_err(at)?);
                 }
                 Op::Jump(target) => frame.ip = target,
+                Op::Try { ok, target } => {
+                    let Some(Value::Enum(value)) = self.stack.last() else {
+                        panic!("the checker only lets ? take an Option or a Result");
+                    };
+                    if value.variant == ok {
+                        let value = Rc::clone(value);
+                        self.pop();
+                        let [inner] = &value.fields[..] else {
+                            panic!("Some and Ok hold one value");
+                        };
+                        self.stack.push(inner.clone());
+                        frame.ip = target;
+                    }
+                }
                 Op::JumpIfFalse(target) => {
                     if !self.pop().as_bool() {
                         frame.ip = target;
@@ -2697,6 +2711,28 @@ mod tests {
              (false, true, false), (false, false, true)]\n\
              [65, 1078]\n\
              [Some('A'), None, None, Some('Ж')]\n"
+        );
+    }
+
+    #[test]
+    fn try_operator() {
+        let input = r#"fn sum(a: str, b: str) -> Option<int> { Option::Some(a.to_int()? + b.to_int()?) }
+            fn first(m: Map<str, [str]>, k: str) -> Option<int> { Option::Some(m.get(k)?[0].len()) }
+            fn parse(s: str) -> Result<int, str> {
+                match s.to_int() { Option::Some(n) => Result::Ok(n), Option::None => Result::Err("bad " + s) }
+            }
+            fn all(xs: [str]) -> Result<int, str> {
+                let mut t = 0;
+                for x in xs { t += parse(x)?; }
+                Result::Ok(-parse("1")? + t)
+            }
+            let c = |s: str| Option::Some(s.to_int()? * 2);
+            print([sum("1", "2"), sum("1", "x"), sum("y", "z"), c("4"), c("")]);
+            print([first(["a": ["xyz"]], "a"), first(["a": ["xyz"]], "b")]);
+            print([all(["1", "2"]), all(["1", "x", "y"]), all([])]);"#;
+        assert_eq!(
+            output(input),
+            "[Some(3), None, None, Some(8), None]\n[Some(3), None]\n[Ok(2), Err(\"bad x\"), Ok(-1)]\n"
         );
     }
 

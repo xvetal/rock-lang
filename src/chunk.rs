@@ -20,6 +20,13 @@ pub enum Op {
     Unary(UnaryOp),
     Binary(BinaryOp),
     Jump(usize),
+    // Replaces an enum of the variant `ok`, as `Some(v)` or `Ok(v)`, with
+    // `v` and jumps to `target`, or leaves any other variant for the
+    // `Return` that follows.
+    Try {
+        ok: usize,
+        target: usize,
+    },
     JumpIfFalse(usize),
     Function(usize),
     // Takes the values of the variables that the closure captures, which
@@ -206,7 +213,7 @@ impl Chunk {
     pub fn patch_jump(&mut self, at: usize) {
         let here = self.code.len();
         match &mut self.code[at] {
-            Op::Jump(target) | Op::JumpIfFalse(target) => *target = here,
+            Op::Jump(target) | Op::JumpIfFalse(target) | Op::Try { target, .. } => *target = here,
             op => panic!("cannot patch {op:?}: not a jump"),
         }
     }

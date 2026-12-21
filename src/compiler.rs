@@ -582,6 +582,13 @@ impl<'a> Compiler<'a> {
                 self.chunk.emit(Op::Jump(start), pos);
             }
             ExprKind::Closure { params, body, .. } => self.closure(params, body, pos),
+            ExprKind::Try(operand) => {
+                self.expr(operand);
+                let ok = *self.resolved.tries.get(&pos).expect(RESOLVED);
+                let to_value = self.chunk.emit(Op::Try { ok, target: 0 }, pos);
+                self.chunk.emit(Op::Return, pos);
+                self.chunk.patch_jump(to_value);
+            }
             ExprKind::Return(value) => {
                 match value {
                     Some(value) if self.returns_ref => self.arg(value),
@@ -1979,6 +1986,24 @@ mod tests {
                 Op::GetLocal(2),
                 Op::DropLocals(1),
                 Op::Return
+            ]
+        );
+    }
+
+    #[test]
+    fn try_returns_other_variants() {
+        // The variant that goes on is found by its name, not its place.
+        let code = function_code(
+            "enum Result<T, E> { Err(E), Ok(T) }
+             fn f(r: Result<int, str>) -> Result<int, str> { r?; r }",
+        );
+        assert_eq!(
+            code[..4],
+            [
+                Op::GetLocal(0),
+                Op::Try { ok: 1, target: 3 },
+                Op::Return,
+                Op::Pop
             ]
         );
     }

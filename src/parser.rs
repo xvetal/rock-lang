@@ -28,6 +28,7 @@ pub enum ParseErrorKind {
     DuplicateTypeParam(String),
     UnknownBound(String),
     ReturnOutsideFn,
+    TryOutsideFn,
     SelfOutsideMethod,
     SelfTypeOutsideImpl,
     MisplacedRef,
@@ -64,6 +65,7 @@ impl fmt::Display for ParseErrorKind {
                 write!(f, "unknown bound {name}, expected Eq or Ord")
             }
             ParseErrorKind::ReturnOutsideFn => write!(f, "'return' outside of a function"),
+            ParseErrorKind::TryOutsideFn => write!(f, "'?' outside of a function"),
             ParseErrorKind::SelfOutsideMethod => write!(f, "'self' outside of a method"),
             ParseErrorKind::SelfTypeOutsideImpl => write!(f, "'Self' outside of an impl block"),
             ParseErrorKind::MisplacedRef => {
@@ -1139,6 +1141,15 @@ impl Parser {
                     };
                     return self.nested(|p| p.steps(call.at(pos)));
                 }
+                Token::Question => {
+                    let pos = self.peek_pos();
+                    if !self.in_fn {
+                        return Err(ParseErrorKind::TryOutsideFn.at(pos));
+                    }
+                    self.advance();
+                    let operand = Box::new(with_path(target, path));
+                    return self.nested(|p| p.steps(ExprKind::Try(operand).at(pos)));
+                }
                 Token::LBracket => {
                     let pos = self.peek_pos();
                     self.advance();
@@ -2126,6 +2137,7 @@ mod tests {
                 target: operand, ..
             }
             | ExprKind::Deref(operand)
+            | ExprKind::Try(operand)
             | ExprKind::Return(Some(operand)) => strip(operand),
             ExprKind::Closure { params, body, .. } => {
                 params.iter_mut().for_each(|p| p.pos = NO_POS);
@@ -5322,6 +5334,43 @@ mod tests {
         assert_eq!(
             parse_program("fn f() 1"),
             Err(at(expected("'{'", Token::Int(1)), 1, 8))
+        );
+    }
+
+    #[test]
+    fn try_operator() {
+        let try_ = |operand: Expr| ExprKind::Try(Box::new(operand)).at(NO_POS);
+        let Ok(Expr {
+            kind: ExprKind::Closure { body, .. },
+            ..
+        }) = parse("|| m.get(k)?[0].len() + -f(x)??")
+        else {
+            panic!("expected a closure");
+        };
+        let get = accessed(var("m"), vec![method("get", vec![var("k")])]);
+        let len = accessed(
+            try_(get),
+            vec![Access::Index(int(0)), method("len", vec![])],
+        );
+        let call = try_(try_(call("f", vec![var("x")])));
+        assert_eq!(*body, bin(Add, len, neg(call)));
+        let ExprKind::Closure { body, .. } = parse_located("|| {\n  x? }").kind else {
+            panic!("expected a closure");
+        };
+        let ExprKind::Block(block) = body.kind else {
+            panic!("expected a block");
+        };
+        assert_eq!(block.expr.map(|e| e.pos), Some(Pos { line: 2, col: 4 }));
+    }
+
+    #[test]
+    fn try_outside_function() {
+        assert_eq!(
+            errors("let a = x?; fn f() {} { y? }; fn g() -> Option<int> { z? }"),
+            [
+                "1:10: '?' outside of a function",
+                "1:26: '?' outside of a function",
+            ]
         );
     }
 
