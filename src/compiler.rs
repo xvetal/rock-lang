@@ -456,7 +456,7 @@ impl<'a> Compiler<'a> {
                     self.logical(op, right, *pos);
                 }
             }
-            ExprKind::Array(items) | ExprKind::Tuple(items) => {
+            ExprKind::Array(items) | ExprKind::Tuple(items) | ExprKind::Interp(items) => {
                 for item in items {
                     self.expr(item);
                     self.temps += 1;
@@ -464,7 +464,8 @@ impl<'a> Compiler<'a> {
                 self.temps -= items.len();
                 let op = match &expr.kind {
                     ExprKind::Array(_) => Op::Array(items.len()),
-                    _ => Op::Tuple(items.len()),
+                    ExprKind::Tuple(_) => Op::Tuple(items.len()),
+                    _ => Op::Format(items.len()),
                 };
                 self.chunk.emit(op, pos);
             }
@@ -1980,6 +1981,20 @@ mod tests {
                 Op::Return
             ]
         );
+    }
+
+    #[test]
+    fn interpolation_formats_its_parts() {
+        assert_eq!(
+            code(r#""a{1}{true}""#),
+            [
+                Op::Str("a".into()),
+                Op::Int(1),
+                Op::Bool(true),
+                Op::Format(3)
+            ]
+        );
+        assert_eq!(code(r#""a\{1}""#), [Op::Str("a{1}".into())]);
     }
 
     #[test]

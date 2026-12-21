@@ -55,6 +55,9 @@ pub enum Op {
     // Takes a string and a separator and gives the array of the parts
     // between separators.
     Split,
+    // Takes this many values and gives the string of them written one after
+    // another as `print` writes each.
+    Format(usize),
     Array(usize),
     // Takes this many keys, each followed by its value.
     Map(usize),

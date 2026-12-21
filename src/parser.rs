@@ -5,7 +5,7 @@ use crate::ast::{
     LogicalOp, MAP, Param, Pattern, PatternKind, Program, Stmt, StructDecl, Type, UnaryOp, Variant,
     has_method, is_call, qualified_name,
 };
-use crate::lexer::{Located, Pos, Token};
+use crate::lexer::{Located, Piece, Pos, Token};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParseError {
@@ -1201,6 +1201,13 @@ impl Parser {
                 Ok(ExprKind::Int(value).at(pos))
             }
             Token::Str(s) => Ok(ExprKind::Str(s).at(pos)),
+            Token::Interp(pieces) => {
+                let parts = pieces.into_iter().map(|piece| match piece {
+                    Piece::Text(s) => Ok(ExprKind::Str(s).at(pos)),
+                    Piece::Code(tokens) => self.interpolated(tokens),
+                });
+                Ok(ExprKind::Interp(parts.collect::<Result<_, _>>()?).at(pos))
+            }
             Token::Char(c) => Ok(ExprKind::Char(c).at(pos)),
             Token::True => Ok(ExprKind::Bool(true).at(pos)),
             Token::False => Ok(ExprKind::Bool(false).at(pos)),
@@ -1892,6 +1899,23 @@ impl Parser {
         result
     }
 
+    // Parses the tokens of `{expr}` in a string in place of the rest of the
+    // program, which then goes on after the string.
+    fn interpolated(&mut self, tokens: Vec<Located>) -> Result<Expr, ParseError> {
+        let outer = mem::replace(&mut self.tokens, tokens);
+        let pos = mem::replace(&mut self.pos, 0);
+        let struct_literals = mem::replace(&mut self.struct_literals, true);
+        let expr = self.expr();
+        let result = expr.and_then(|expr| {
+            self.expect(Token::RBrace, "'}' after the expression in the string")?;
+            Ok(expr)
+        });
+        self.tokens = outer;
+        self.pos = pos;
+        self.struct_literals = struct_literals;
+        result
+    }
+
     fn peek(&self) -> &Token {
         &self.tokens[self.pos].token
     }
@@ -2057,7 +2081,9 @@ mod tests {
                 strip(callee);
                 args.iter_mut().for_each(strip)
             }
-            ExprKind::Array(args) | ExprKind::Tuple(args) => args.iter_mut().for_each(strip),
+            ExprKind::Array(args) | ExprKind::Tuple(args) | ExprKind::Interp(args) => {
+                args.iter_mut().for_each(strip)
+            }
             ExprKind::Map(entries) => {
                 for (key, value) in entries {
                     strip(key);
@@ -2660,6 +2686,36 @@ mod tests {
                     (PatternKind::Wildcard, int(2)),
                 ]
             ))
+        );
+    }
+
+    #[test]
+    fn interpolation() {
+        let text = |s: &str| ExprKind::Str(s.to_string()).at(NO_POS);
+        assert_eq!(
+            parse(r#""a{x + 1}{m["k"]}""#),
+            Ok(ExprKind::Interp(vec![
+                text("a"),
+                bin(Add, var("x"), int(1)),
+                index(var("m"), vec![text("k")]),
+            ])
+            .at(NO_POS))
+        );
+        let ExprKind::Interp(parts) = parse_located("\"a\n{ x }\"").kind else {
+            panic!("expected an interpolated string");
+        };
+        assert_eq!(parts[1].pos, Pos { line: 2, col: 3 });
+    }
+
+    #[test]
+    fn interpolation_errors() {
+        assert_eq!(
+            errors(r#"let a = "{}"; let b = "{1 2}"; let c = "{if}"; "{a}""#),
+            [
+                "1:11: expected expression, found '}'",
+                "1:27: expected '}' after the expression in the string, found '2'",
+                "1:44: expected expression, found '}'",
+            ]
         );
     }
 

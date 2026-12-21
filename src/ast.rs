@@ -65,6 +65,9 @@ pub enum ExprKind {
         rest: Vec<(LogicalOp, Pos, Expr)>,
     },
     Array(Vec<Expr>),
+    // `"a{x}b"` as the parts `"a"`, `x` and `"b"`, each written as `print`
+    // writes it.
+    Interp(Vec<Expr>),
     // `["a": 1, "b": 2]`, or `[:]` without entries.
     Map(Vec<(Expr, Expr)>),
     // `start..end`, or `start..=end` with `inclusive`.
@@ -197,7 +200,7 @@ impl Expr {
             | ExprKind::Deref(operand)
             | ExprKind::Return(Some(operand))
             | ExprKind::Closure { body: operand, .. } => operand.mentions(name),
-            ExprKind::Array(items) | ExprKind::Tuple(items) => any(items),
+            ExprKind::Array(items) | ExprKind::Tuple(items) | ExprKind::Interp(items) => any(items),
             ExprKind::Map(entries) => {
                 (entries.iter()).any(|(k, v)| k.mentions(name) || v.mentions(name))
             }

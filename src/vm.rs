@@ -272,6 +272,11 @@ impl<W: Write> Vm<W> {
                     let parts = s.split(&*separator).map(|part| Value::Str(part.into()));
                     self.stack.push(Value::Array(Rc::new(parts.collect())));
                 }
+                Op::Format(count) => {
+                    let parts = self.stack.split_off(self.stack.len() - count);
+                    let s: String = parts.iter().map(ToString::to_string).collect();
+                    self.stack.push(Value::Str(s.into()));
+                }
                 Op::Array(count) => {
                     let items = self.stack.split_off(self.stack.len() - count);
                     self.stack.push(Value::Array(Rc::new(items)));
@@ -2693,6 +2698,26 @@ mod tests {
              [65, 1078]\n\
              [Some('A'), None, None, Some('Ж')]\n"
         );
+    }
+
+    #[test]
+    fn interpolation_writes_as_print() {
+        let input = r#"let s = "hi"; let m = ["a": 1, "b": 22];
+            for (k, v) in m { print("{k}={v}"); }
+            print("{s} {[s]} {(1, 'c', "x")} {m} {m["a"] + 1} {true} {'z'} {"{s}!"}");
+            print("\{s} } {s.len()}");"#;
+        assert_eq!(
+            output(input),
+            "a=1\nb=22\nhi [\"hi\"] (1, 'c', \"x\") [\"a\": 1, \"b\": 22] 2 true z hi!\n{s} } 2\n"
+        );
+        let x = r#"let x = [Option::Some(1)]; print("{x}"); print(x);"#;
+        let [a, b] = output(x)
+            .lines()
+            .map(String::from)
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        assert_eq!(a, b);
     }
 
     #[test]

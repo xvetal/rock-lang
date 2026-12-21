@@ -2418,6 +2418,12 @@ impl<'a> Checker<'a> {
                 self.diverges = diverges;
                 Type::Bool
             }
+            ExprKind::Interp(parts) => {
+                for part in parts {
+                    self.expr(part);
+                }
+                Type::Str
+            }
             ExprKind::Array(items) => {
                 let Some((first, rest)) = items.split_first() else {
                     return Type::Array(Box::new(Type::Never));
@@ -4230,6 +4236,22 @@ mod tests {
             panic!("expected one error in {input}, got {errors:?}");
         });
         error
+    }
+
+    #[test]
+    fn interpolation() {
+        assert_eq!(
+            warnings(r#"fn f() {} let s: str = "{1}{[1]}{f}{(1, 'c')}{["a": true]}"; s"#),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            errors("let x = 1;\nlet s: int = \"{x + true} {y}\";"),
+            [
+                "2:14: expected int, found str",
+                "2:20: expected int, found bool",
+                "2:27: undefined variable: y",
+            ]
+        );
     }
 
     #[test]

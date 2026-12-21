@@ -4,6 +4,8 @@ use std::{fmt, iter::Peekable, str::Chars};
 pub enum Token {
     Int(u64),
     Str(String),
+    // A string with `{expr}` in it.
+    Interp(Vec<Piece>),
     Char(char),
     Ident(String),
     Let,
@@ -71,6 +73,25 @@ impl fmt::Display for Token {
         match self {
             Token::Int(n) => write!(f, "{n}"),
             Token::Str(s) => write!(f, "{s:?}"),
+            Token::Interp(pieces) => {
+                write!(f, "\"")?;
+                for piece in pieces {
+                    match piece {
+                        Piece::Text(s) => {
+                            let quoted = format!("{s:?}");
+                            write!(f, "{}", quoted[1..quoted.len() - 1].replace('{', "\\{"))?;
+                        }
+                        Piece::Code(tokens) => {
+                            let code: Vec<String> = (tokens.iter())
+                                .filter(|t| t.token != Token::Eof)
+                                .map(|t| t.token.to_string())
+                                .collect();
+                            write!(f, "{{{}", code.join(" "))?;
+                        }
+                    }
+                }
+                write!(f, "\"")
+            }
             Token::Char(c) => write!(f, "{c:?}"),
             Token::Ident(name) => write!(f, "{name}"),
             Token::Let => write!(f, "let"),
@@ -158,6 +179,15 @@ impl fmt::Display for Pos {
     }
 }
 
+// A part of an interpolated string. The tokens of `{expr}` are those of
+// `expr` followed by its closing `}`, so that the parser can tell
+// `"{a b}"` from `"{a}"`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Piece {
+    Text(String),
+    Code(Vec<Located>),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Located {
     pub token: Token,
@@ -165,71 +195,99 @@ pub struct Located {
 }
 
 pub fn tokenize(input: &str) -> Result<Vec<Located>, String> {
-    let mut tokens = Vec::new();
     let mut chars = input.chars().peekable();
     let mut pos = Pos { line: 1, col: 1 };
-    let mut end = pos;
+    lex(&mut chars, &mut pos, None)
+}
+
+// Reads tokens up to the end of the input or, in the `{expr}` of a string
+// that starts at `string`, up to the `}` that closes it.
+fn lex(
+    chars: &mut Peekable<Chars>,
+    pos: &mut Pos,
+    string: Option<Pos>,
+) -> Result<Vec<Located>, String> {
+    let mut tokens = Vec::new();
+    let mut end = *pos;
+    let mut braces = 0;
 
     while let Some(c) = chars.next() {
-        let start = pos;
+        let start = *pos;
         pos.advance(c);
         let token = match c {
             _ if c.is_whitespace() => continue,
-            '+' if eat(&mut chars, &mut pos, '=') => Token::PlusEq,
+            '+' if eat(chars, pos, '=') => Token::PlusEq,
             '+' => Token::Plus,
-            '-' if eat(&mut chars, &mut pos, '>') => Token::Arrow,
-            '-' if eat(&mut chars, &mut pos, '=') => Token::MinusEq,
+            '-' if eat(chars, pos, '>') => Token::Arrow,
+            '-' if eat(chars, pos, '=') => Token::MinusEq,
             '-' => Token::Minus,
-            '*' if eat(&mut chars, &mut pos, '=') => Token::StarEq,
+            '*' if eat(chars, pos, '=') => Token::StarEq,
             '*' => Token::Star,
-            '/' if eat(&mut chars, &mut pos, '/') => {
+            '/' if eat(chars, pos, '/') => {
                 while let Some(c) = chars.next_if(|&c| c != '\n') {
                     pos.advance(c);
                 }
                 continue;
             }
-            '/' if eat(&mut chars, &mut pos, '*') => {
-                block_comment(&mut chars, &mut pos, start)?;
+            '/' if eat(chars, pos, '*') => {
+                block_comment(chars, pos, start)?;
                 continue;
             }
-            '/' if eat(&mut chars, &mut pos, '=') => Token::SlashEq,
+            '/' if eat(chars, pos, '=') => Token::SlashEq,
             '/' => Token::Slash,
-            '%' if eat(&mut chars, &mut pos, '=') => Token::PercentEq,
+            '%' if eat(chars, pos, '=') => Token::PercentEq,
             '%' => Token::Percent,
-            '=' if eat(&mut chars, &mut pos, '=') => Token::EqEq,
-            '=' if eat(&mut chars, &mut pos, '>') => Token::FatArrow,
+            '=' if eat(chars, pos, '=') => Token::EqEq,
+            '=' if eat(chars, pos, '>') => Token::FatArrow,
             '=' => Token::Eq,
-            '!' if eat(&mut chars, &mut pos, '=') => Token::NotEq,
+            '!' if eat(chars, pos, '=') => Token::NotEq,
             '!' => Token::Bang,
-            '&' if eat(&mut chars, &mut pos, '&') => Token::AndAnd,
+            '&' if eat(chars, pos, '&') => Token::AndAnd,
             '&' => Token::Amp,
-            '|' if eat(&mut chars, &mut pos, '|') => Token::OrOr,
+            '|' if eat(chars, pos, '|') => Token::OrOr,
             '|' => Token::Pipe,
             '@' => Token::At,
-            '<' if eat(&mut chars, &mut pos, '=') => Token::LtEq,
+            '<' if eat(chars, pos, '=') => Token::LtEq,
             '<' => Token::Lt,
-            '>' if eat(&mut chars, &mut pos, '=') => Token::GtEq,
+            '>' if eat(chars, pos, '=') => Token::GtEq,
             '>' => Token::Gt,
             ';' => Token::Semicolon,
             ',' => Token::Comma,
-            ':' if eat(&mut chars, &mut pos, ':') => Token::ColonColon,
+            ':' if eat(chars, pos, ':') => Token::ColonColon,
             ':' => Token::Colon,
             '(' => Token::LParen,
             ')' => Token::RParen,
-            '{' => Token::LBrace,
-            '}' => Token::RBrace,
+            '{' => {
+                braces += 1;
+                Token::LBrace
+            }
+            '}' if braces == 0 && string.is_some() => {
+                tokens.push(Located {
+                    token: Token::RBrace,
+                    pos: start,
+                });
+                tokens.push(Located {
+                    token: Token::Eof,
+                    pos: start,
+                });
+                return Ok(tokens);
+            }
+            '}' => {
+                braces -= 1;
+                Token::RBrace
+            }
             '[' => Token::LBracket,
             ']' => Token::RBracket,
-            '.' if eat(&mut chars, &mut pos, '.') => {
-                if eat(&mut chars, &mut pos, '=') {
+            '.' if eat(chars, pos, '.') => {
+                if eat(chars, pos, '=') {
                     Token::DotDotEq
                 } else {
                     Token::DotDot
                 }
             }
             '.' => Token::Dot,
-            '"' => Token::Str(string(&mut chars, &mut pos, start)?),
-            '\'' => Token::Char(char_literal(&mut chars, &mut pos, start)?),
+            '"' => self::string(chars, pos, start)?,
+            '\'' => Token::Char(char_literal(chars, pos, start)?),
             '0'..='9' => {
                 let mut value = u64::from(c.to_digit(10).expect("c is an ASCII digit"));
                 while let Some(&d) = chars.peek() {
@@ -280,9 +338,12 @@ pub fn tokenize(input: &str) -> Result<Vec<Located>, String> {
         };
 
         tokens.push(Located { token, pos: start });
-        end = pos;
+        end = *pos;
     }
 
+    if let Some(string) = string {
+        return Err(format!("{string}: unterminated string"));
+    }
     tokens.push(Located {
         token: Token::Eof,
         pos: end,
@@ -308,12 +369,27 @@ fn block_comment(chars: &mut Peekable<Chars>, pos: &mut Pos, start: Pos) -> Resu
     Ok(())
 }
 
-fn string(chars: &mut Peekable<Chars>, pos: &mut Pos, start: Pos) -> Result<String, String> {
-    let mut value = String::new();
-    while let Some(c) = quoted(chars, pos, '"', start, "string")? {
-        value.push(c);
+// A string without `{` is a plain `Str`.
+fn string(chars: &mut Peekable<Chars>, pos: &mut Pos, start: Pos) -> Result<Token, String> {
+    let mut pieces = Vec::new();
+    let mut text = String::new();
+    loop {
+        if eat(chars, pos, '{') {
+            pieces.push(Piece::Text(std::mem::take(&mut text)));
+            pieces.push(Piece::Code(lex(chars, pos, Some(start))?));
+            continue;
+        }
+        let Some(c) = quoted(chars, pos, '"', start, "string")? else {
+            break;
+        };
+        text.push(c);
     }
-    Ok(value)
+    if pieces.is_empty() {
+        return Ok(Token::Str(text));
+    }
+    pieces.push(Piece::Text(text));
+    pieces.retain(|piece| *piece != Piece::Text(String::new()));
+    Ok(Token::Interp(pieces))
 }
 
 fn char_literal(chars: &mut Peekable<Chars>, pos: &mut Pos, start: Pos) -> Result<char, String> {
@@ -359,6 +435,7 @@ fn quoted(
         '\\' => '\\',
         '"' => '"',
         '\'' => '\'',
+        '{' if close == '"' => '{',
         _ => return Err(format!("{at}: unknown escape: \\{escaped}")),
     }))
 }
@@ -754,7 +831,7 @@ mod tests {
                       x += 1 ; x -= 1 ; x *= 1 ; x /= 1 ; x %= 1 ; \
                       { } if x { } else { } while x { break ; continue } \
                       fn f ( a : int ) -> int { return } [ ] [ .. ] p . x impl self \
-                      \"a\\\"b\\\\c\\nd\\te\"";
+                      \"a\\\"b\\\\c\\nd\\te\" \"a\\{{x + 1 }b{f ( \"c\" ) }\"";
         let tokens = tokens(source).unwrap();
         let printed: Vec<String> = tokens
             .iter()
@@ -874,6 +951,80 @@ mod tests {
         assert_eq!(
             tokens(r#""a\"b\\c\nd\te""#),
             Ok(vec![Token::Str("a\"b\\c\nd\te".to_string()), Token::Eof])
+        );
+    }
+
+    #[test]
+    fn interpolation() {
+        let [
+            Located {
+                token: Token::Interp(pieces),
+                pos,
+            },
+            eof,
+        ] = &tokenize(r#""a{x}b{f("}")}""#).unwrap()[..]
+        else {
+            panic!("expected one interpolated string");
+        };
+        assert_eq!(
+            (pos.to_string(), &eof.token),
+            ("1:1".to_string(), &Token::Eof)
+        );
+        let [
+            Piece::Text(a),
+            Piece::Code(x),
+            Piece::Text(b),
+            Piece::Code(f),
+        ] = &pieces[..]
+        else {
+            panic!("unexpected pieces {pieces:?}");
+        };
+        assert_eq!((a.as_str(), b.as_str()), ("a", "b"));
+        let located = |tokens: &[Located]| -> Vec<String> {
+            (tokens.iter())
+                .map(|t| format!("{} {}", t.token, t.pos))
+                .collect()
+        };
+        assert_eq!(located(x), ["x 1:4", "} 1:5", "end of input 1:5"]);
+        assert_eq!(
+            located(f),
+            [
+                "f 1:8",
+                "( 1:9",
+                "\"}\" 1:10",
+                ") 1:13",
+                "} 1:14",
+                "end of input 1:14"
+            ]
+        );
+    }
+
+    #[test]
+    fn interpolation_counts_braces() {
+        let token = &tokens(r#""{ {1} } }""#).unwrap()[0];
+        assert_eq!(token.to_string(), r#""{{ 1 } } }""#);
+    }
+
+    #[test]
+    fn escaped_brace_is_text() {
+        assert_eq!(
+            tokens(r#""\{x} }""#),
+            Ok(vec![Token::Str("{x} }".to_string()), Token::Eof])
+        );
+        assert_eq!(tokens(r"'\{'"), Err("1:2: unknown escape: \\{".to_string()));
+    }
+
+    #[test]
+    fn unterminated_interpolation() {
+        assert_eq!(tokens("\"a{x"), Err("1:1: unterminated string".to_string()));
+        assert_eq!(
+            tokens("\"{ {x} "),
+            Err("1:1: unterminated string".to_string())
+        );
+        // The quote after `x` opens a string in the expression.
+        assert_eq!(
+            tokens("\"{x\";"),
+            Err("1:4: unterminated string".to_string())
         );
     }
 
