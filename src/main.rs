@@ -57,7 +57,7 @@ fn cli() -> ExitCode {
 fn repl() {
     let stdin = io::stdin();
     let mut line = String::new();
-    let mut vm = Vm::new(io::stdout());
+    let mut vm = Vm::new(io::stdout()).input(|line| io::stdin().read_line(line));
     let (mut env, mut scope) = prelude::load(&mut vm);
     loop {
         print!("> ");
@@ -86,7 +86,7 @@ fn read(path: &str) -> Result<String, String> {
 }
 
 fn run_file(path: &str) -> Result<Value, Errors> {
-    let mut vm = Vm::new(io::stdout());
+    let mut vm = Vm::new(io::stdout()).input(|line| io::stdin().read_line(line));
     let (env, scope) = prelude::load(&mut vm);
     let (program, resolved) = check_file(path, &env)?;
     let bytecode = compiler::compile(&program, &resolved, &scope);

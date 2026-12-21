@@ -7,7 +7,7 @@ use crate::ast::{
 };
 use crate::coverage::{Case, Cases, Pat, Search, Witness};
 use crate::lexer::Pos;
-use crate::prelude::{OPTION, RESULT};
+use crate::prelude::{OPTION, PRINT, READ_LINE, RESULT};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckError {
@@ -1543,10 +1543,6 @@ fn satisfies(ty: &Type, bound: Bound, types: &[TypeInfo], seen: &mut Vec<String>
     }
 }
 
-// `print` takes an argument of any type, which a function type cannot
-// express, so it is not a value and is checked on its own.
-const PRINT: &str = "print";
-
 struct Checker<'a> {
     functions: &'a [(String, Type)],
     methods: &'a [String],
@@ -2398,6 +2394,7 @@ impl<'a> Checker<'a> {
                         (ty, declared)
                     }
                     None if name == PRINT => return self.print(args, pos),
+                    None if name == READ_LINE => return self.read_line(args, pos),
                     None => {
                         let kind = CheckErrorKind::UndefinedFunction(name.clone());
                         (self.undefined(name, kind, pos), false)
@@ -4270,15 +4267,28 @@ impl<'a> Checker<'a> {
         if let [arg] = args {
             self.expr(arg);
         } else {
-            let kind = CheckErrorKind::ArgumentCount {
-                name: PRINT.to_string(),
-                expected: 1,
-                found: args.len(),
-            };
-            self.error(kind, pos);
-            self.args(args);
+            self.builtin_args(PRINT, 1, args, pos);
         }
         Type::Unit
+    }
+
+    fn read_line(&mut self, args: &[Expr], pos: Pos) -> Type {
+        if !args.is_empty() {
+            self.builtin_args(READ_LINE, 0, args, pos);
+        }
+        Type::Named(OPTION.to_string(), vec![Type::Str])
+    }
+
+    // The arguments of a call of a built-in function that takes `expected`
+    // of them, but not as many as there are.
+    fn builtin_args(&mut self, name: &str, expected: usize, args: &[Expr], pos: Pos) {
+        let kind = CheckErrorKind::ArgumentCount {
+            name: name.to_string(),
+            expected,
+            found: args.len(),
+        };
+        self.error(kind, pos);
+        self.args(args);
     }
 }
 
@@ -5287,6 +5297,26 @@ fn g() -> Option<bool> {{ let x: str = \"1\".to_int()?; Option::None }}"
         assert_eq!(error("fn f() {} fn f() {}"), "1:14: duplicate function: f");
         assert_eq!(error("fn f() {} f = 1;"), "1:11: undefined variable: f");
         assert_eq!(error("print(1, 2)"), "1:1: print expects 1 argument, got 2");
+    }
+
+    #[test]
+    fn read_line() {
+        assert_eq!(
+            warnings("let s: Option<str> = read_line(); s"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            warnings("fn read_line() -> int { 1 } read_line() + 1"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            errors("read_line(1);\nlet s: str = read_line();\nread_line;"),
+            [
+                "1:1: read_line expects 0 arguments, got 1",
+                "2:14: expected str, found Option<str>",
+                "3:1: undefined variable: read_line",
+            ]
+        );
     }
 
     #[test]

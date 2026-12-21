@@ -1,0 +1,12 @@
+// Sums the numbers on the lines of the input, as in
+// `printf '1\n2\nx\n39\n' | rock run examples/sum.rk`.
+let mut total = 0;
+let mut n = 0;
+while let Option::Some(line) = read_line() {
+    n += 1;
+    match line.trim().to_int() {
+        Option::Some(x) => total += x,
+        Option::None => print("line {n}: not a number: {line}"),
+    }
+}
+print("total {total}");

@@ -8,6 +8,12 @@ use crate::vm::Vm;
 
 pub const OPTION: &str = "Option";
 pub const RESULT: &str = "Result";
+// The built-in functions, which a declaration of the same name hides.
+// `print` takes an argument of any type, which a function type cannot
+// express, so it is not a value and is checked on its own, as the others
+// are too.
+pub const PRINT: &str = "print";
+pub const READ_LINE: &str = "read_line";
 
 // The declarations that every program starts with, as if an earlier line of
 // the REPL had made them. `None` comes first so that it is less than any

@@ -8,7 +8,7 @@ use crate::ast::{
 use crate::checker::{Iteration, Method, Resolved};
 use crate::chunk::{Bytecode, Chunk, Function, Op, Step, indexes};
 use crate::lexer::Pos;
-use crate::prelude::OPTION;
+use crate::prelude::{OPTION, PRINT, READ_LINE};
 use crate::value::{EnumDef, StructDef};
 
 #[derive(Debug, Clone, Default)]
@@ -388,11 +388,12 @@ impl<'a> Compiler<'a> {
                 }
             }
             ExprKind::Call { callee, args } => {
-                // Only `print` passes the checker without a declaration.
+                // Only the built-in functions pass the checker without a
+                // declaration.
                 if let ExprKind::Var(name) = &callee.kind
                     && self.lookup(name).is_none()
                 {
-                    return self.print(args, pos);
+                    return self.builtin(name, args, pos);
                 }
                 // A reference to the `fn mut` lets the call keep the copies
                 // it changes.
@@ -1034,12 +1035,17 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn print(&mut self, args: &[Expr], pos: Pos) {
-        let [value] = args else {
-            panic!("the checker gives print one argument");
-        };
-        self.expr(value);
-        self.chunk.emit(Op::Print, pos);
+    fn builtin(&mut self, name: &str, args: &[Expr], pos: Pos) {
+        match (name, args) {
+            (PRINT, [value]) => {
+                self.expr(value);
+                self.chunk.emit(Op::Print, pos);
+            }
+            (READ_LINE, []) => {
+                self.chunk.emit(Op::ReadLine(self.option()), pos);
+            }
+            _ => panic!("the checker only lets built-in functions be called with their arguments"),
+        }
     }
 
     // A method takes the value before it as its first argument, which must
@@ -2020,6 +2026,12 @@ mod tests {
             ]
         );
         assert_eq!(code(r#""a\{1}""#), [Op::Str("a{1}".into())]);
+    }
+
+    #[test]
+    fn read_line_compiles_to_instruction() {
+        let code = code("enum Option<T> { None, Some(T) } read_line()");
+        assert!(matches!(&code[..], [Op::ReadLine(def)] if def.name == "Option"));
     }
 
     #[test]

@@ -35,6 +35,7 @@ pub enum RuntimeErrorKind {
     // The key as an array would print it.
     KeyNotFound(String),
     Output(io::ErrorKind),
+    Input(io::ErrorKind),
 }
 
 impl RuntimeErrorKind {
@@ -65,6 +66,7 @@ impl fmt::Display for RuntimeErrorKind {
             }
             RuntimeErrorKind::KeyNotFound(key) => write!(f, "key not found: {key}"),
             RuntimeErrorKind::Output(kind) => write!(f, "cannot write output: {kind}"),
+            RuntimeErrorKind::Input(kind) => write!(f, "cannot read input: {kind}"),
         }
     }
 }
@@ -280,6 +282,10 @@ mod tests {
             (
                 RuntimeErrorKind::Output(io::ErrorKind::BrokenPipe),
                 "cannot write output: broken pipe",
+            ),
+            (
+                RuntimeErrorKind::Input(io::ErrorKind::InvalidData),
+                "cannot read input: invalid data",
             ),
         ];
         for (kind, message) in messages {

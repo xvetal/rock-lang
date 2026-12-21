@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{self, Write};
 use std::mem;
 use std::rc::Rc;
 
@@ -9,8 +9,14 @@ use crate::runtime::{
 };
 use crate::value::{Closure, Enum, EnumDef, Key, Place, Struct, Value, inner};
 
+// Reads a line into the string, with its line break, as `BufRead::read_line`
+// does. The REPL reads its own lines between those of the program, so the
+// input of the VM cannot keep stdin locked.
+type ReadLine = Box<dyn FnMut(&mut String) -> io::Result<usize>>;
+
 pub struct Vm<W: Write> {
     out: W,
+    input: ReadLine,
     stack: Vec<Value>,
     locals: Vec<Value>,
     frames: Vec<Frame>,
@@ -31,11 +37,21 @@ impl<W: Write> Vm<W> {
     pub fn new(out: W) -> Self {
         Self {
             out,
+            input: Box::new(|_| Ok(0)),
             stack: Vec::new(),
             locals: Vec::new(),
             frames: Vec::new(),
             functions: Vec::new(),
         }
+    }
+
+    // Without an input, the program finds its end at once.
+    pub fn input(
+        mut self,
+        read_line: impl FnMut(&mut String) -> io::Result<usize> + 'static,
+    ) -> Self {
+        self.input = Box::new(read_line);
+        self
     }
 
     pub fn run(&mut self, bytecode: &Bytecode) -> Result<Value, RuntimeError> {
@@ -170,6 +186,17 @@ impl<W: Write> Vm<W> {
                     writeln!(self.out, "{value}")
                         .map_err(|e| at(RuntimeErrorKind::Output(e.kind())))?;
                     self.stack.push(Value::Unit);
+                }
+                Op::ReadLine(option) => {
+                    let mut line = String::new();
+                    let read = (self.input)(&mut line);
+                    let read = read.map_err(|e| at(RuntimeErrorKind::Input(e.kind())))?;
+                    let line = (read > 0).then(|| {
+                        let line = line.strip_suffix('\n').unwrap_or(&line);
+                        let line = line.strip_suffix('\r').unwrap_or(line);
+                        Value::Str(line.into())
+                    });
+                    self.stack.push(option_value(option, line));
                 }
                 Op::Len => {
                     let len = match self.pop() {
@@ -614,6 +641,8 @@ fn option_value(def: Rc<EnumDef>, value: Option<Value>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::BufRead;
+
     use crate::checker::check;
     use crate::compiler::compile;
     use crate::lexer::tokenize;
@@ -621,9 +650,17 @@ mod tests {
     use crate::prelude;
 
     fn run(input: &str) -> (Result<Value, RuntimeError>, String) {
+        run_reading(input, io::empty())
+    }
+
+    // Runs `input` with `text` as the input that it reads.
+    fn run_reading(
+        input: &str,
+        mut text: impl BufRead + 'static,
+    ) -> (Result<Value, RuntimeError>, String) {
         let program = Parser::new(tokenize(input).unwrap()).parse().unwrap();
         let mut out = Vec::new();
-        let mut vm = Vm::new(&mut out);
+        let mut vm = Vm::new(&mut out).input(move |line| text.read_line(line));
         let (env, scope) = prelude::load(&mut vm);
         let checked = check(&program, &env);
         assert_eq!(checked.errors, []);
@@ -2712,6 +2749,23 @@ mod tests {
              [65, 1078]\n\
              [Some('A'), None, None, Some('Ж')]\n"
         );
+    }
+
+    #[test]
+    fn read_line() {
+        let input = r#"let mut n = 0;
+            while let Option::Some(line) = read_line() { n += 1; print("{n} [{line}]"); }
+            print(read_line());"#;
+        let (result, out) = run_reading(input, "a\r\n\nb c\nd".as_bytes());
+        assert_eq!(result, Ok(Value::Unit));
+        assert_eq!(out, "1 [a]\n2 []\n3 [b c]\n4 [d]\nNone\n");
+        assert_eq!(output("print(read_line());"), "None\n");
+        let (result, out) = run_reading("print(1); read_line()", &b"\xff\n"[..]);
+        assert_eq!(
+            result.map_err(|e| e.to_string()),
+            Err("1:11: cannot read input: invalid data".to_string())
+        );
+        assert_eq!(out, "1\n");
     }
 
     #[test]

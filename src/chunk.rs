@@ -38,6 +38,9 @@ pub enum Op {
     Call(usize),
     Return,
     Print,
+    // Gives `Some` of the next line of the input without its line break,
+    // or `None` at the end of the input.
+    ReadLine(Rc<EnumDef>),
     Len,
     Bytes,
     // Replaces a string with the array of its characters.
