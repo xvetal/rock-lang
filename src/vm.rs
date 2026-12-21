@@ -2141,6 +2141,33 @@ mod tests {
     }
 
     #[test]
+    fn bounded_types() {
+        assert_eq!(
+            output(
+                r#"struct Counter<K: Ord> { counts: Map<K, int> }
+                 impl<K: Ord> Counter<K> {
+                     fn add(&mut self, k: K) {
+                         if self.counts.contains(k) { self.counts[k] += 1; } else { self.counts[k] = 1; }
+                     }
+                 }
+                 enum Best<T: Ord> { None, Max(T) }
+                 fn best<T: Ord>(a: [T]) -> Best<T> {
+                     let mut b: Best<T> = Best::None;
+                     for x in a {
+                         b = match b { Best::Max(y) if y > x => Best::Max(y), _ => Best::Max(x) };
+                     }
+                     b
+                 }
+                 let mut c: Counter<str> = Counter { counts: [:] };
+                 for w in "b a b".split(" ") { c.add(w); }
+                 print(c);
+                 print(best([3, 9, 4]));"#
+            ),
+            "Counter { counts: [\"a\": 1, \"b\": 2] }\nMax(9)\n"
+        );
+    }
+
+    #[test]
     fn option_and_result_are_built_in() {
         assert_eq!(
             output(

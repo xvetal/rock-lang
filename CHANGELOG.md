@@ -4,9 +4,11 @@
 
 ### Added
 - The method `to_str` of `int` and `char`, which returns the string that writes the value, as in `"n = " + n.to_str()`
+- Bounds on the type parameters of structs and enums, as in `struct Index<K: Ord, V> { m: Map<K, V> }` and `enum Tree<T: Ord> { Leaf, Node(T) }`: inside the declaration the values of `K` can be compared and be map keys, and every type argument must satisfy the bounds, whether it is written, as in `Index<fn(), int>` and the type of an `impl`, which repeats them, as in `impl<K: Ord, V> Index<K, V>`, or comes from a literal or a variant, as in `Index { m: [:] }` and `Tree::Node(x)`
 
 ### Fixed
 - A map type with keys that `<` cannot order, as in `let m: Map<fn(), int> = [:];` or a parameter `m: Map<T, int>` without `T: Ord`, is now an error where it is written, even if the map is never used
+- A struct literal or a variant with a field that is already an error, as in `S { items: y }` or `E::A(y)` with an undefined `y`, no longer also reports that the type arguments need annotations
 
 ## [0.28.0] - 2026-12-21
 

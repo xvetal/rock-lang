@@ -533,7 +533,7 @@ pub struct Field {
 pub struct StructDecl {
     pub name: String,
     pub pos: Pos,
-    pub type_params: Vec<String>,
+    pub type_params: Vec<(String, Option<Bound>)>,
     pub fields: Vec<Field>,
 }
 
@@ -541,7 +541,7 @@ pub struct StructDecl {
 pub struct EnumDecl {
     pub name: String,
     pub pos: Pos,
-    pub type_params: Vec<String>,
+    pub type_params: Vec<(String, Option<Bound>)>,
     pub variants: Vec<Variant>,
 }
 

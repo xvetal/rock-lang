@@ -452,7 +452,7 @@ impl Env {
 #[derive(Debug, Clone)]
 struct TypeInfo {
     name: String,
-    params: Vec<String>,
+    params: Vec<(String, Option<Bound>)>,
     kind: TypeKind,
     pos: Pos,
 }
@@ -475,13 +475,27 @@ impl TypeInfo {
     // The type of a part of a value of this type with `args` for its type
     // parameters.
     fn part(&self, part: &Type, args: &[Type]) -> Type {
-        let bindings: Vec<(String, Type)> = self
-            .params
-            .iter()
-            .cloned()
+        let bindings: Vec<(String, Type)> = (self.params.iter())
+            .map(|(name, _)| name.clone())
             .zip(args.iter().cloned())
             .collect();
         substitute(part, &bindings)
+    }
+
+    // This type with its own type parameters as the type arguments.
+    fn generic(&self) -> Type {
+        let args = self.params.iter().map(|(name, bound)| Type::Param {
+            name: name.clone(),
+            bound: *bound,
+        });
+        Type::Named(self.name.clone(), args.collect())
+    }
+
+    // The bounds that the type arguments must satisfy.
+    fn bounds(&self) -> Vec<(String, Bound)> {
+        (self.params.iter())
+            .filter_map(|(name, bound)| Some((name.clone(), (*bound)?)))
+            .collect()
     }
 
     // The types of the values that a value of this type holds, with its own
@@ -523,8 +537,7 @@ impl TypeInfo {
         let TypeKind::Enum(variants) = &self.kind else {
             return Vec::new();
         };
-        let args = self.params.iter().map(|name| param(name)).collect();
-        let ty = Type::Named(self.name.clone(), args);
+        let ty = self.generic();
         variants
             .iter()
             .filter(|variant| variant.names.is_empty())
@@ -851,13 +864,29 @@ fn declare_types(program: &Program, env: &Env) -> (Vec<TypeInfo>, Vec<CheckError
     for i in new..types.len() {
         types[i].kind = types[i].resolved(&types);
     }
-    // A map keeps its keys in order. A literal without a written type is
-    // checked where it is.
+    // The type arguments of a written type must satisfy the bounds of its
+    // parameters, and the keys of a map must be ordered. A literal is
+    // checked where it is, as its type is not written.
     for (ty, pos) in &program.type_names {
-        if let Type::Map(key, _) = ty
-            && !satisfies(&resolve(key, &types), Bound::Ord, &types, &mut Vec::new())
-        {
-            errors.push(CheckErrorKind::CannotOrder(resolve(key, &types)).at(*pos));
+        match ty {
+            Type::Map(key, _) => {
+                let key = resolve(key, &types);
+                if !satisfies(&key, Bound::Ord, &types, &mut Vec::new()) {
+                    errors.push(CheckErrorKind::CannotOrder(key).at(*pos));
+                }
+            }
+            Type::Named(name, args) => {
+                let Some(info) = types.iter().find(|s| &s.name == name) else {
+                    continue;
+                };
+                let args: Vec<Type> = args.iter().map(|arg| resolve(arg, &types)).collect();
+                for (param, bound, ty) in unsatisfied(info, &args, &types) {
+                    let param = param.to_string();
+                    let kind = CheckErrorKind::Unsatisfied { param, bound, ty };
+                    errors.push(kind.at(*pos));
+                }
+            }
+            _ => {}
         }
     }
     for info in &types[new..] {
@@ -934,23 +963,31 @@ fn borrowing_part(ty: &Type, types: &[TypeInfo]) -> Option<Type> {
     }
 }
 
-// An unknown type name, or one with the wrong number of type arguments, is
-// reported where it is written, so here it becomes `Error`, which fits any
-// type.
+// An unknown type name, one with the wrong number of type arguments or with
+// arguments that do not satisfy its bounds, and a map with keys that cannot
+// be ordered, are reported where they are written, so here they become
+// `Error`, which fits any type.
 fn resolve(ty: &Type, types: &[TypeInfo]) -> Type {
     match ty {
         Type::Named(name, args) => match types.iter().find(|s| &s.name == name) {
             Some(info) if info.params.len() == args.len() => {
-                let args = args.iter().map(|arg| resolve(arg, types)).collect();
-                Type::Named(name.clone(), args)
+                let args: Vec<Type> = args.iter().map(|arg| resolve(arg, types)).collect();
+                if unsatisfied(info, &args, types).is_empty() {
+                    Type::Named(name.clone(), args)
+                } else {
+                    Type::Error
+                }
             }
             _ => Type::Error,
         },
         Type::Array(element) => Type::Array(Box::new(resolve(element, types))),
-        Type::Map(key, value) => Type::Map(
-            Box::new(resolve(key, types)),
-            Box::new(resolve(value, types)),
-        ),
+        Type::Map(key, value) => {
+            let key = resolve(key, types);
+            if !satisfies(&key, Bound::Ord, types, &mut Vec::new()) {
+                return Type::Error;
+            }
+            Type::Map(Box::new(key), Box::new(resolve(value, types)))
+        }
         Type::Tuple(parts) => Type::Tuple(parts.iter().map(|p| resolve(p, types)).collect()),
         Type::Ref { target, mutable } => Type::Ref {
             target: Box::new(resolve(target, types)),
@@ -995,13 +1032,6 @@ fn holds(ty: &Type, target: &str, types: &[TypeInfo], seen: &mut Vec<String>) ->
 }
 
 // A type parameter of a struct or an enum, which has no bounds.
-fn param(name: &str) -> Type {
-    Type::Param {
-        name: name.to_string(),
-        bound: None,
-    }
-}
-
 // The type parameters in `ty` that have a bound, with the bound.
 fn bounds(ty: &Type, found: &mut Vec<(String, Bound)>) {
     match ty {
@@ -1069,6 +1099,19 @@ fn substitute(ty: &Type, bindings: &[(String, Type)]) -> Type {
 // for, given that a value of type `found` is passed for it. A parameter
 // met again takes the type that fits both, as `T` is `[int]` for `[]` and
 // `[1]`. Parts that do not match are left to the check of the argument.
+// An argument with an error already reported gives `Error` to each type
+// parameter in `param`, so that none of them is reported as unknown.
+// The types that `ty` is made of, such as `int` and `str` in `(int, str)`.
+fn type_parts(ty: &Type) -> Vec<&Type> {
+    match ty {
+        Type::Array(part) | Type::Ref { target: part, .. } => vec![part],
+        Type::Map(key, value) => vec![key, value],
+        Type::Tuple(parts) | Type::Named(_, parts) => parts.iter().collect(),
+        Type::Fn { params, ret, .. } => params.iter().chain([&**ret]).collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn bind(param: &Type, found: &Type, bindings: &mut Vec<(String, Type)>) {
     match (param, found) {
         (Type::Param { name, .. }, _) => match bindings.iter_mut().find(|(n, _)| n == name) {
@@ -1079,6 +1122,11 @@ fn bind(param: &Type, found: &Type, bindings: &mut Vec<(String, Type)>) {
             }
             None => bindings.push((name.clone(), found.clone())),
         },
+        (_, Type::Error) => {
+            for part in type_parts(param) {
+                bind(part, found, bindings);
+            }
+        }
         (Type::Array(param), Type::Array(found)) => bind(param, found, bindings),
         (Type::Map(key, value), Type::Map(found_key, found_value)) => {
             bind(key, found_key, bindings);
@@ -1418,6 +1466,22 @@ fn has_unknown(ty: &Type) -> bool {
 // `seen` holds the types already being checked, as a type can contain
 // itself through an array. Their parts are the same whatever the type
 // arguments are, so only the arguments are checked again.
+// The parameters of `info` whose bounds `args` do not satisfy, each with its
+// bound and its argument.
+fn unsatisfied<'a>(
+    info: &'a TypeInfo,
+    args: &[Type],
+    types: &[TypeInfo],
+) -> Vec<(&'a str, Bound, Type)> {
+    (info.params.iter().zip(args))
+        .filter_map(|((param, bound), arg)| {
+            let bound = (*bound)?;
+            let met = satisfies(arg, bound, types, &mut Vec::new());
+            (!met).then(|| (param.as_str(), bound, arg.clone()))
+        })
+        .collect()
+}
+
 fn satisfies(ty: &Type, bound: Bound, types: &[TypeInfo], seen: &mut Vec<String>) -> bool {
     match ty {
         Type::Fn { .. } => false,
@@ -2996,10 +3060,7 @@ impl<'a> Checker<'a> {
                 bind(ty, found, &mut bindings);
             }
         }
-        let generic = Type::Named(
-            info.name.clone(),
-            info.params.iter().map(|p| param(p)).collect(),
-        );
+        let generic = info.generic();
         let base = base.map(|base| {
             let found = self.value(base);
             bind(&generic, &found, &mut bindings);
@@ -3030,11 +3091,12 @@ impl<'a> Checker<'a> {
                 self.error(kind, pos);
             }
         }
-        let args = info
-            .params
-            .iter()
-            .map(|name| substitute(&param(name), &bindings));
-        Type::Named(info.name.clone(), args.collect())
+        let known: Vec<_> = (bindings.iter())
+            .filter(|(_, ty)| *ty != Type::Never && !has_unknown(ty))
+            .cloned()
+            .collect();
+        self.check_bounds(&info.bounds(), &known, pos);
+        substitute(&info.generic(), &bindings)
     }
 
     // The type that a literal or a pattern such as `P { .. }` or
@@ -3694,6 +3756,8 @@ impl<'a> Checker<'a> {
     // `["a": 1, "b": 2]`, whose entries take their types from `hint` as the
     // items of an array do. `[:]` has the type `Map<_, _>`.
     fn map_literal(&mut self, entries: &[(Expr, Expr)], hint: Option<Type>) -> Type {
+        // A written type that is wrong is reported where it is written.
+        let reported = hint == Some(Type::Error);
         let (key_hint, value_hint) = match hint {
             Some(Type::Map(key, value)) => (Some(*key), Some(*value)),
             _ => (None, None),
@@ -3708,15 +3772,15 @@ impl<'a> Checker<'a> {
             let found = self.expr(v);
             value = self.join(value, found, value_pos(v));
         }
-        // A map keeps its keys in order. A key type from `hint` is checked
-        // where it is written.
-        let known = key_hint.is_some_and(|key| key != Type::Never && !has_unknown(&key));
+        // A map keeps its keys in order. The type of the map becomes
+        // `Error`, as a written one would, so the mistake is reported once.
         if let Some((first, _)) = entries.first()
-            && !known
-            && !matches!(key, Type::Never | Type::Error)
             && !satisfies(&key, Bound::Ord, self.types, &mut Vec::new())
         {
-            self.error(CheckErrorKind::CannotOrder(key.clone()), value_pos(first));
+            if !reported {
+                self.error(CheckErrorKind::CannotOrder(key), value_pos(first));
+            }
+            return Type::Error;
         }
         Type::Map(Box::new(key), Box::new(value))
     }
@@ -6631,6 +6695,71 @@ mod tests {
         assert_eq!(
             error("fn lt<T: Ord>(a: T) -> bool { a < 1 }"),
             "1:35: expected T, found int"
+        );
+    }
+
+    #[test]
+    fn type_bounds() {
+        let ordered = "struct Index<K: Ord, V> { m: Map<K, V> } \
+            impl<K: Ord, V> Index<K, V> { fn has(self, k: K) -> bool { self.m.contains(k) } } \
+            enum Tree<T: Ord> { Leaf, Node(T) } \
+            struct W<U: Ord> { s: Index<U, int>, t: Tree<U> } \
+            fn smaller<T: Ord>(t: Tree<T>, x: T) -> bool { match t { Tree::Node(y) => y < x, _ => false } } \
+            let i = Index { m: [\"a\": 1] }; let t: Tree<str> = Tree::Leaf; \
+            i.has(\"a\") && smaller(Tree::Node(1), 2)";
+        assert_eq!(errors(ordered), Vec::<String>::new());
+    }
+
+    #[test]
+    fn type_bound_errors() {
+        let index = "struct Index<K: Ord, V> { m: Map<K, V> } fn f() {}";
+        assert_eq!(
+            error(&format!(
+                "{index} let i: Index<fn(), int> = Index {{ m: [:] }};"
+            )),
+            "1:59: K: Ord is not satisfied, cannot order values of type fn()"
+        );
+        assert_eq!(
+            error(&format!("{index} let i = Index {{ m: [f: 1] }};")),
+            "1:72: cannot order values of type fn()"
+        );
+        assert_eq!(
+            error(&format!(
+                "{index} impl<K, V> Index<K, V> {{ fn n(self) -> int {{ 0 }} }}"
+            )),
+            "1:63: K: Ord is not satisfied, cannot order values of type K"
+        );
+        assert_eq!(
+            error(&format!("{index} struct W<U> {{ i: Index<U, int> }}")),
+            "1:69: K: Ord is not satisfied, cannot order values of type U"
+        );
+        assert_eq!(
+            error("struct S<T: Ord> { x: T } fn f() {} let s = S { x: f };"),
+            "1:45: T: Ord is not satisfied, cannot order values of type fn()"
+        );
+        assert_eq!(
+            error("enum E<T: Eq> { A(T), B } fn f() {} let e = E::A(f);"),
+            "1:45: T: Eq is not satisfied, cannot compare values of type fn()"
+        );
+        assert_eq!(
+            error("enum E<T: Eq> { A(T), B } fn f() {} let e: E<fn()> = E::B;"),
+            "1:44: T: Eq is not satisfied, cannot compare values of type fn()"
+        );
+        assert_eq!(
+            error("struct S<T> { m: Map<T, int> }"),
+            "1:18: cannot order values of type T"
+        );
+    }
+
+    #[test]
+    fn error_arguments_leave_no_unknown_types() {
+        assert_eq!(
+            error("struct S<T> { x: [T] } let s = S { x: y };"),
+            "1:39: undefined variable: y"
+        );
+        assert_eq!(
+            error("enum E<T> { A([T]) } let e = E::A(y);"),
+            "1:35: undefined variable: y"
         );
     }
 

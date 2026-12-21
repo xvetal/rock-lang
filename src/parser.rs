@@ -27,7 +27,6 @@ pub enum ParseErrorKind {
     EmptyRange,
     DuplicateTypeParam(String),
     UnknownBound(String),
-    BoundOnType,
     ReturnOutsideFn,
     SelfOutsideMethod,
     SelfTypeOutsideImpl,
@@ -63,12 +62,6 @@ impl fmt::Display for ParseErrorKind {
             }
             ParseErrorKind::UnknownBound(name) => {
                 write!(f, "unknown bound {name}, expected Eq or Ord")
-            }
-            ParseErrorKind::BoundOnType => {
-                write!(
-                    f,
-                    "bounds can only be declared on functions and impl blocks"
-                )
             }
             ParseErrorKind::ReturnOutsideFn => write!(f, "'return' outside of a function"),
             ParseErrorKind::SelfOutsideMethod => write!(f, "'self' outside of a method"),
@@ -476,7 +469,7 @@ impl Parser {
         let name = self.ident("function name after 'fn'")?;
         let outer = self.type_params.len();
         let result = self
-            .type_params(true)
+            .type_params()
             .and_then(|_| self.signature_and_body(name, pos, receiver));
         self.type_params.truncate(outer);
         result
@@ -565,7 +558,7 @@ impl Parser {
     // statement would be, so the methods after it are still parsed.
     fn impl_decl(&mut self) -> Result<Stmt, ParseError> {
         self.advance();
-        let result = self.type_params(true).and_then(|_| self.impl_body());
+        let result = self.type_params().and_then(|_| self.impl_body());
         self.type_params.clear();
         self.self_type = None;
         result
@@ -611,7 +604,7 @@ impl Parser {
         let pos = self.peek_pos();
         let name = self.ident("struct name after 'struct'")?;
         let name = self.type_name(name);
-        let result = self.type_params(false).and_then(|type_params| {
+        let result = self.type_params().and_then(|type_params| {
             self.expect(Token::LBrace, "'{'")?;
             let fields = self.list(Token::RBrace, Self::struct_field)?;
             Ok(Stmt::Struct(StructDecl {
@@ -630,7 +623,7 @@ impl Parser {
         let pos = self.peek_pos();
         let name = self.ident("enum name after 'enum'")?;
         let name = self.type_name(name);
-        let result = self.type_params(false).and_then(|type_params| {
+        let result = self.type_params().and_then(|type_params| {
             self.expect(Token::LBrace, "'{'")?;
             let variants = self.list(Token::RBrace, Self::variant)?;
             Ok(Stmt::Enum(EnumDecl {
@@ -646,9 +639,8 @@ impl Parser {
 
     // `<A, B: Ord>` after the name of a declaration, which makes `A` and `B`
     // types until its end. A method cannot reuse a type parameter of its
-    // `impl`, which its parameters may already have. Only code compares
-    // values, so `bounds` is false for structs and enums.
-    fn type_params(&mut self, bounds: bool) -> Result<Vec<String>, ParseError> {
+    // `impl`, which its parameters may already have.
+    fn type_params(&mut self) -> Result<Vec<(String, Option<Bound>)>, ParseError> {
         if self.peek() != &Token::Lt {
             return Ok(Vec::new());
         }
@@ -660,9 +652,6 @@ impl Parser {
                 return Err(ParseErrorKind::DuplicateTypeParam(name).at(pos));
             }
             let bound = if p.peek() == &Token::Colon {
-                if !bounds {
-                    return Err(ParseErrorKind::BoundOnType.at(p.peek_pos()));
-                }
                 p.advance();
                 let pos = p.peek_pos();
                 match p.ident("bound")?.as_str() {
@@ -676,7 +665,7 @@ impl Parser {
                 None
             };
             p.type_params.push((name.clone(), bound));
-            Ok(name)
+            Ok((name, bound))
         })?;
         Ok(params)
     }
@@ -4482,9 +4471,12 @@ mod tests {
         else {
             panic!("expected four declarations and a let");
         };
-        assert_eq!(o.type_params, ["T"]);
+        assert_eq!(o.type_params, [("T".to_string(), None)]);
         assert_eq!(o.variants[0].fields, [param("T")]);
-        assert_eq!(p.type_params, ["A", "B"]);
+        assert_eq!(
+            p.type_params,
+            [("A".to_string(), None), ("B".to_string(), None)]
+        );
         assert_eq!(
             p.fields[1].ty,
             Type::Named("O".to_string(), vec![param("B")])
@@ -4548,6 +4540,18 @@ mod tests {
                 mutable: false,
             }
         );
+        let program = parse_program("struct S<K: Ord, V> { m: Map<K, V> } enum E<T: Eq> { A(T) }");
+        let [Stmt::Struct(s), Stmt::Enum(e)] = &program.unwrap().stmts[..] else {
+            panic!("expected a struct and an enum");
+        };
+        let key = Box::new(param("K", Some(Bound::Ord)));
+        assert_eq!(
+            s.type_params,
+            [("K".to_string(), Some(Bound::Ord)), ("V".to_string(), None)]
+        );
+        assert_eq!(s.fields[0].ty, Type::Map(key, Box::new(param("V", None))));
+        assert_eq!(e.type_params, [("T".to_string(), Some(Bound::Eq))]);
+        assert_eq!(e.variants[0].fields, [param("T", Some(Bound::Eq))]);
     }
 
     #[test]
@@ -5755,14 +5759,6 @@ mod tests {
         assert_eq!(
             errors("fn f<T: 1>() {}")[0],
             "1:9: expected bound, found '1'"
-        );
-        assert_eq!(
-            errors("struct S<T: Eq> { x: T }")[0],
-            "1:11: bounds can only be declared on functions and impl blocks"
-        );
-        assert_eq!(
-            errors("enum E<T: Eq> { A(T) }")[0],
-            "1:9: bounds can only be declared on functions and impl blocks"
         );
     }
 
