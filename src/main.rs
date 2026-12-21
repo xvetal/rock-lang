@@ -43,12 +43,12 @@ fn cli() -> ExitCode {
             repl();
             ExitCode::SUCCESS
         }
-        [_, cmd, path] if cmd == "run" => report(run_file(path)),
+        [_, cmd, path, args @ ..] if cmd == "run" => report(run_file(path, args)),
         [_, cmd, path] if cmd == "check" => {
             report(check_file(path, &prelude::env()).map(|_| Value::Unit))
         }
         _ => {
-            eprintln!("usage: rock [run <file> | check <file>]");
+            eprintln!("usage: rock [run <file> [<arg>...] | check <file>]");
             ExitCode::from(2)
         }
     }
@@ -85,8 +85,10 @@ fn read(path: &str) -> Result<String, String> {
     fs::read_to_string(path).map_err(|e| format!("cannot read '{path}': {e}"))
 }
 
-fn run_file(path: &str) -> Result<Value, Errors> {
-    let mut vm = Vm::new(io::stdout()).input(|line| io::stdin().read_line(line));
+fn run_file(path: &str, args: &[String]) -> Result<Value, Errors> {
+    let mut vm = Vm::new(io::stdout())
+        .input(|line| io::stdin().read_line(line))
+        .args(args);
     let (env, scope) = prelude::load(&mut vm);
     let (program, resolved) = check_file(path, &env)?;
     let bytecode = compiler::compile(&program, &resolved, &scope);

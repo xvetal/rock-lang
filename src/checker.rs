@@ -7,7 +7,7 @@ use crate::ast::{
 };
 use crate::coverage::{Case, Cases, Pat, Search, Witness};
 use crate::lexer::Pos;
-use crate::prelude::{OPTION, PRINT, READ_LINE, RESULT};
+use crate::prelude::{ARGS, OPTION, PRINT, READ_LINE, RESULT};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckError {
@@ -2395,6 +2395,7 @@ impl<'a> Checker<'a> {
                     }
                     None if name == PRINT => return self.print(args, pos),
                     None if name == READ_LINE => return self.read_line(args, pos),
+                    None if name == ARGS => return self.program_args(args, pos),
                     None => {
                         let kind = CheckErrorKind::UndefinedFunction(name.clone());
                         (self.undefined(name, kind, pos), false)
@@ -4279,6 +4280,13 @@ impl<'a> Checker<'a> {
         Type::Named(OPTION.to_string(), vec![Type::Str])
     }
 
+    fn program_args(&mut self, args: &[Expr], pos: Pos) -> Type {
+        if !args.is_empty() {
+            self.builtin_args(ARGS, 0, args, pos);
+        }
+        Type::Array(Box::new(Type::Str))
+    }
+
     // The arguments of a call of a built-in function that takes `expected`
     // of them, but not as many as there are.
     fn builtin_args(&mut self, name: &str, expected: usize, args: &[Expr], pos: Pos) {
@@ -5297,6 +5305,18 @@ fn g() -> Option<bool> {{ let x: str = \"1\".to_int()?; Option::None }}"
         assert_eq!(error("fn f() {} fn f() {}"), "1:14: duplicate function: f");
         assert_eq!(error("fn f() {} f = 1;"), "1:11: undefined variable: f");
         assert_eq!(error("print(1, 2)"), "1:1: print expects 1 argument, got 2");
+    }
+
+    #[test]
+    fn program_args() {
+        assert_eq!(warnings("let a: [str] = args(); a"), Vec::<String>::new());
+        assert_eq!(
+            errors("args(1);\nlet n: int = args();"),
+            [
+                "1:1: args expects 0 arguments, got 1",
+                "2:14: expected int, found [str]",
+            ]
+        );
     }
 
     #[test]

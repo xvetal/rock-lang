@@ -8,7 +8,7 @@ use crate::ast::{
 use crate::checker::{Iteration, Method, Resolved};
 use crate::chunk::{Bytecode, Chunk, Function, Op, Step, indexes};
 use crate::lexer::Pos;
-use crate::prelude::{OPTION, PRINT, READ_LINE};
+use crate::prelude::{ARGS, OPTION, PRINT, READ_LINE};
 use crate::value::{EnumDef, StructDef};
 
 #[derive(Debug, Clone, Default)]
@@ -1044,6 +1044,9 @@ impl<'a> Compiler<'a> {
             (READ_LINE, []) => {
                 self.chunk.emit(Op::ReadLine(self.option()), pos);
             }
+            (ARGS, []) => {
+                self.chunk.emit(Op::Args, pos);
+            }
             _ => panic!("the checker only lets built-in functions be called with their arguments"),
         }
     }
@@ -2026,6 +2029,11 @@ mod tests {
             ]
         );
         assert_eq!(code(r#""a\{1}""#), [Op::Str("a{1}".into())]);
+    }
+
+    #[test]
+    fn args_compiles_to_instruction() {
+        assert_eq!(code("args()"), [Op::Args]);
     }
 
     #[test]

@@ -17,6 +17,7 @@ type ReadLine = Box<dyn FnMut(&mut String) -> io::Result<usize>>;
 pub struct Vm<W: Write> {
     out: W,
     input: ReadLine,
+    args: Rc<Vec<Value>>,
     stack: Vec<Value>,
     locals: Vec<Value>,
     frames: Vec<Frame>,
@@ -38,6 +39,7 @@ impl<W: Write> Vm<W> {
         Self {
             out,
             input: Box::new(|_| Ok(0)),
+            args: Rc::new(Vec::new()),
             stack: Vec::new(),
             locals: Vec::new(),
             frames: Vec::new(),
@@ -51,6 +53,12 @@ impl<W: Write> Vm<W> {
         read_line: impl FnMut(&mut String) -> io::Result<usize> + 'static,
     ) -> Self {
         self.input = Box::new(read_line);
+        self
+    }
+
+    pub fn args(mut self, args: &[String]) -> Self {
+        let args = args.iter().map(|arg| Value::Str(arg.as_str().into()));
+        self.args = Rc::new(args.collect());
         self
     }
 
@@ -198,6 +206,7 @@ impl<W: Write> Vm<W> {
                     });
                     self.stack.push(option_value(option, line));
                 }
+                Op::Args => self.stack.push(Value::Array(Rc::clone(&self.args))),
                 Op::Len => {
                     let len = match self.pop() {
                         Value::Str(s) => s.len() as i64,
@@ -2749,6 +2758,24 @@ mod tests {
              [65, 1078]\n\
              [Some('A'), None, None, Some('Ж')]\n"
         );
+    }
+
+    #[test]
+    fn program_args() {
+        let source = r#"let mut a = args(); a.push("c"); print(a); print(args().len());"#;
+        let program = Parser::new(tokenize(source).unwrap()).parse().unwrap();
+        let mut out = Vec::new();
+        let mut vm = Vm::new(&mut out).args(&["a".to_string(), "b c".to_string()]);
+        let (env, scope) = prelude::load(&mut vm);
+        let checked = check(&program, &env);
+        assert_eq!(checked.errors, []);
+        let result = vm.run(&compile(&program, &checked.resolved, &scope));
+        assert_eq!(result, Ok(Value::Unit));
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "[\"a\", \"b c\", \"c\"]\n2\n"
+        );
+        assert_eq!(output("print(args());"), "[]\n");
     }
 
     #[test]

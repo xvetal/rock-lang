@@ -41,6 +41,8 @@ pub enum Op {
     // Gives `Some` of the next line of the input without its line break,
     // or `None` at the end of the input.
     ReadLine(Rc<EnumDef>),
+    // Gives the arguments of the program as an array of strings.
+    Args,
     Len,
     Bytes,
     // Replaces a string with the array of its characters.

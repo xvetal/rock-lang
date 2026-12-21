@@ -1,0 +1,9 @@
+// Greets each name given after the file, as in
+// `rock run examples/greet.rk Ann Bob`.
+let names = args();
+if names.len() == 0 {
+    print("usage: rock run examples/greet.rk <name>...");
+}
+for name in names {
+    print("hi, {name}");
+}
