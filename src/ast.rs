@@ -632,10 +632,11 @@ impl Stmt {
 pub struct Program {
     pub stmts: Vec<Stmt>,
     pub expr: Option<Expr>,
-    // Each struct name written in a type, such as `Point` in `[Point]`, with
-    // the number of its type arguments, so that the checker can report an
-    // unknown one, or one with the wrong number of them, where it is written.
-    pub type_names: Vec<(String, usize, Pos)>,
+    // Each named type written in a program, such as `Point` in `[Point]`,
+    // and each map type, so that the checker can report an unknown one, one
+    // with the wrong number of type arguments, or a map with keys that
+    // cannot be ordered, where it is written.
+    pub type_names: Vec<(Type, Pos)>,
 }
 
 impl Program {

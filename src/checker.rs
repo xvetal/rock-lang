@@ -825,7 +825,11 @@ fn declare_types(program: &Program, env: &Env) -> (Vec<TypeInfo>, Vec<CheckError
             });
         }
     }
-    for (name, count, pos) in &program.type_names {
+    for (ty, pos) in &program.type_names {
+        let Type::Named(name, args) = ty else {
+            continue;
+        };
+        let count = &args.len();
         let kind = match types.iter().find(|s| &s.name == name) {
             // The parser makes `Map` with two type arguments a map type.
             None if name == MAP => CheckErrorKind::TypeArgumentCount {
@@ -846,6 +850,15 @@ fn declare_types(program: &Program, env: &Env) -> (Vec<TypeInfo>, Vec<CheckError
     let new = env.types.len();
     for i in new..types.len() {
         types[i].kind = types[i].resolved(&types);
+    }
+    // A map keeps its keys in order. A literal without a written type is
+    // checked where it is.
+    for (ty, pos) in &program.type_names {
+        if let Type::Map(key, _) = ty
+            && !satisfies(&resolve(key, &types), Bound::Ord, &types, &mut Vec::new())
+        {
+            errors.push(CheckErrorKind::CannotOrder(resolve(key, &types)).at(*pos));
+        }
     }
     for info in &types[new..] {
         let mut seen = Vec::new();
@@ -3393,7 +3406,6 @@ impl<'a> Checker<'a> {
                 (Type::Array(element), Access::Index(_)) => *element,
                 (Type::Map(key, value), Access::Index(_)) => {
                     self.resolved.keys.insert(*step_pos);
-                    self.key(&key, *step_pos);
                     index_type = *key;
                     *value
                 }
@@ -3696,19 +3708,17 @@ impl<'a> Checker<'a> {
             let found = self.expr(v);
             value = self.join(value, found, value_pos(v));
         }
-        if let Some((first, _)) = entries.first() {
-            self.key(&key, value_pos(first));
+        // A map keeps its keys in order. A key type from `hint` is checked
+        // where it is written.
+        let known = key_hint.is_some_and(|key| key != Type::Never && !has_unknown(&key));
+        if let Some((first, _)) = entries.first()
+            && !known
+            && !matches!(key, Type::Never | Type::Error)
+            && !satisfies(&key, Bound::Ord, self.types, &mut Vec::new())
+        {
+            self.error(CheckErrorKind::CannotOrder(key.clone()), value_pos(first));
         }
         Type::Map(Box::new(key), Box::new(value))
-    }
-
-    // A map keeps its keys in order, so they must be ordered.
-    fn key(&mut self, key: &Type, pos: Pos) {
-        if !matches!(key, Type::Never | Type::Error)
-            && !satisfies(key, Bound::Ord, self.types, &mut Vec::new())
-        {
-            self.error(CheckErrorKind::CannotOrder(key.clone()), pos);
-        }
     }
 
     // The methods of `str`, arrays, maps, `char` and `int`. `receiver` is
@@ -3772,7 +3782,6 @@ impl<'a> Checker<'a> {
                     Use::Read
                 };
                 self.use_receiver(receiver, how, pos);
-                self.key(key, pos);
                 let found = Type::Named(OPTION.to_string(), vec![(**value).clone()]);
                 match method {
                     "contains" => (Method::Contains, vec![(**key).clone()], Type::Bool),
@@ -3782,7 +3791,6 @@ impl<'a> Checker<'a> {
             }
             (Type::Map(key, value), "insert") => {
                 self.use_receiver(receiver, Use::Borrow { mutable: true }, pos);
-                self.key(key, pos);
                 let old = Type::Named(OPTION.to_string(), vec![(**value).clone()]);
                 let params = vec![(**key).clone(), (**value).clone()];
                 (Method::Insert, params, old)
@@ -5368,6 +5376,37 @@ mod tests {
             "1:8: Map expects 2 type arguments, got 1"
         );
         assert_eq!(error("struct Map {}"), "1:8: Map is a built-in type");
+    }
+
+    #[test]
+    fn written_map_key_errors() {
+        assert_eq!(
+            error("let m: Map<fn(), int> = [:];"),
+            "1:8: cannot order values of type fn()"
+        );
+        assert_eq!(
+            error("fn h() {} let m: Map<fn(), int> = [h: 1];"),
+            "1:18: cannot order values of type fn()"
+        );
+        assert_eq!(
+            error("struct S { m: Map<Range, int> }"),
+            "1:15: cannot order values of type Range"
+        );
+        assert_eq!(
+            error("struct P { f: fn() } fn g(m: [Map<P, int>]) {}"),
+            "1:31: cannot order values of type P"
+        );
+        assert_eq!(
+            error("fn f<T: Eq>(m: Map<T, int>) {}"),
+            "1:16: cannot order values of type T"
+        );
+        assert_eq!(
+            error("let c = |m: Map<(int, fn()), int>| 1;"),
+            "1:13: cannot order values of type (int, fn())"
+        );
+        let ordered = "fn f<T: Ord>(m: Map<T, int>) -> int { m.len() } \
+            struct P { x: int } let m: Map<P, Map<[P], int>> = [:]; m.len() + f([\"a\": 1])";
+        assert_eq!(errors(ordered), Vec::<String>::new());
     }
 
     #[test]

@@ -5,6 +5,9 @@
 ### Added
 - The method `to_str` of `int` and `char`, which returns the string that writes the value, as in `"n = " + n.to_str()`
 
+### Fixed
+- A map type with keys that `<` cannot order, as in `let m: Map<fn(), int> = [:];` or a parameter `m: Map<T, int>` without `T: Ord`, is now an error where it is written, even if the map is never used
+
 ## [0.28.0] - 2026-12-21
 
 ### Added

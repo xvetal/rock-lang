@@ -102,7 +102,7 @@ pub struct Parser {
     // False in the condition of `if` and `while` and after `in`, where
     // `x {` starts the body, not a struct literal.
     struct_literals: bool,
-    type_names: Vec<(String, usize, Pos)>,
+    type_names: Vec<(Type, Pos)>,
     // The type parameters of the declaration being parsed.
     type_params: Vec<(String, Option<Bound>)>,
     // The type of the `impl` block being parsed, which `Self` stands for.
@@ -819,9 +819,11 @@ impl Parser {
     fn map_type(&mut self, name: String, pos: Pos) -> Result<Type, ParseError> {
         match self.named_type(name, pos)? {
             Type::Named(_, args) if args.len() == 2 => {
-                self.type_names.pop();
                 let [key, value] = args.try_into().expect("two type arguments");
-                Ok(Type::Map(Box::new(key), Box::new(value)))
+                let ty = Type::Map(Box::new(key), Box::new(value));
+                let written = self.type_names.last_mut().expect("pushed by named_type");
+                written.0 = ty.clone();
+                Ok(ty)
             }
             ty => Ok(ty),
         }
@@ -836,8 +838,9 @@ impl Parser {
         } else {
             Vec::new()
         };
-        self.type_names.push((name.clone(), args.len(), pos));
-        Ok(Type::Named(name, args))
+        let ty = Type::Named(name, args);
+        self.type_names.push((ty.clone(), pos));
+        Ok(ty)
     }
 
     // The type of a parameter or a variable, the only types that can be
@@ -2041,7 +2044,7 @@ mod tests {
         program
             .type_names
             .iter_mut()
-            .for_each(|(_, _, pos)| *pos = NO_POS);
+            .for_each(|(_, pos)| *pos = NO_POS);
         Ok(program)
     }
 
@@ -4005,7 +4008,7 @@ mod tests {
                     }),
                 ],
                 expr: None,
-                type_names: vec![("P".to_string(), 0, NO_POS)]
+                type_names: vec![(named("P"), NO_POS)]
             })
         );
     }
@@ -4067,10 +4070,7 @@ mod tests {
                     ],
                 })],
                 expr: None,
-                type_names: vec![
-                    ("Shape".to_string(), 0, NO_POS),
-                    ("Shape".to_string(), 0, NO_POS)
-                ]
+                type_names: vec![(named("Shape"), NO_POS), (named("Shape"), NO_POS)]
             })
         );
         assert_eq!(
@@ -4455,7 +4455,7 @@ mod tests {
                     methods: vec![len, add, new, inc, get],
                 })],
                 expr: None,
-                type_names: vec![("P".to_string(), 0, NO_POS), ("P".to_string(), 0, NO_POS)]
+                type_names: vec![(named("P"), NO_POS), (named("P"), NO_POS)]
             })
         );
     }
@@ -4501,7 +4501,7 @@ mod tests {
         assert_eq!(
             methods.methods[0].ty(),
             Type::Fn {
-                params: vec![self_ty],
+                params: vec![self_ty.clone()],
                 ret: Box::new(param("T")),
                 mutable: false,
             }
@@ -4511,9 +4511,9 @@ mod tests {
         assert_eq!(
             program.type_names,
             [
-                ("O".to_string(), 1, NO_POS),
-                ("P".to_string(), 2, NO_POS),
-                ("T".to_string(), 0, NO_POS)
+                (Type::Named("O".to_string(), vec![param("B")]), NO_POS),
+                (self_ty, NO_POS),
+                (named("T"), NO_POS)
             ]
         );
     }
@@ -4768,8 +4768,8 @@ mod tests {
         assert_eq!(
             program.type_names,
             [
-                ("Q".to_string(), 0, Pos { line: 2, col: 7 }),
-                ("R".to_string(), 0, Pos { line: 3, col: 11 })
+                (named("Q"), Pos { line: 2, col: 7 }),
+                (named("R"), Pos { line: 3, col: 11 })
             ]
         );
         let [Stmt::Struct(decl), Stmt::Let { value, .. }] = &program.stmts[..] else {
