@@ -2,10 +2,11 @@
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-21
+
 ### Added
-- The method `to_str` of `int` and `char`, which returns the string that writes the value, as in `"n = " + n.to_str()`
+- The method `to_str` of `int`, `char` and `bool`, which returns the string that writes the value, as in `"n = " + n.to_str()`
 - Bounds on the type parameters of structs and enums, as in `struct Index<K: Ord, V> { m: Map<K, V> }` and `enum Tree<T: Ord> { Leaf, Node(T) }`: inside the declaration the values of `K` can be compared and be map keys, and every type argument must satisfy the bounds, whether it is written, as in `Index<fn(), int>` and the type of an `impl`, which repeats them, as in `impl<K: Ord, V> Index<K, V>`, or comes from a literal or a variant, as in `Index { m: [:] }` and `Tree::Node(x)`
-- The method `to_str` of `bool`, which returns `"true"` or `"false"`
 - String interpolation: `"{k}={v}"` writes the value of each expression in braces as `print` writes it, so `print("{x}")` prints what `print(x)` does, and the expression may hold strings of its own, as in `"first {m["a"] + 1}"`; `\{` writes a brace
 
 ### Changed
