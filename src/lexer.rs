@@ -3,6 +3,7 @@ use std::{fmt, iter::Peekable, str::Chars};
 #[derive(Debug, Clone, PartialEq)]
 pub enum Token {
     Int(u64),
+    Float(f64),
     Str(String),
     // A string with `{expr}` in it.
     Interp(Vec<Piece>),
@@ -73,6 +74,7 @@ impl fmt::Display for Token {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Token::Int(n) => write!(f, "{n}"),
+            Token::Float(x) => write_float(f, *x),
             Token::Str(s) => write!(f, "{s:?}"),
             Token::Interp(pieces) => {
                 write!(f, "\"")?;
@@ -292,17 +294,23 @@ fn lex(
             '"' => self::string(chars, pos, start)?,
             '\'' => Token::Char(char_literal(chars, pos, start)?),
             '0'..='9' => {
-                let mut value = u64::from(c.to_digit(10).expect("c is an ASCII digit"));
-                while let Some(&d) = chars.peek() {
-                    let Some(digit) = d.to_digit(10) else { break };
-                    chars.next();
-                    pos.advance(d);
-                    value = value
-                        .checked_mul(10)
-                        .and_then(|v| v.checked_add(u64::from(digit)))
-                        .ok_or_else(|| format!("{start}: integer literal is too large"))?;
+                let mut text = String::from(c);
+                digits(chars, pos, &mut text);
+                // In `t.0.1` the numbers are the places of items in tuples.
+                let after_dot = tokens.last().is_some_and(|t| t.token == Token::Dot);
+                if !after_dot && fraction_follows(chars) {
+                    eat(chars, pos, '.');
+                    text.push('.');
+                    digits(chars, pos, &mut text);
+                    let value: f64 = text.parse().expect("digits around a dot are a float");
+                    if value.is_infinite() {
+                        return Err(format!("{start}: float literal is too large"));
+                    }
+                    Token::Float(value)
+                } else {
+                    let value = text.parse();
+                    Token::Int(value.map_err(|_| format!("{start}: integer literal is too large"))?)
                 }
-                Token::Int(value)
             }
             c if c.is_ascii_alphabetic() || c == '_' => {
                 let mut name = String::from(c);
@@ -352,6 +360,26 @@ fn lex(
         pos: end,
     });
     Ok(tokens)
+}
+
+fn digits(chars: &mut Peekable<Chars>, pos: &mut Pos, text: &mut String) {
+    while let Some(d) = chars.next_if(char::is_ascii_digit) {
+        pos.advance(d);
+        text.push(d);
+    }
+}
+
+// Whether a dot and a digit come next, unlike in `1..2` and `1.to_str()`.
+fn fraction_follows(chars: &Peekable<Chars>) -> bool {
+    let mut ahead = chars.clone();
+    ahead.next() == Some('.') && ahead.next().is_some_and(|c| c.is_ascii_digit())
+}
+
+// Writes a float as a literal, which always has a dot.
+pub fn write_float(f: &mut fmt::Formatter, x: f64) -> fmt::Result {
+    let text = x.to_string();
+    let dot = if text.contains('.') { "" } else { ".0" };
+    write!(f, "{text}{dot}")
 }
 
 // Skips a comment after its `/*`. Comments nest, so `/* a /* b */ c */`
@@ -1077,6 +1105,35 @@ mod tests {
             .map(|t| t.pos.to_string())
             .collect();
         assert_eq!(positions, ["1:1", "2:4", "2:5"]);
+    }
+
+    #[test]
+    fn floats() {
+        assert_eq!(
+            tokens("1.5 0.25 1..2 1.x t.0.1 99999999999999999999.0"),
+            Ok(vec![
+                Token::Float(1.5),
+                Token::Float(0.25),
+                Token::Int(1),
+                Token::DotDot,
+                Token::Int(2),
+                Token::Int(1),
+                Token::Dot,
+                ident("x"),
+                ident("t"),
+                Token::Dot,
+                Token::Int(0),
+                Token::Dot,
+                Token::Int(1),
+                Token::Float(1e20),
+                Token::Eof
+            ])
+        );
+        assert_eq!(Token::Float(3.0).to_string(), "3.0");
+        assert_eq!(
+            tokens(&format!("1 {}.0", "9".repeat(400))),
+            Err("1:3: float literal is too large".to_string())
+        );
     }
 
     #[test]

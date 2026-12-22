@@ -27,6 +27,7 @@ impl fmt::Display for RuntimeError {
 pub enum RuntimeErrorKind {
     DivisionByZero,
     IntegerOverflow,
+    FloatOverflow,
     StackOverflow,
     IndexOutOfBounds { index: i64, len: usize },
     SliceOutOfBounds { index: i64, len: usize },
@@ -49,6 +50,7 @@ impl fmt::Display for RuntimeErrorKind {
         match self {
             RuntimeErrorKind::DivisionByZero => write!(f, "division by zero"),
             RuntimeErrorKind::IntegerOverflow => write!(f, "integer overflow"),
+            RuntimeErrorKind::FloatOverflow => write!(f, "float overflow"),
             RuntimeErrorKind::StackOverflow => {
                 write!(f, "stack overflow: more than {MAX_CALL_DEPTH} nested calls")
             }
@@ -73,12 +75,18 @@ impl fmt::Display for RuntimeErrorKind {
 
 pub fn unary(op: &UnaryOp, value: Value) -> Result<Value, RuntimeErrorKind> {
     match op {
+        UnaryOp::Neg if let Value::Float(x) = value => Ok(Value::Float(-x)),
         UnaryOp::Neg => checked(value.as_int().checked_neg()),
         UnaryOp::Not => Ok(Value::Bool(!value.as_bool())),
     }
 }
 
 pub fn binary(op: &BinaryOp, l: Value, r: Value) -> Result<Value, RuntimeErrorKind> {
+    if let (Value::Float(l), Value::Float(r)) = (&l, &r)
+        && let Some(result) = float_arithmetic(op, *l, *r)
+    {
+        return result.map(Value::Float);
+    }
     match op {
         BinaryOp::Eq => Ok(Value::Bool(l == r)),
         BinaryOp::Ne => Ok(Value::Bool(l != r)),
@@ -97,6 +105,28 @@ pub fn binary(op: &BinaryOp, l: Value, r: Value) -> Result<Value, RuntimeErrorKi
         // as the quotient does not fit, but the remainder does.
         BinaryOp::Rem => Ok(Value::Int(l.as_int().wrapping_rem(divisor(r)?))),
     }
+}
+
+// The result of `op`, unless it is a comparison. One that is not a number or
+// is infinite is an error, which keeps such values out of the program.
+fn float_arithmetic(op: &BinaryOp, l: f64, r: f64) -> Option<Result<f64, RuntimeErrorKind>> {
+    let result = match op {
+        BinaryOp::Add => l + r,
+        BinaryOp::Sub => l - r,
+        BinaryOp::Mul => l * r,
+        BinaryOp::Div | BinaryOp::Rem if r == 0.0 => {
+            return Some(Err(RuntimeErrorKind::DivisionByZero));
+        }
+        BinaryOp::Div => l / r,
+        BinaryOp::Rem => l % r,
+        _ => return None,
+    };
+    let overflow = RuntimeErrorKind::FloatOverflow;
+    Some(if result.is_finite() {
+        Ok(result)
+    } else {
+        Err(overflow)
+    })
 }
 
 // The first and the last int in a range. An empty range gives a first int
@@ -196,6 +226,7 @@ fn checked(result: Option<i64>) -> Result<Value, RuntimeErrorKind> {
 // before one of a later variant.
 pub fn order(l: &Value, r: &Value) -> Ordering {
     match (l, r) {
+        (Value::Float(l), Value::Float(r)) => l.partial_cmp(r).expect("no float is NaN"),
         (Value::Str(l), Value::Str(r)) => l.cmp(r),
         (Value::Char(l), Value::Char(r)) => l.cmp(r),
         (Value::Bool(l), Value::Bool(r)) => l.cmp(r),
@@ -255,6 +286,7 @@ mod tests {
         let messages = [
             (RuntimeErrorKind::DivisionByZero, "division by zero"),
             (RuntimeErrorKind::IntegerOverflow, "integer overflow"),
+            (RuntimeErrorKind::FloatOverflow, "float overflow"),
             (
                 RuntimeErrorKind::StackOverflow,
                 "stack overflow: more than 1000 nested calls",

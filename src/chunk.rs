@@ -8,6 +8,7 @@ use crate::value::{EnumDef, StructDef};
 #[derive(Debug, Clone, PartialEq)]
 pub enum Op {
     Int(i64),
+    Float(f64),
     Bool(bool),
     Str(Rc<str>),
     Char(char),

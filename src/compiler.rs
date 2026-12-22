@@ -373,6 +373,9 @@ impl<'a> Compiler<'a> {
             ExprKind::Bool(b) => {
                 self.chunk.emit(Op::Bool(*b), pos);
             }
+            ExprKind::Float(x) => {
+                self.chunk.emit(Op::Float(*x), pos);
+            }
             ExprKind::Char(c) => {
                 self.chunk.emit(Op::Char(*c), pos);
             }
@@ -2029,6 +2032,14 @@ mod tests {
             ]
         );
         assert_eq!(code(r#""a\{1}""#), [Op::Str("a{1}".into())]);
+    }
+
+    #[test]
+    fn floats() {
+        assert_eq!(
+            code("1.5 + 2.0"),
+            [Op::Float(1.5), Op::Float(2.0), Op::Binary(Add)]
+        );
     }
 
     #[test]

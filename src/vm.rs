@@ -90,6 +90,7 @@ impl<W: Write> Vm<W> {
             frame.ip += 1;
             match op {
                 Op::Int(n) => self.stack.push(Value::Int(n)),
+                Op::Float(x) => self.stack.push(Value::Float(x)),
                 Op::Bool(b) => self.stack.push(Value::Bool(b)),
                 Op::Str(s) => self.stack.push(Value::Str(s)),
                 Op::Char(c) => self.stack.push(Value::Char(c)),
@@ -2758,6 +2759,32 @@ mod tests {
              [65, 1078]\n\
              [Some('A'), None, None, Some('Ж')]\n"
         );
+    }
+
+    #[test]
+    fn floats() {
+        let input = r#"print([7.0 / 2.0, 3.0, 0.1 + 0.2, 1.0 - 3.0, 2.0 * 1.5, -5.5 % 2.0]);
+            print([100000000000000000000.0, 0.0000001]);
+            let t = ((1, 2.5), 3); print(t.0.1);
+            let mut a = [2.5, -1.0, 0.5]; a.sort(); print(a);
+            let mut m = [0.0: "a", 0.5: "b"]; m[-0.0] = "z"; print(m);
+            let mut x = 9.0; x *= 2.0; x /= 4.0; print("{x} {-0.0 == 0.0} {1.5 < 2.5}");"#;
+        assert_eq!(
+            output(input),
+            "[3.5, 3.0, 0.30000000000000004, -2.0, 3.0, -1.5]\n\
+             [100000000000000000000.0, 0.0000001]\n\
+             2.5\n[-1.0, 0.5, 2.5]\n[0.0: \"z\", 0.5: \"b\"]\n4.5 true true\n"
+        );
+    }
+
+    #[test]
+    fn float_errors() {
+        assert_eq!(error("1.0 / 0.0"), "1:5: division by zero");
+        assert_eq!(error("0.0 % -0.0"), "1:5: division by zero");
+        let grow = "let mut x = 10.0; while true { x *= x; }";
+        assert_eq!(error(grow), "1:34: float overflow");
+        let shrink = "let mut x = -10.0; while true { x = x * 10.0; }";
+        assert_eq!(error(shrink), "1:39: float overflow");
     }
 
     #[test]

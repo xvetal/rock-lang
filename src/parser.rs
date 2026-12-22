@@ -24,6 +24,7 @@ pub enum ParseErrorKind {
     Expected { what: &'static str, found: Token },
     Unexpected(Token),
     IntegerTooLarge,
+    FloatPattern,
     EmptyRange,
     DuplicateTypeParam(String),
     UnknownBound(String),
@@ -57,6 +58,7 @@ impl fmt::Display for ParseErrorKind {
             }
             ParseErrorKind::Unexpected(token) => write!(f, "unexpected '{token}'"),
             ParseErrorKind::IntegerTooLarge => write!(f, "integer literal is too large"),
+            ParseErrorKind::FloatPattern => write!(f, "a float cannot be a pattern"),
             ParseErrorKind::EmptyRange => write!(f, "range pattern matches no value"),
             ParseErrorKind::DuplicateTypeParam(name) => {
                 write!(f, "type parameter {name} is declared twice")
@@ -775,6 +777,7 @@ impl Parser {
         match self.advance() {
             Token::Ident(name) => match name.as_str() {
                 "int" => Ok(Type::Int),
+                "float" => Ok(Type::Float),
                 "bool" => Ok(Type::Bool),
                 "str" => Ok(Type::Str),
                 "char" => Ok(Type::Char),
@@ -1211,6 +1214,7 @@ impl Parser {
                     i64::try_from(n).map_err(|_| ParseErrorKind::IntegerTooLarge.at(pos))?;
                 Ok(ExprKind::Int(value).at(pos))
             }
+            Token::Float(x) => Ok(ExprKind::Float(x).at(pos)),
             Token::Str(s) => Ok(ExprKind::Str(s).at(pos)),
             Token::Interp(pieces) => {
                 let parts = pieces.into_iter().map(|piece| match piece {
@@ -1498,7 +1502,9 @@ impl Parser {
     // A pattern with `|` only inside the fields of a variant.
     fn alternative(&mut self) -> Result<Pattern, ParseError> {
         let pos = self.peek_pos();
-        if let Token::Int(_) | Token::Minus | Token::DotDot | Token::DotDotEq = self.peek() {
+        if let Token::Int(_) | Token::Float(_) | Token::Minus | Token::DotDot | Token::DotDotEq =
+            self.peek()
+        {
             let kind = self.int_pattern()?;
             return Ok(Pattern { kind, pos });
         }
@@ -1669,7 +1675,7 @@ impl Parser {
         };
         self.advance();
         let end = match self.peek() {
-            Token::Int(_) | Token::Minus => Some(self.pattern_int()?),
+            Token::Int(_) | Token::Float(_) | Token::Minus => Some(self.pattern_int()?),
             _ if start.is_some() && !inclusive => None,
             _ => {
                 let end_pos = self.peek_pos();
@@ -1704,6 +1710,7 @@ impl Parser {
                 .checked_sub_unsigned(n)
                 .ok_or(ParseErrorKind::IntegerTooLarge.at(pos)),
             Token::Int(n) => i64::try_from(n).map_err(|_| ParseErrorKind::IntegerTooLarge.at(pos)),
+            Token::Float(_) => Err(ParseErrorKind::FloatPattern.at(pos)),
             other => Err(ParseErrorKind::Expected {
                 what: "integer after '-'",
                 found: other,
@@ -2084,6 +2091,7 @@ mod tests {
             | ExprKind::Bool(_)
             | ExprKind::Str(_)
             | ExprKind::Char(_)
+            | ExprKind::Float(_)
             | ExprKind::Var(_)
             | ExprKind::Return(None)
             | ExprKind::Break
@@ -5361,6 +5369,25 @@ mod tests {
             panic!("expected a block");
         };
         assert_eq!(block.expr.map(|e| e.pos), Some(Pos { line: 2, col: 4 }));
+    }
+
+    #[test]
+    fn floats() {
+        let float = |x| ExprKind::Float(x).at(NO_POS);
+        assert_eq!(parse("-1.5 + x"), Ok(bin(Add, neg(float(1.5)), var("x"))));
+        assert_eq!(parse_type("float"), Ok(Type::Float));
+    }
+
+    #[test]
+    fn float_patterns() {
+        for (input, col) in [
+            ("match x { 1.5 => 1 }", 11),
+            ("match x { -1.5 => 1 }", 12),
+            ("match x { 1..2.5 => 1 }", 14),
+        ] {
+            let error = format!("1:{col}: a float cannot be a pattern");
+            assert_eq!(errors(input)[0], error, "{input}");
+        }
     }
 
     #[test]

@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+- The type `float` of 64-bit numbers with literals such as `1.5`, `+ - * / %`, unary minus, compound assignment and comparisons; floats and ints do not mix in arithmetic, and floats are printed with a dot, as in `3.0`; division by zero and a result that is too large stop the program with an error, so a float is never NaN or infinite and can be sorted, be a map key and stand for `T: Ord`
+
+### Changed
+- `float` is now a built-in type, so a struct or an enum can no longer have this name
+
+### Fixed
+- A compound assignment to an undefined variable, as in `y += "a"`, no longer also reports the type of the value
+
 ## [0.30.0] - 2026-12-22
 
 ### Added

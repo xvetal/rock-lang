@@ -3,10 +3,13 @@ use std::rc::Rc;
 
 use crate::ast::written;
 use crate::chunk::Function;
+use crate::lexer::write_float;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Int(i64),
+    // Never NaN or infinite, so that floats have an order.
+    Float(f64),
     Bool(bool),
     Str(Rc<str>),
     Char(char),
@@ -86,6 +89,7 @@ impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Value::Int(n) => write!(f, "{n}"),
+            Value::Float(x) => write_float(f, *x),
             Value::Bool(b) => write!(f, "{b}"),
             Value::Str(s) => write!(f, "{s}"),
             Value::Char(c) => write!(f, "{c}"),

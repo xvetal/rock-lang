@@ -851,7 +851,7 @@ fn declare_types(program: &Program, env: &Env) -> (Vec<TypeInfo>, Vec<CheckError
             _ => continue,
         };
         let name = name.clone();
-        if ["int", "bool", "str", "char", "Range", MAP].contains(&name.as_str()) {
+        if ["int", "float", "bool", "str", "char", "Range", MAP].contains(&name.as_str()) {
             errors.push(CheckErrorKind::BuiltinType(name).at(pos));
         } else if types.iter().any(|s| s.name == name) {
             errors.push(CheckErrorKind::DuplicateType(name).at(pos));
@@ -2353,6 +2353,7 @@ impl<'a> Checker<'a> {
         let hint = self.hint.take();
         match &expr.kind {
             ExprKind::Int(_) => Type::Int,
+            ExprKind::Float(_) => Type::Float,
             ExprKind::Bool(_) => Type::Bool,
             ExprKind::Str(_) => Type::Str,
             ExprKind::Char(_) => Type::Char,
@@ -2413,11 +2414,12 @@ impl<'a> Checker<'a> {
                 self.finish_call(ty, Vec::new(), args, pos)
             }
             ExprKind::Unary { op, operand } => {
+                let found = self.expr(operand);
                 let ty = match op {
+                    UnaryOp::Neg if found == Type::Float => Type::Float,
                     UnaryOp::Neg => Type::Int,
                     UnaryOp::Not => Type::Bool,
                 };
-                let found = self.expr(operand);
                 self.expect(&ty, &found, value_pos(operand));
                 ty
             }
@@ -3419,15 +3421,17 @@ impl<'a> Checker<'a> {
             }
             return Type::Bool;
         }
-        let strings = *op == BinaryOp::Add && (left_ty == Type::Str || right_ty == Type::Str);
-        let operand = if strings { Type::Str } else { Type::Int };
+        let either = |ty| left_ty == ty || right_ty == ty;
+        let operand = if *op == BinaryOp::Add && either(Type::Str) {
+            Type::Str
+        } else if either(Type::Float) {
+            Type::Float
+        } else {
+            Type::Int
+        };
         self.expect(&operand, &left_ty, left_pos);
         self.expect(&operand, &right_ty, value_pos(right));
-        match op {
-            BinaryOp::Add => operand,
-            BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => Type::Int,
-            _ => Type::Bool,
-        }
+        operand
     }
 
     // Unlike in `binary`, only the place decides whether the operands are
@@ -3435,6 +3439,7 @@ impl<'a> Checker<'a> {
     fn compound(&mut self, op: &BinaryOp, ty: Type, pos: Pos, value: &Expr) {
         let operand = match (op, ty) {
             (BinaryOp::Add, Type::Str) => Type::Str,
+            (_, ty @ (Type::Float | Type::Error)) => ty,
             (_, ty) => {
                 self.expect(&Type::Int, &ty, pos);
                 Type::Int
@@ -5852,6 +5857,41 @@ fn g() -> Option<bool> {{ let x: str = \"1\".to_int()?; Option::None }}"
             "1:18: expected int, found str"
         );
         assert_eq!(error("for x in y { x; }"), "1:10: undefined variable: y");
+    }
+
+    #[test]
+    fn floats() {
+        let ok = "fn half(x: float) -> float { let mut y = -x; y /= 2.0; y % 1.0 }
+            fn max<T: Ord>(a: T, b: T) -> T { if a < b { b } else { a } }
+            let m: Map<float, int> = [0.5: 1];
+            half(max(1.5, 2.0)) == 1.0 && m.contains(0.5)";
+        assert_eq!(warnings(ok), Vec::<String>::new());
+        for (input, message) in [
+            ("1 + 2.5", "1:1: expected float, found int"),
+            ("2.5 * 1", "1:7: expected float, found int"),
+            ("1 + 2 - 2.5", "1:3: expected float, found int"),
+            ("\"a\" + 1.5", "1:7: expected str, found float"),
+            ("1 < 2.5", "1:5: expected int, found float"),
+            ("[1][1.0]", "1:5: expected int, found float"),
+            ("0..2.5", "1:4: expected int, found float"),
+            (
+                "let mut x = 1; x += 1.5; x",
+                "1:21: expected int, found float",
+            ),
+            (
+                "let mut x = 1.5; x -= 1; x",
+                "1:23: expected float, found int",
+            ),
+            ("struct float {}", "1:8: float is a built-in type"),
+        ] {
+            assert_eq!(error(input), message, "{input}");
+        }
+    }
+
+    #[test]
+    fn compound_assignment_to_an_error() {
+        assert_eq!(error("y += \"a\";"), "1:1: undefined variable: y");
+        assert_eq!(error("y -= 1.5;"), "1:1: undefined variable: y");
     }
 
     #[test]
