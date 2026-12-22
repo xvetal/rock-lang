@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.30.0] - 2026-12-22
+
 ### Added
 - The built-in function `args`, which returns the arguments after the file in `rock run file.rk a b` as `[str]`, here `["a", "b"]`, and `[]` in the REPL
 - The built-in function `read_line`, which returns `Option::Some` of the next line of the input without its line break, or `Option::None` at the end of the input, as in `while let Option::Some(line) = read_line() { ... }`; input that is not UTF-8 stops the program with an error
