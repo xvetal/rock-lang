@@ -28,6 +28,7 @@ pub enum RuntimeErrorKind {
     DivisionByZero,
     IntegerOverflow,
     FloatOverflow,
+    NegativeSqrt,
     StackOverflow,
     IndexOutOfBounds { index: i64, len: usize },
     SliceOutOfBounds { index: i64, len: usize },
@@ -51,6 +52,7 @@ impl fmt::Display for RuntimeErrorKind {
             RuntimeErrorKind::DivisionByZero => write!(f, "division by zero"),
             RuntimeErrorKind::IntegerOverflow => write!(f, "integer overflow"),
             RuntimeErrorKind::FloatOverflow => write!(f, "float overflow"),
+            RuntimeErrorKind::NegativeSqrt => write!(f, "square root of a negative number"),
             RuntimeErrorKind::StackOverflow => {
                 write!(f, "stack overflow: more than {MAX_CALL_DEPTH} nested calls")
             }
@@ -135,6 +137,20 @@ pub fn truncate(x: f64) -> Result<Value, RuntimeErrorKind> {
     let least = i64::MIN as f64;
     let whole = x.trunc();
     checked((least..-least).contains(&whole).then_some(whole as i64))
+}
+
+pub fn sqrt(x: f64) -> Result<f64, RuntimeErrorKind> {
+    if x < 0.0 {
+        return Err(RuntimeErrorKind::NegativeSqrt);
+    }
+    Ok(x.sqrt())
+}
+
+pub fn abs(value: Value) -> Result<Value, RuntimeErrorKind> {
+    match value {
+        Value::Float(x) => Ok(Value::Float(x.abs())),
+        value => checked(value.as_int().checked_abs()),
+    }
 }
 
 // The float that `s` writes as a literal does, though the fraction may be
@@ -307,6 +323,10 @@ mod tests {
             (RuntimeErrorKind::DivisionByZero, "division by zero"),
             (RuntimeErrorKind::IntegerOverflow, "integer overflow"),
             (RuntimeErrorKind::FloatOverflow, "float overflow"),
+            (
+                RuntimeErrorKind::NegativeSqrt,
+                "square root of a negative number",
+            ),
             (
                 RuntimeErrorKind::StackOverflow,
                 "stack overflow: more than 1000 nested calls",

@@ -4,8 +4,8 @@ use std::rc::Rc;
 
 use crate::chunk::{Bytecode, Function, Op, Step, indexes};
 use crate::runtime::{
-    MAX_CALL_DEPTH, RuntimeError, RuntimeErrorKind, binary, bounds, find, insert, map, order,
-    parse_float, range_len, slice, slice_by, truncate, unary,
+    MAX_CALL_DEPTH, RuntimeError, RuntimeErrorKind, abs, binary, bounds, find, insert, map, order,
+    parse_float, range_len, slice, slice_by, sqrt, truncate, unary,
 };
 use crate::value::{Closure, Enum, EnumDef, Key, Place, Struct, Value, inner};
 
@@ -309,6 +309,22 @@ impl<W: Write> Vm<W> {
                         panic!("the checker only lets Truncate take a float");
                     };
                     self.stack.push(truncate(x).map_err(at)?);
+                }
+                Op::Floor | Op::Ceil | Op::Round | Op::Sqrt => {
+                    let Value::Float(x) = self.pop() else {
+                        panic!("the checker only lets {op:?} take a float");
+                    };
+                    let result = match op {
+                        Op::Floor => x.floor(),
+                        Op::Ceil => x.ceil(),
+                        Op::Round => x.round(),
+                        _ => sqrt(x).map_err(at)?,
+                    };
+                    self.stack.push(Value::Float(result));
+                }
+                Op::Abs => {
+                    let value = self.pop();
+                    self.stack.push(abs(value).map_err(at)?);
                 }
                 Op::ParseFloat(option) => {
                     let Value::Str(s) = self.pop() else {
@@ -2823,6 +2839,30 @@ mod tests {
             let message = error(&format!("{x}.to_int()"));
             assert!(message.ends_with(": integer overflow"), "{x}: {message}");
         }
+    }
+
+    #[test]
+    fn float_math() {
+        let input = r#"for x in [2.5, -2.5, 2.4, 3.0] {
+                print([x.floor(), x.ceil(), x.round(), x.abs()]);
+            }
+            print([2.0.sqrt(), 9.0.sqrt(), 0.0.sqrt(), (-0.0).sqrt()]);
+            print([(-7).abs(), 7.abs(), 0.abs(), 9223372036854775807.abs()]);
+            print([-2.5.floor(), (-0.0).abs()]);"#;
+        assert_eq!(
+            output(input),
+            "[2.0, 3.0, 3.0, 2.5]\n[-3.0, -2.0, -3.0, 2.5]\n[2.0, 3.0, 2.0, 2.4]\n\
+             [3.0, 3.0, 3.0, 3.0]\n[1.4142135623730951, 3.0, 0.0, -0.0]\n\
+             [7, 7, 0, 9223372036854775807]\n[-2.0, 0.0]\n"
+        );
+        assert_eq!(
+            error("(-1.0).sqrt()"),
+            "1:8: square root of a negative number"
+        );
+        assert_eq!(
+            error("(-9223372036854775808).abs()"),
+            "1:24: integer overflow"
+        );
     }
 
     #[test]

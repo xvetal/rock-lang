@@ -709,6 +709,11 @@ pub enum Method {
     ParseInt,
     ToFloat,
     Truncate,
+    Floor,
+    Ceil,
+    Round,
+    Sqrt,
+    Abs,
     ParseFloat,
     Trim,
     Split,
@@ -3962,6 +3967,20 @@ impl<'a> Checker<'a> {
                 self.use_receiver(receiver, Use::Read, pos);
                 (Method::Truncate, vec![], Type::Int)
             }
+            (Type::Float, "floor" | "ceil" | "round" | "sqrt") => {
+                self.use_receiver(receiver, Use::Read, pos);
+                let method = match method {
+                    "floor" => Method::Floor,
+                    "ceil" => Method::Ceil,
+                    "round" => Method::Round,
+                    _ => Method::Sqrt,
+                };
+                (method, vec![], Type::Float)
+            }
+            (Type::Int | Type::Float, "abs") => {
+                self.use_receiver(receiver, Use::Read, pos);
+                (Method::Abs, vec![], ty.clone())
+            }
             (Type::Int, "to_char") => {
                 self.use_receiver(receiver, Use::Read, pos);
                 let ret = Type::Named(OPTION.to_string(), vec![Type::Char]);
@@ -5917,6 +5936,25 @@ fn g() -> Option<bool> {{ let x: str = \"1\".to_int()?; Option::None }}"
             (
                 "let x: float = \"1\".to_float();",
                 "1:20: expected float, found Option<float>",
+            ),
+        ] {
+            assert_eq!(error(input), message, "{input}");
+        }
+    }
+
+    #[test]
+    fn float_math() {
+        let ok = "let x = 2.5; let y: float = x.floor() + x.ceil() + x.round();
+            let z: float = x.sqrt() + x.abs(); let n: int = 1.abs(); (y, z, n)";
+        assert_eq!(warnings(ok), Vec::<String>::new());
+        for (input, message) in [
+            ("1.floor();", "1:3: no method floor on int"),
+            ("4.sqrt();", "1:3: no method sqrt on int"),
+            ("\"a\".abs();", "1:5: no method abs on str"),
+            ("1.5.round(1);", "1:5: round expects 0 arguments, got 1"),
+            (
+                "let n: int = 1.5.floor();",
+                "1:18: expected int, found float",
             ),
         ] {
             assert_eq!(error(input), message, "{input}");

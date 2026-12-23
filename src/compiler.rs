@@ -1232,6 +1232,11 @@ impl<'a> Compiler<'a> {
                     Method::ParseInt => Op::ParseInt(self.option()),
                     Method::ToFloat => Op::ToFloat,
                     Method::Truncate => Op::Truncate,
+                    Method::Floor => Op::Floor,
+                    Method::Ceil => Op::Ceil,
+                    Method::Round => Op::Round,
+                    Method::Sqrt => Op::Sqrt,
+                    Method::Abs => Op::Abs,
                     Method::ParseFloat => Op::ParseFloat(self.option()),
                     Method::Trim => Op::Trim,
                     Method::Keys => Op::Keys,
@@ -2050,6 +2055,21 @@ mod tests {
         assert_eq!(
             code("1.to_float().to_int()"),
             [Op::Int(1), Op::ToFloat, Op::Truncate]
+        );
+    }
+
+    #[test]
+    fn float_math() {
+        assert_eq!(
+            code("1.5.floor().ceil().round().sqrt().abs()"),
+            [
+                Op::Float(1.5),
+                Op::Floor,
+                Op::Ceil,
+                Op::Round,
+                Op::Sqrt,
+                Op::Abs
+            ]
         );
     }
 

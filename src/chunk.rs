@@ -68,6 +68,15 @@ pub enum Op {
     ToFloat,
     // Replaces a float with the int left without its fraction.
     Truncate,
+    // Replace a float with the nearest whole one that is not greater, not less,
+    // or on either side, where a half goes away from zero.
+    Floor,
+    Ceil,
+    Round,
+    // Replaces a float with its square root.
+    Sqrt,
+    // Replaces an int or a float with it without its sign.
+    Abs,
     // Replaces a string with `Some` of the float it writes, or `None`, as
     // `ToChar` does.
     ParseFloat(Rc<EnumDef>),
