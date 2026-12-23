@@ -8,6 +8,7 @@
 - Traits: `trait Shape { fn area(&self) -> int; }`, implemented for structs and enums with `impl Shape for Rect { ... }`, let a function with a bound `T: Shape` call `x.area()` on a value of `T`
 - Several bounds on a type parameter, as in `T: Shape + Ord`
 - Traits can be implemented for the built-in types `int`, `float`, `bool`, `char`, `str` and `Range`, arrays and maps, as in `impl Show for int` and `impl<T: Show> Show for [T]`, so that `5.show()` works
+- A method of a trait can have a body, as in `trait Shape { fn area(&self) -> int; fn empty(&self) -> bool { self.area() == 0 } }`, which the types that leave the method out of their `impl` take
 
 ### Changed
 - `trait` is now a keyword, so it can no longer be a name

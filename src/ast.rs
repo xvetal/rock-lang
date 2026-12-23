@@ -622,6 +622,9 @@ pub struct Signature {
     pub name: String,
     pub pos: Pos,
     pub ty: Type,
+    // The body in the trait, as a function whose `self` is of any type that
+    // implements it. An `impl` can leave such a method out.
+    pub default: Option<FnDecl>,
 }
 
 // The name of a function in `impl Point`, such as `Point::len`, which it is
@@ -719,5 +722,19 @@ impl Program {
             }
         }
         functions
+    }
+
+    // The methods with a body in a trait, as `Shape::describe`.
+    pub fn defaults(&self) -> Vec<(String, &FnDecl)> {
+        let mut defaults = Vec::new();
+        for stmt in &self.stmts {
+            if let Stmt::Trait(decl) = stmt {
+                defaults.extend(decl.methods.iter().filter_map(|method| {
+                    let default = method.default.as_ref()?;
+                    Some((qualified_name(&decl.name, &method.name), default))
+                }));
+            }
+        }
+        defaults
     }
 }

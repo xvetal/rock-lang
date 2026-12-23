@@ -1,6 +1,7 @@
 trait Shape {
     fn area(&self) -> int;
     fn grow(&mut self, k: int);
+    fn describe(&self) -> str { "area " + self.area().to_str() }
 }
 
 struct Rect { w: int, h: int }
@@ -42,4 +43,5 @@ let mut rects = [Rect { w: 1, h: 2 }, Rect { w: 3, h: 4 }];
 print(total(rects));
 rects[0].grow(5);
 print(largest(rects));
+print(rects[1].describe());
 print(total([Figure::Square(3), Figure::Empty]));

@@ -31,6 +31,7 @@ pub enum ParseErrorKind {
     TryOutsideFn,
     SelfOutsideMethod,
     SelfTypeOutsideImpl,
+    SelfInTrait,
     // `impl int` without a trait.
     BuiltinImpl(String),
     // A type that no trait can be implemented for, such as a tuple.
@@ -70,6 +71,7 @@ impl fmt::Display for ParseErrorKind {
             ParseErrorKind::TryOutsideFn => write!(f, "'?' outside of a function"),
             ParseErrorKind::SelfOutsideMethod => write!(f, "'self' outside of a method"),
             ParseErrorKind::SelfTypeOutsideImpl => write!(f, "'Self' outside of an impl block"),
+            ParseErrorKind::SelfInTrait => write!(f, "'Self' in a trait can only be a type"),
             ParseErrorKind::BuiltinImpl(name) => write!(
                 f,
                 "{name} is a built-in type, only a trait can be implemented for it"
@@ -535,16 +537,7 @@ impl Parser {
         let receiver = receiver.filter(|_| self.takes_self());
         let (params, ret) = self.signature(receiver)?;
         self.expect(Token::LBrace, "'{'")?;
-        self.in_fn = true;
-        self.in_method = receiver.is_some();
-        let outer = self.names.len();
-        self.names.push(Name::Body);
-        (self.names).extend(params.iter().map(|p| Name::Var(p.name.clone())));
-        let body = self.block();
-        self.names.truncate(outer);
-        self.in_fn = false;
-        self.in_method = false;
-        let body = body?;
+        let body = self.fn_body(&params, receiver.is_some())?;
         Ok(FnDecl {
             name,
             pos,
@@ -552,6 +545,19 @@ impl Parser {
             ret,
             body,
         })
+    }
+
+    fn fn_body(&mut self, params: &[Param], is_method: bool) -> Result<Block, ParseError> {
+        self.in_fn = true;
+        self.in_method = is_method;
+        let outer = self.names.len();
+        self.names.push(Name::Body);
+        (self.names).extend(params.iter().map(|p| Name::Var(p.name.clone())));
+        let body = self.block();
+        self.names.truncate(outer);
+        self.in_fn = false;
+        self.in_method = false;
+        body
     }
 
     // The parameters after `(`, the first one `self` if there is a
@@ -674,7 +680,7 @@ impl Parser {
         }))
     }
 
-    // `fn area(&self) -> int;`
+    // `fn area(&self) -> int;`, or with a body instead of `;`.
     fn trait_method(&mut self, receiver: &Type) -> Result<Signature, ParseError> {
         self.advance();
         let pos = self.peek_pos();
@@ -689,13 +695,31 @@ impl Parser {
             .at(self.peek_pos()));
         }
         let (params, ret) = self.signature(Some(receiver))?;
-        self.expect(Token::Semicolon, "';'")?;
         let ty = Type::Fn {
-            params: params.into_iter().map(|p| p.ty).collect(),
-            ret: Box::new(ret),
+            params: params.iter().map(|p| p.ty.clone()).collect(),
+            ret: Box::new(ret.clone()),
             mutable: false,
         };
-        Ok(Signature { name, pos, ty })
+        let default = if self.peek() == &Token::LBrace {
+            self.advance();
+            let body = self.fn_body(&params, true)?;
+            Some(FnDecl {
+                name: name.clone(),
+                pos,
+                params,
+                ret,
+                body,
+            })
+        } else {
+            self.expect(Token::Semicolon, "';' or '{'")?;
+            None
+        };
+        Ok(Signature {
+            name,
+            pos,
+            ty,
+            default,
+        })
     }
 
     // The functions in the braces of `impl` or `trait`. A broken one, or
@@ -2048,7 +2072,8 @@ impl Parser {
     // The name of the type that `Self` stands for, as in `Self::new()`.
     fn self_name(&self, pos: Pos) -> Result<String, ParseError> {
         let ty = self.self_type(pos)?;
-        let name = ty.impl_name().expect("a trait has no expressions");
+        // In a trait it is a type parameter.
+        let name = ty.impl_name().ok_or(ParseErrorKind::SelfInTrait.at(pos))?;
         Ok(name.to_string())
     }
 
@@ -2507,7 +2532,10 @@ mod tests {
             }
             Stmt::Trait(decl) => {
                 decl.pos = NO_POS;
-                decl.methods.iter_mut().for_each(|m| m.pos = NO_POS);
+                for method in &mut decl.methods {
+                    method.pos = NO_POS;
+                    method.default.iter_mut().for_each(strip_fn);
+                }
             }
             Stmt::Struct(decl) => {
                 decl.pos = NO_POS;
@@ -6481,6 +6509,22 @@ mod tests {
     }
 
     #[test]
+    fn default_methods() {
+        let program =
+            parse_program("trait A { fn a(self); fn b(&self, n: int) -> int { n } }").unwrap();
+        let [Stmt::Trait(decl)] = &program.stmts[..] else {
+            panic!("expected a trait");
+        };
+        assert_eq!(decl.methods[0].default, None);
+        let default = decl.methods[1].default.as_ref().unwrap();
+        assert_eq!(default.ty(), decl.methods[1].ty);
+        assert!(default.is_method());
+        let names: Vec<_> = program.defaults().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["A::b"]);
+        assert!(program.functions().is_empty());
+    }
+
+    #[test]
     fn impl_for_builtin_types() {
         for (ty, name) in [
             ("int", "int"),
@@ -6513,13 +6557,21 @@ mod tests {
                 vec![
                     "1:16: expected 'self', found ')'",
                     "1:24: expected 'self', found 'x'",
-                    "1:44: expected ';', found '{'",
-                    "1:61: expected ';', found '}'",
+                    "1:61: expected ';' or '{', found '}'",
                 ],
             ),
             (
                 "trait A { let x = 1; }",
                 vec!["1:11: expected 'fn' or '}', found 'let'"],
+            ),
+            (
+                "trait A { fn a(self) { Self::a(self); 1 + } fn b(self) { let Self::B = 1; } } self;",
+                vec![
+                    "1:24: 'Self' in a trait can only be a type",
+                    "1:43: expected expression, found '}'",
+                    "1:62: 'Self' in a trait can only be a type",
+                    "1:79: 'self' outside of a method",
+                ],
             ),
             (
                 "impl A for {}",

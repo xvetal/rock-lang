@@ -555,7 +555,15 @@ enum TypeKind {
     Enum(Vec<VariantInfo>),
     // The methods of a trait, which is kept among the types as it shares
     // their names, though no value has it as its type.
-    Trait(Vec<(String, Type)>),
+    Trait(Vec<TraitMethod>),
+}
+
+#[derive(Debug, Clone)]
+struct TraitMethod {
+    name: String,
+    ty: Type,
+    // Whether the trait has a body for the types that leave the method out.
+    default: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -625,7 +633,10 @@ impl TypeInfo {
             TypeKind::Trait(methods) => TypeKind::Trait(
                 methods
                     .iter()
-                    .map(|(name, ty)| (name.clone(), resolve(ty, types)))
+                    .map(|method| TraitMethod {
+                        ty: resolve(&method.ty, types),
+                        ..method.clone()
+                    })
                     .collect(),
             ),
         }
@@ -725,6 +736,10 @@ pub struct Resolved {
     // The place of the field in its struct.
     pub fields: HashMap<Pos, usize>,
     pub methods: HashMap<Pos, Method>,
+    // The names of the methods that types take from traits, as
+    // `Dot::describe`, with those of the functions in the traits, as
+    // `Shape::describe`.
+    pub inherited: Vec<(String, String)>,
     // The variables that each closure captures, in the order of its first
     // locals.
     pub closures: HashMap<Pos, Vec<String>>,
@@ -771,11 +786,18 @@ pub enum Iteration {
 pub enum Method {
     // The function that the method compiles to, and whether it takes
     // `&mut self`.
-    User { name: String, borrow: bool },
+    User {
+        name: String,
+        borrow: bool,
+    },
     // A method of a trait on a value of a type parameter, whose type, known
     // only when the program runs, gives the function. `borrow` tells
     // whether it takes `&mut self` or `&self`, if it does not take `self`.
-    Trait { name: String, borrow: Option<bool> },
+    Trait {
+        of: String,
+        name: String,
+        borrow: Option<bool>,
+    },
     Len,
     Push,
     Pop,
@@ -835,9 +857,16 @@ pub fn check(program: &Program, env: &Env) -> Checked {
             .filter(|(_, decl)| decl.is_method())
             .map(|(name, _)| name.clone()),
     );
+    let inherited = inherited(program, &types);
+    let own = functions.len();
+    for (_, name, _, ty) in &inherited {
+        functions.push((name.clone(), ty.clone()));
+        methods.push(name.clone());
+    }
 
     let mut checker = Checker::new(&functions, &methods, &types, env.locals.clone(), Type::Unit);
-    // The methods of a second `impl` of a trait are not reported as well.
+    // The methods of a second `impl` of a trait are not reported as well, nor
+    // are those that it takes from the trait, which have its place.
     let repeated: Vec<Pos> = (program.stmts.iter())
         .filter_map(|stmt| match stmt {
             Stmt::Impl(decl) => Some(decl),
@@ -848,7 +877,7 @@ pub fn check(program: &Program, env: &Env) -> Checked {
                 e.pos == decl.pos && matches!(e.kind, CheckErrorKind::AlreadyImplemented { .. })
             })
         })
-        .flat_map(|decl| decl.methods.iter().map(|method| method.pos))
+        .flat_map(|decl| decl.methods.iter().map(|m| m.pos).chain([decl.pos]))
         .collect();
     checker.errors.extend(type_errors);
     for (i, (name, decl)) in decls.iter().enumerate() {
@@ -861,6 +890,16 @@ pub fn check(program: &Program, env: &Env) -> Checked {
         if (twice || earlier) && !repeated.contains(&decl.pos) {
             checker.error(CheckErrorKind::DuplicateFunction(name.clone()), decl.pos);
         }
+        checker.function(decl);
+    }
+    for (i, (pos, name, of, _)) in inherited.iter().enumerate() {
+        let taken = functions[..own + i].iter().any(|(other, _)| other == name);
+        if taken && !repeated.contains(pos) {
+            checker.error(CheckErrorKind::DuplicateFunction(name.clone()), *pos);
+        }
+        (checker.resolved.inherited).push((name.clone(), of.clone()));
+    }
+    for (_, decl) in program.defaults() {
         checker.function(decl);
     }
     checker.stmts(&program.stmts, program.expr.as_ref(), 0, None);
@@ -960,7 +999,11 @@ fn declare_types(program: &Program, env: &Env) -> (Vec<TypeInfo>, Vec<CheckError
                     }
                 }
                 let methods = (decl.methods.iter())
-                    .map(|method| (method.name.clone(), method.ty.clone()))
+                    .map(|method| TraitMethod {
+                        name: method.name.clone(),
+                        ty: method.ty.clone(),
+                        default: method.default.is_some(),
+                    })
                     .collect();
                 (&decl.name, decl.pos, &no_params, TypeKind::Trait(methods))
             }
@@ -1107,7 +1150,7 @@ fn is_builtin_trait(name: &str) -> bool {
     name == "Eq" || name == "Ord"
 }
 
-fn trait_methods<'a>(name: &str, types: &'a [TypeInfo]) -> Option<&'a [(String, Type)]> {
+fn trait_methods<'a>(name: &str, types: &'a [TypeInfo]) -> Option<&'a [TraitMethod]> {
     let info = types.iter().find(|info| info.name == name)?;
     match &info.kind {
         TypeKind::Trait(methods) => Some(methods),
@@ -1115,7 +1158,35 @@ fn trait_methods<'a>(name: &str, types: &'a [TypeInfo]) -> Option<&'a [(String, 
     }
 }
 
-// An `impl` of a trait has the methods of the trait and no others.
+// The methods that `impl` blocks leave to the traits, each with the place of
+// its `impl`, its name there and in the trait, as `Dot::describe` and
+// `Shape::describe`, and its type.
+fn inherited(program: &Program, types: &[TypeInfo]) -> Vec<(Pos, String, String, Type)> {
+    let mut found = Vec::new();
+    for stmt in &program.stmts {
+        let Stmt::Impl(decl) = stmt else {
+            continue;
+        };
+        let Some(of) = &decl.of else {
+            continue;
+        };
+        let itself = [("Self".to_string(), resolve(&decl.ty, types))];
+        for method in trait_methods(of, types).unwrap_or_default() {
+            if method.default && !decl.methods.iter().any(|m| m.name == method.name) {
+                found.push((
+                    decl.pos,
+                    qualified_name(&decl.name, &method.name),
+                    qualified_name(of, &method.name),
+                    substitute(&method.ty, &itself),
+                ));
+            }
+        }
+    }
+    found
+}
+
+// An `impl` of a trait has the methods of the trait, except those that the
+// trait has a body for, and no others.
 fn check_impl(decl: &ImplDecl, types: &[TypeInfo], errors: &mut Vec<CheckError>) {
     let Some(of) = &decl.of else {
         return;
@@ -1123,23 +1194,33 @@ fn check_impl(decl: &ImplDecl, types: &[TypeInfo], errors: &mut Vec<CheckError>)
     let Some(methods) = trait_methods(of, types) else {
         return;
     };
-    for (method, _) in methods {
-        if !decl.methods.iter().any(|m| m.name == *method) {
-            let kind = CheckErrorKind::NotImplemented {
-                method: method.clone(),
+    for method in methods {
+        if decl.methods.iter().any(|m| m.name == method.name) {
+            continue;
+        }
+        let kind = if !method.default {
+            CheckErrorKind::NotImplemented {
+                method: method.name.clone(),
                 of: of.clone(),
                 name: match &decl.ty {
                     Type::Array(_) => decl.ty.to_string(),
                     _ => decl.name.clone(),
                 },
-            };
-            errors.push(kind.at(decl.pos));
-        }
+            }
+        } else if is_builtin_method(&decl.ty, &method.name) {
+            CheckErrorKind::BuiltinMethod {
+                method: method.name.clone(),
+                ty: decl.ty.clone(),
+            }
+        } else {
+            continue;
+        };
+        errors.push(kind.at(decl.pos));
     }
     let itself = [("Self".to_string(), resolve(&decl.ty, types))];
     for found in &decl.methods {
         let (method, of) = (found.name.clone(), of.clone());
-        let Some((_, expected)) = methods.iter().find(|(name, _)| *name == method) else {
+        let Some(expected) = methods.iter().find(|m| m.name == method) else {
             errors.push(CheckErrorKind::NotInTrait { method, of }.at(found.pos));
             continue;
         };
@@ -1154,7 +1235,7 @@ fn check_impl(decl: &ImplDecl, types: &[TypeInfo], errors: &mut Vec<CheckError>)
             errors.push(CheckErrorKind::BuiltinMethod { method, ty }.at(found.pos));
             continue;
         }
-        let expected = substitute(expected, &itself);
+        let expected = substitute(&expected.ty, &itself);
         let ty = resolve(&found.ty(), types);
         if expected != ty && !has_error(&expected) && !has_error(&ty) {
             let kind = CheckErrorKind::TraitMethodType {
@@ -4087,14 +4168,14 @@ impl<'a> Checker<'a> {
                 unknown = true;
                 continue;
             };
-            if let Some((_, ty)) = methods.iter().find(|(name, _)| name == method)
+            if let Some(declared) = methods.iter().find(|m| m.name == method)
                 && !found.iter().any(|(other, _)| *other == of)
             {
-                found.push((of, ty));
+                found.push((of, &declared.ty));
             }
         }
-        let callee = match found[..] {
-            [(_, callee)] => callee.clone(),
+        let (of, callee) = match found[..] {
+            [(of, callee)] => (of.clone(), callee.clone()),
             [] => {
                 self.args(args);
                 // The unknown trait may be the one with the method.
@@ -4115,6 +4196,7 @@ impl<'a> Checker<'a> {
             }
         };
         let resolved = |borrow| Method::Trait {
+            of,
             name: method.to_string(),
             borrow,
         };
@@ -7817,6 +7899,70 @@ fn f<T: Shape + Flat>(a: T) -> int { a.area() }",
         ] {
             let input = format!("{}\n{code}", shape.trim_end());
             assert_eq!(error(&input), message, "{code}");
+        }
+    }
+
+    #[test]
+    fn default_methods() {
+        let shape =
+            "trait Shape { fn area(&self) -> int; fn big(&self) -> bool { self.area() > 9 } }
+            struct P {} fn f<T: Shape>(x: T) -> bool { x.big() }";
+        for code in [
+            "impl Shape for P { fn area(&self) -> int { 1 } } P {}.big() || f(P {}) || P::big(&P {})",
+            "impl Shape for P { fn area(&self) -> int { 1 } fn big(&self) -> bool { true } } f(P {})",
+            "impl<T> Shape for [T] { fn area(&self) -> int { self.len() } } [1].big() || f([true])",
+            "trait Me { fn me(self, o: Self) -> [Self] { let x: Self = self; [x, o] } }
+             impl Me for int {} 1.me(2)[0] + 1",
+        ] {
+            let input = format!("{shape}{code}");
+            assert_eq!(warnings(&input), Vec::<String>::new(), "{code}");
+        }
+        for (code, expected) in [
+            (
+                "impl Shape for P {}",
+                vec!["3:16: P does not implement area of Shape"],
+            ),
+            (
+                "impl Shape for P { fn area(&self) -> int { 1 } fn big(&self) {} }",
+                vec!["3:51: big of Shape has type fn(&P) -> bool, found fn(&P)"],
+            ),
+            (
+                "trait A { fn a(&self) -> int { self.w } fn b(self) -> bool { self == self }
+fn c(self) -> int { true } fn d(self) { self.e(); } }",
+                vec![
+                    "3:37: Self has no fields",
+                    "3:67: cannot compare values of type Self",
+                    "4:21: expected int, found bool",
+                    "4:46: no method e on Self",
+                ],
+            ),
+            (
+                "trait A { fn a(self) {} } impl A for P {} impl P { fn a(self) {} }",
+                vec!["3:38: duplicate function: P::a"],
+            ),
+            (
+                "trait A { fn a(self) {} } trait B { fn a(self) {} } impl A for P {} impl B for P {}",
+                vec!["3:80: duplicate function: P::a"],
+            ),
+            (
+                "trait A { fn a(self) {} } impl A for P {} impl A for P {}",
+                vec!["3:54: A is already implemented for P"],
+            ),
+            (
+                "trait A { fn a(self) {} } enum E { a } impl A for E {}",
+                vec!["3:51: duplicate function: E::a"],
+            ),
+            (
+                "trait A { fn len(self) {} } impl A for str {}",
+                vec!["3:40: str already has a method len"],
+            ),
+            (
+                "trait A { fn a(self) {} } impl A for P {} A::a(P {});",
+                vec!["3:43: no function a on A"],
+            ),
+        ] {
+            let input = format!("{shape}\n{code}");
+            assert_eq!(errors(&input), expected, "{code}");
         }
     }
 

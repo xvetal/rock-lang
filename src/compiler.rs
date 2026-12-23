@@ -15,7 +15,9 @@ use crate::value::{EnumDef, StructDef};
 pub struct Scope {
     locals: Vec<String>,
     refs: Vec<usize>,
-    functions: Vec<String>,
+    // The name of each function with its place in the machine. A method that
+    // a type takes from a trait is another name of the function there.
+    functions: Vec<(String, usize)>,
     structs: Vec<Rc<StructDef>>,
     enums: Vec<Rc<EnumDef>>,
 }
@@ -47,10 +49,17 @@ pub fn compile(program: &Program, resolved: &Resolved, scope: &Scope) -> Bytecod
         }
         enums.push(def);
     }
-    let decls = program.functions();
+    let mut decls = program.functions();
+    decls.extend(program.defaults());
     let mut names = scope.functions.clone();
-    names.extend(decls.iter().map(|(name, _)| name.clone()));
-    names.extend(constructors.iter().map(|f| f.name.clone()));
+    let first = names.iter().map(|(_, place)| place + 1).max().unwrap_or(0);
+    let new = decls.iter().map(|(name, _)| name);
+    let new = new.chain(constructors.iter().map(|f| &f.name));
+    names.extend(new.cloned().zip(first..));
+    for (name, of) in &resolved.inherited {
+        let (_, place) = names.iter().find(|(n, _)| n == of).expect(RESOLVED);
+        names.push((name.clone(), *place));
+    }
     let mut structs = scope.structs.clone();
     structs.extend(program.stmts.iter().filter_map(|stmt| match stmt {
         Stmt::Struct(decl) => Some(Rc::new(StructDef {
@@ -92,7 +101,7 @@ pub fn compile(program: &Program, resolved: &Resolved, scope: &Scope) -> Bytecod
 fn function(
     name: &str,
     decl: &FnDecl,
-    names: &[String],
+    names: &[(String, usize)],
     structs: &[Rc<StructDef>],
     enums: &[Rc<EnumDef>],
     resolved: &Resolved,
@@ -141,7 +150,7 @@ const RESOLVED: &str = "the checker resolves every name";
 const NOT_A_PLACE: &str = "a slice or a method result is never assigned to";
 
 struct Compiler<'a> {
-    functions: &'a [String],
+    functions: &'a [(String, usize)],
     structs: &'a [Rc<StructDef>],
     enums: &'a [Rc<EnumDef>],
     resolved: &'a Resolved,
@@ -250,7 +259,7 @@ fn ways<'p>(
 
 impl<'a> Compiler<'a> {
     fn new(
-        functions: &'a [String],
+        functions: &'a [(String, usize)],
         structs: &'a [Rc<StructDef>],
         enums: &'a [Rc<EnumDef>],
         resolved: &'a Resolved,
@@ -343,8 +352,8 @@ impl<'a> Compiler<'a> {
         if let Some(slot) = self.local(name) {
             return Some(Op::GetLocal(slot));
         }
-        if let Some(index) = self.functions.iter().rposition(|f| f == name) {
-            return Some(Op::Function(index));
+        if let Some((_, place)) = self.functions.iter().rfind(|(f, _)| f == name) {
+            return Some(Op::Function(*place));
         }
         // Only a variant without fields is not a function.
         let (def, variant) = self.variant(name)?;
@@ -1185,9 +1194,9 @@ impl<'a> Compiler<'a> {
                 }
                 self.temps -= args.len() + 2;
                 let argc = args.len() + 1;
-                if let Method::Trait { name, .. } = method {
-                    let name = Rc::from(name.as_str());
-                    self.chunk.emit(Op::FindMethod { name, argc }, pos);
+                if let Method::Trait { of, name, .. } = method {
+                    let (of, name) = (Rc::from(of.as_str()), Rc::from(name.as_str()));
+                    self.chunk.emit(Op::FindMethod { of, name, argc }, pos);
                 }
                 Op::Call(argc)
             }
@@ -2645,14 +2654,14 @@ mod tests {
         assert_eq!(checked.errors, []);
         let bytecode = compile(&program, &checked.resolved, &Scope::default());
         let f = bytecode.functions.iter().find(|f| f.name == "f").unwrap();
-        let name = Rc::from("a");
+        let (of, name) = (Rc::from("A"), Rc::from("a"));
         assert_eq!(
             f.chunk.code,
             [
                 Op::Unit,
                 Op::GetLocal(0),
                 Op::Int(5),
-                Op::FindMethod { name, argc: 2 },
+                Op::FindMethod { of, name, argc: 2 },
                 Op::Call(2),
                 Op::Return
             ]

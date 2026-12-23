@@ -24,8 +24,8 @@ pub struct Vm<W: Write> {
     locals: Vec<Value>,
     frames: Vec<Frame>,
     functions: Vec<Rc<Function>>,
-    // The places in `functions` of those in `impl` blocks, by the names of
-    // the type and the function.
+    // The places in `functions` of those in `impl` blocks and traits, by the
+    // names of the type or the trait and the function.
     methods: HashMap<String, HashMap<String, usize>>,
 }
 
@@ -158,7 +158,7 @@ impl<W: Write> Vm<W> {
                     let closure = Closure { function, captures };
                     self.stack.push(Value::Closure(Rc::new(closure)));
                 }
-                Op::FindMethod { name, argc } => {
+                Op::FindMethod { of, name, argc } => {
                     let args = self.stack.len() - argc;
                     let mut receiver = self.stack[args].clone();
                     if let Value::Ref(place) = &receiver {
@@ -178,7 +178,8 @@ impl<W: Write> Vm<W> {
                         Value::Map(_) => MAP,
                         _ => panic!("the checker lets no other type have traits"),
                     };
-                    let index = self.methods[ty][&*name];
+                    let own = self.methods.get(ty).and_then(|m| m.get(&*name));
+                    let index = *own.unwrap_or_else(|| &self.methods[&*of][&*name]);
                     let function = Rc::clone(&self.functions[index]);
                     self.stack[args - 1] = Value::Function(function);
                 }
@@ -1733,6 +1734,27 @@ mod tests {
                 Ok(Value::Unit),
                 Err("1:13: duplicate function: P::get".to_string()),
                 Ok(Value::Int(2)),
+            ]
+        );
+    }
+
+    #[test]
+    fn session_keeps_default_methods() {
+        assert_eq!(
+            session(&[
+                "trait N { fn n(&self) -> int { 1 } }",
+                "struct P {} impl N for P {}",
+                "fn g<T: N>(x: T) -> int { x.n() + 1 }",
+                "impl P { fn n(&self) -> int { 2 } }",
+                "impl N for int {} 1 / 0",
+                "impl N for int { fn n(&self) -> int { 7 } }",
+                "(P {}.n(), g(P {}), 5.n(), g(5))"
+            ])[3..],
+            [
+                Err("1:13: duplicate function: P::n".to_string()),
+                Err("1:21: division by zero".to_string()),
+                Ok(Value::Unit),
+                Ok(Value::Tuple(Rc::new([1, 2, 7, 8].map(Value::Int).to_vec()))),
             ]
         );
     }
@@ -3464,6 +3486,36 @@ mod tests {
         assert_eq!(
             output(input),
             "(14, 9)\n([Rect { w: 2, h: 4 }, Rect { w: 6, h: 8 }], [Square(6), Empty], 8)\n"
+        );
+    }
+
+    #[test]
+    fn default_methods() {
+        let input = "trait Shape {
+                fn area(&self) -> int;
+                fn name(&self) -> str { \"shape\" }
+                fn describe(&self) -> str { self.name() + \" \" + self.area().to_str() }
+            }
+            struct Rect { w: int, h: int }
+            impl Shape for Rect {
+                fn area(&self) -> int { self.w * self.h }
+                fn name(&self) -> str { \"rect\" }
+            }
+            impl Shape for int { fn area(&self) -> int { *self } }
+            fn show<T: Shape>(x: T) { print(x.describe()); }
+            let r = Rect { w: 2, h: 3 };
+            show(r); show(5); print(r.describe()); print(5.describe());
+            print(Rect::describe(&r));
+            trait Count {
+                fn n(&mut self) -> &mut int;
+                fn inc(&mut self) { *self.n() += 1; }
+                fn twice(&mut self) -> &mut int { self.inc(); self.inc(); self.n() }
+            }
+            impl Count for int { fn n(&mut self) -> &mut int { self } }
+            let mut a = [1, 2]; a[1].inc(); *a[0].twice() += 10; print(a);";
+        assert_eq!(
+            output(input),
+            "rect 6\nshape 5\nrect 6\nshape 5\nrect 6\n[13, 3]\n"
         );
     }
 

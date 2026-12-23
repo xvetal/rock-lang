@@ -37,8 +37,10 @@ pub enum Op {
         captures: usize,
     },
     // Before a call with this many arguments, puts the method `name` of the
-    // type of the first one in the place of the function below them.
+    // type of the first one, or that of the trait `of` if the type leaves it
+    // out, in the place of the function below them.
     FindMethod {
+        of: Rc<str>,
         name: Rc<str>,
         argc: usize,
     },
