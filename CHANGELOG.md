@@ -12,6 +12,7 @@
 - `trait` is now a keyword, so it can no longer be a name
 
 ### Fixed
+- An assignment through a reference right after a block, as in `for i in 0..2 { ... } *r = 1;`, is no longer read as a product and reported as an error
 - A syntax error inside braces, as in `match x { 1.5 => 1 }` or `struct P { x: int; y: int }`, no longer also reports the closing `}` or the rest of the braces
 
 ## [0.31.0] - 2026-12-23

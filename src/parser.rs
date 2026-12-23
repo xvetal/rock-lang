@@ -95,6 +95,8 @@ pub struct Parser {
     // False in the condition of `if` and `while` and after `in`, where
     // `x {` starts the body, not a struct literal.
     struct_literals: bool,
+    // Where the last statement that is an expression starts.
+    stmt_start: usize,
     type_names: Vec<(Type, Pos)>,
     trait_names: Vec<(String, Pos)>,
     // The type parameters of the declaration being parsed.
@@ -119,6 +121,7 @@ impl Parser {
             in_method: false,
             in_loop: false,
             struct_literals: true,
+            stmt_start: 0,
             type_names: Vec::new(),
             trait_names: Vec::new(),
             type_params: Vec::new(),
@@ -173,6 +176,7 @@ impl Parser {
         let mut stmts = Vec::new();
         loop {
             let start = self.pos;
+            self.stmt_start = start;
             let pos = self.peek_pos();
             let stmt = match self.peek() {
                 Token::Eof => return (stmts, None),
@@ -196,19 +200,7 @@ impl Parser {
                             Token::RBrace if !top_level => return (stmts, Some(value)),
                             // A stray `}` is reported on the next iteration.
                             Token::RBrace => Ok(Stmt::Expr(value)),
-                            _ if matches!(
-                                value.kind,
-                                ExprKind::Block(_)
-                                    | ExprKind::If { .. }
-                                    | ExprKind::IfLet { .. }
-                                    | ExprKind::While { .. }
-                                    | ExprKind::WhileLet { .. }
-                                    | ExprKind::For { .. }
-                                    | ExprKind::Match { .. }
-                            ) =>
-                            {
-                                Ok(Stmt::Expr(value))
-                            }
+                            _ if is_block_like(&value) => Ok(Stmt::Expr(value)),
                             token if top_level => {
                                 Err(ParseErrorKind::Unexpected(token.clone()).at(pos))
                             }
@@ -1167,10 +1159,21 @@ impl Parser {
     }
 
     fn term(&mut self) -> Result<Expr, ParseError> {
+        let starts_stmt = self.pos == self.stmt_start;
         let left = self.unary()?;
         let mut rest = Vec::new();
         loop {
             let op = match self.peek() {
+                // In `if c { } *r = 1;` the statement ends at `}`, as nothing
+                // can be assigned to a product.
+                Token::Star
+                    if starts_stmt
+                        && rest.is_empty()
+                        && is_block_like(&left)
+                        && self.assignment_ahead() =>
+                {
+                    break;
+                }
                 Token::Star => BinaryOp::Mul,
                 Token::Slash => BinaryOp::Div,
                 Token::Percent => BinaryOp::Rem,
@@ -1181,6 +1184,27 @@ impl Parser {
             rest.push((op, pos, self.unary()?));
         }
         Ok(binary_node(left, rest))
+    }
+
+    // Whether the rest of the statement assigns, other than inside brackets.
+    fn assignment_ahead(&self) -> bool {
+        let mut depth = 0;
+        for located in &self.tokens[self.pos..] {
+            match &located.token {
+                Token::LParen | Token::LBrace | Token::LBracket => depth += 1,
+                Token::RParen | Token::RBrace | Token::RBracket if depth > 0 => depth -= 1,
+                _ if depth > 0 => {}
+                Token::Semicolon | Token::RParen | Token::RBrace | Token::RBracket => return false,
+                Token::Eq
+                | Token::PlusEq
+                | Token::MinusEq
+                | Token::StarEq
+                | Token::SlashEq
+                | Token::PercentEq => return true,
+                _ => {}
+            }
+        }
+        false
     }
 
     // All recursion in expressions passes through here, so one counter limits it.
@@ -2169,6 +2193,20 @@ fn binding_kind(name: String) -> PatternKind {
             subpattern: None,
         }
     }
+}
+
+// An expression that ends with `}` and is a statement without `;`.
+fn is_block_like(expr: &Expr) -> bool {
+    matches!(
+        expr.kind,
+        ExprKind::Block(_)
+            | ExprKind::If { .. }
+            | ExprKind::IfLet { .. }
+            | ExprKind::While { .. }
+            | ExprKind::WhileLet { .. }
+            | ExprKind::For { .. }
+            | ExprKind::Match { .. }
+    )
 }
 
 // Updates the unclosed brackets `open` with the next token. A `}` also closes
@@ -6441,5 +6479,41 @@ mod tests {
         ] {
             assert_eq!(errors(input), expected, "{input}");
         }
+    }
+
+    #[test]
+    fn assignment_through_a_reference_after_a_block() {
+        for block in [
+            "{ f(); }",
+            "if c { }",
+            "if c { 1 } else { 2 }",
+            "if let P::A = c { }",
+            "while c { }",
+            "while let P::A = c { }",
+            "for i in 0..2 { }",
+            "match c { _ => 1 }",
+        ] {
+            for assignment in ["*r = 1;", "*r *= { 2 } * 3;", "*f(|x| { x = 1; }).y += 1;"] {
+                for around in ["", "fn g() { "] {
+                    let end = if around.is_empty() { "" } else { " }" };
+                    let input = format!("{around}{block} {assignment}{end}");
+                    let split = format!("{around}{block}; {assignment}{end}");
+                    let program = parse_program(&input);
+                    assert!(program.is_ok(), "{input}");
+                    assert_eq!(program, parse_program(&split), "{input}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn product_with_a_block() {
+        let product = bin(Mul, block(vec![], Some(int(2))), var("r"));
+        assert_eq!(parse("{ 2 } * r"), Ok(product.clone()));
+        let program = parse_program("{ 2 } * r; r = 1;").unwrap();
+        assert_eq!(program.stmts[0], Stmt::Expr(product));
+        // Not at the start of a statement.
+        assert_eq!(errors("1 + { 2 } * r = 1;"), ["1:15: unexpected '='"]);
+        assert_eq!(errors("{ 2 } / r = 1;"), ["1:11: unexpected '='"]);
     }
 }

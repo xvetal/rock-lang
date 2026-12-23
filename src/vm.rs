@@ -3520,4 +3520,13 @@ mod tests {
         assert!(results[3].is_err());
         assert_eq!(results[5], Ok(Value::Int(4)));
     }
+
+    #[test]
+    fn assignment_through_a_reference_after_a_block() {
+        let input =
+            "fn f(r: &mut int) { for i in 0..2 { print(i); } *r = 1; match *r { _ => 2 } *r += 4; }
+            fn g(c: bool) -> int { if c { 3 } else { 4 } * 2 }
+            let mut a = 0; f(&mut a); print((a, g(true)));";
+        assert_eq!(output(input), "0\n1\n(5, 6)\n");
+    }
 }
