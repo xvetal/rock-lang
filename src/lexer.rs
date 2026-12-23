@@ -22,6 +22,7 @@ pub enum Token {
     Struct,
     Enum,
     Impl,
+    Trait,
     Match,
     SelfValue,
     SelfType,
@@ -110,6 +111,7 @@ impl fmt::Display for Token {
             Token::Struct => write!(f, "struct"),
             Token::Enum => write!(f, "enum"),
             Token::Impl => write!(f, "impl"),
+            Token::Trait => write!(f, "trait"),
             Token::Match => write!(f, "match"),
             Token::SelfValue => write!(f, "self"),
             Token::SelfType => write!(f, "Self"),
@@ -336,6 +338,7 @@ fn lex(
                     "struct" => Token::Struct,
                     "enum" => Token::Enum,
                     "impl" => Token::Impl,
+                    "trait" => Token::Trait,
                     "match" => Token::Match,
                     "self" => Token::SelfValue,
                     "Self" => Token::SelfType,
@@ -705,9 +708,11 @@ mod tests {
     #[test]
     fn impl_and_self_keywords() {
         assert_eq!(
-            tokens("impl self Self selfish"),
+            tokens("impl trait traits self Self selfish"),
             Ok(vec![
                 Token::Impl,
+                Token::Trait,
+                ident("traits"),
                 Token::SelfValue,
                 Token::SelfType,
                 ident("selfish"),

@@ -308,7 +308,7 @@ impl<'a> Compiler<'a> {
                     self.expr(expr);
                     self.chunk.emit(Op::Pop, expr.pos);
                 }
-                Stmt::Fn(_) | Stmt::Struct(_) | Stmt::Enum(_) | Stmt::Impl(_) => {}
+                Stmt::Fn(_) | Stmt::Struct(_) | Stmt::Enum(_) | Stmt::Impl(_) | Stmt::Trait(_) => {}
             }
         }
     }
@@ -1159,16 +1159,21 @@ impl<'a> Compiler<'a> {
         let resolved = self.resolved;
         let outer = self.locals.len();
         let op = match resolved.methods.get(&pos).expect(RESOLVED) {
-            Method::User { name, borrow } => {
-                let callee = self.lookup(name).expect(RESOLVED);
+            method @ (Method::User { .. } | Method::Trait { .. }) => {
+                let (callee, borrow) = match method {
+                    Method::User { name, borrow } => (self.lookup(name).expect(RESOLVED), *borrow),
+                    // `FindMethod` puts the function here.
+                    Method::Trait { borrow, .. } => (Op::Unit, borrow.is_some()),
+                    _ => unreachable!(),
+                };
                 self.chunk.emit(callee, pos);
                 self.temps += 1;
-                if *borrow && resolved.temporaries.contains(&pos) {
+                if borrow && resolved.temporaries.contains(&pos) {
                     self.access(target, path, false);
                     self.borrow_temporary(pos);
-                } else if *borrow && self.returned_receiver(target, path) {
+                } else if borrow && self.returned_receiver(target, path) {
                     self.receiver_ref(target, path);
-                } else if *borrow {
+                } else if borrow {
                     self.borrow_place(target, path, pos);
                 } else {
                     self.access(target, path, false);
@@ -1179,7 +1184,12 @@ impl<'a> Compiler<'a> {
                     self.temps += 1;
                 }
                 self.temps -= args.len() + 2;
-                Op::Call(args.len() + 1)
+                let argc = args.len() + 1;
+                if let Method::Trait { name, .. } = method {
+                    let name = Rc::from(name.as_str());
+                    self.chunk.emit(Op::FindMethod { name, argc }, pos);
+                }
+                Op::Call(argc)
             }
             Method::Push => {
                 let [value] = args else {
@@ -1256,6 +1266,7 @@ impl<'a> Compiler<'a> {
                         }
                     }
                     Method::User { .. }
+                    | Method::Trait { .. }
                     | Method::Push
                     | Method::Pop
                     | Method::Sort
@@ -2621,5 +2632,33 @@ mod tests {
             .map(|p| p.to_string())
             .collect();
         assert_eq!(positions, ["1:1", "2:3", "1:3"]);
+    }
+
+    #[test]
+    fn trait_method_call() {
+        let input = "trait A { fn a(self, n: int) -> int; } struct P {}
+            impl A for P { fn a(self, n: int) -> int { n } }
+            fn f<T: A>(x: T) -> int { x.a(5) }
+            P {}.a(5) + f(P {})";
+        let program = Parser::new(tokenize(input).unwrap()).parse().unwrap();
+        let checked = check(&program, &Env::default());
+        assert_eq!(checked.errors, []);
+        let bytecode = compile(&program, &checked.resolved, &Scope::default());
+        let f = bytecode.functions.iter().find(|f| f.name == "f").unwrap();
+        let name = Rc::from("a");
+        assert_eq!(
+            f.chunk.code,
+            [
+                Op::Unit,
+                Op::GetLocal(0),
+                Op::Int(5),
+                Op::FindMethod { name, argc: 2 },
+                Op::Call(2),
+                Op::Return
+            ]
+        );
+        // The type of the value is known here.
+        let find = |op: &Op| matches!(op, Op::FindMethod { .. });
+        assert!(!bytecode.main.chunk.code.iter().any(find));
     }
 }

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::mem;
 use std::rc::Rc;
@@ -22,6 +23,9 @@ pub struct Vm<W: Write> {
     locals: Vec<Value>,
     frames: Vec<Frame>,
     functions: Vec<Rc<Function>>,
+    // The places in `functions` of those in `impl` blocks, by the names of
+    // the type and the function.
+    methods: HashMap<String, HashMap<String, usize>>,
 }
 
 struct Frame {
@@ -44,6 +48,7 @@ impl<W: Write> Vm<W> {
             locals: Vec::new(),
             frames: Vec::new(),
             functions: Vec::new(),
+            methods: HashMap::new(),
         }
     }
 
@@ -65,13 +70,22 @@ impl<W: Write> Vm<W> {
     pub fn run(&mut self, bytecode: &Bytecode) -> Result<Value, RuntimeError> {
         let locals = self.locals.len();
         let functions = self.functions.len();
-        self.functions.extend(bytecode.functions.iter().cloned());
+        for function in &bytecode.functions {
+            if let Some((ty, name)) = function.name.split_once("::") {
+                let methods = self.methods.entry(ty.to_string()).or_default();
+                methods.insert(name.to_string(), self.functions.len());
+            }
+            self.functions.push(Rc::clone(function));
+        }
         let result = self.execute(&bytecode.main);
         if result.is_err() {
             self.stack.clear();
             self.frames.clear();
             self.locals.truncate(locals);
             self.functions.truncate(functions);
+            for methods in self.methods.values_mut() {
+                methods.retain(|_, index| *index < functions);
+            }
         }
         result
     }
@@ -142,6 +156,21 @@ impl<W: Write> Vm<W> {
                     let captures = self.stack.split_off(self.stack.len() - captures);
                     let closure = Closure { function, captures };
                     self.stack.push(Value::Closure(Rc::new(closure)));
+                }
+                Op::FindMethod { name, argc } => {
+                    let args = self.stack.len() - argc;
+                    let mut receiver = self.stack[args].clone();
+                    if let Value::Ref(place) = &receiver {
+                        receiver = self.place(place).map_err(at)?.clone();
+                    }
+                    let ty = match &receiver {
+                        Value::Struct(value) => &value.def.name,
+                        Value::Enum(value) => &value.def.name,
+                        _ => panic!("the checker only lets structs and enums have traits"),
+                    };
+                    let index = self.methods[ty][&*name];
+                    let function = Rc::clone(&self.functions[index]);
+                    self.stack[args - 1] = Value::Function(function);
                 }
                 Op::Call(argc) => {
                     let args = self.stack.len() - argc;
@@ -3392,5 +3421,103 @@ mod tests {
             error(r#""aж"[..2]"#),
             "1:5: byte index 2 is not a char boundary"
         );
+    }
+
+    #[test]
+    fn traits() {
+        let input = "trait Shape { fn area(&self) -> int; fn grow(&mut self, k: int); }
+            struct Rect { w: int, h: int }
+            enum Figure { Square(int), Empty }
+            impl Shape for Rect {
+                fn area(&self) -> int { self.w * self.h }
+                fn grow(&mut self, k: int) { self.w *= k; self.h *= k; }
+            }
+            impl Shape for Figure {
+                fn area(&self) -> int {
+                    match *self { Figure::Square(a) => a * a, Figure::Empty => 0 }
+                }
+                fn grow(&mut self, k: int) {
+                    if let Figure::Square(a) = *self { *self = Figure::Square(a * k); }
+                }
+            }
+            fn total<T: Shape>(shapes: [T]) -> int {
+                let mut sum = 0;
+                for s in shapes { sum += s.area(); }
+                sum
+            }
+            fn double<T: Shape>(a: &mut [T]) { for i in 0..a.len() { a[i].grow(2); } }
+            let mut a = [Rect { w: 1, h: 2 }, Rect { w: 3, h: 4 }];
+            let mut b = [Figure::Square(3), Figure::Empty];
+            print((total(a), total(b)));
+            double(&mut a); double(&mut b);
+            print((a, b, a[0].area()));";
+        assert_eq!(
+            output(input),
+            "(14, 9)\n([Rect { w: 2, h: 4 }, Rect { w: 6, h: 8 }], [Square(6), Empty], 8)\n"
+        );
+    }
+
+    #[test]
+    fn trait_methods_take_and_return_self() {
+        let input =
+            "trait Best { fn best(self, other: Self) -> Self; fn n(&mut self) -> &mut int; }
+            struct P { x: int }
+            struct Two<T> { a: T, b: T }
+            impl Best for P {
+                fn best(self, other: Self) -> Self { if self.x > other.x { self } else { other } }
+                fn n(&mut self) -> &mut int { &mut self.x }
+            }
+            impl<T: Best> Best for Two<T> {
+                fn best(self, o: Self) -> Self { Two { a: self.a.best(o.a), b: self.b.best(o.b) } }
+                fn n(&mut self) -> &mut int { self.a.n() }
+            }
+            fn top<T: Best>(a: [T]) -> T {
+                let mut best = a[0];
+                let pick = |x: T, y: T| x.best(y);
+                for x in a { best = pick(best, x); }
+                let r = best.n();
+                *r += 100;
+                *best.n() += 10;
+                best
+            }
+            fn two(a: int, b: int) -> Two<P> { Two { a: P { x: a }, b: P { x: b } } }
+            print(top([P { x: 1 }, P { x: 5 }, P { x: 2 }]));
+            print(top([two(1, 9), two(4, 3)]));";
+        assert_eq!(
+            output(input),
+            "P { x: 115 }\nTwo { a: P { x: 114 }, b: P { x: 9 } }\n"
+        );
+    }
+
+    #[test]
+    fn traits_in_blocks() {
+        let input = "struct P {}
+            fn one() -> int {
+                trait A { fn a(self) -> int; }
+                struct P {}
+                impl A for P { fn a(self) -> int { 1 } }
+                fn f<T: A>(x: T) -> int { x.a() }
+                f(P {})
+            }
+            trait A { fn a(self) -> int; }
+            impl A for P { fn a(self) -> int { 2 } }
+            fn f<T: A>(x: T) -> int { x.a() }
+            print((one(), f(P {})));";
+        assert_eq!(output(input), "(1, 2)\n");
+    }
+
+    #[test]
+    fn traits_in_the_repl() {
+        let results = session(&[
+            "trait A { fn a(&self) -> int; }",
+            "fn f<T: A>(x: T) -> int { x.a() }",
+            "struct P { x: int }",
+            // The functions of a line that fails are dropped.
+            "impl A for P { fn a(&self) -> int { 0 } } 1 / 0",
+            "impl A for P { fn a(&self) -> int { self.x } }",
+            "f(P { x: 4 })",
+        ]);
+        assert!(results[3].is_err());
+        assert_eq!(results[5], Ok(Value::Int(4)));
     }
 }

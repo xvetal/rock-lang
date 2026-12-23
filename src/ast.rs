@@ -419,10 +419,11 @@ pub enum Type {
     // A struct or an enum, with its type arguments, as in `Pair<int, str>`.
     Named(String, Vec<Type>),
     // A type parameter, such as `T` in `fn first<T>(a: [T]) -> T`, with its
-    // bound, if it has one, as in `T: Eq`.
+    // bounds, as in `T: Shape + Eq`. In a trait `Self` is one too, bound by
+    // the trait.
     Param {
         name: String,
-        bound: Option<Bound>,
+        bounds: Vec<Bound>,
     },
     // `&T` or `&mut T`, which only a parameter can have.
     Ref {
@@ -485,10 +486,12 @@ impl fmt::Display for Type {
 
 // What the values of a type parameter can do: `Eq` values can be compared
 // with `==` and `!=`, and `Ord` values also with `<`, `<=`, `>` and `>=`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+// Those of a declared trait have its methods.
+#[derive(Debug, Clone, PartialEq)]
 pub enum Bound {
     Eq,
     Ord,
+    Trait(String),
 }
 
 impl fmt::Display for Bound {
@@ -496,6 +499,7 @@ impl fmt::Display for Bound {
         match self {
             Bound::Eq => write!(f, "Eq"),
             Bound::Ord => write!(f, "Ord"),
+            Bound::Trait(name) => write!(f, "{name}"),
         }
     }
 }
@@ -543,7 +547,7 @@ pub struct Field {
 pub struct StructDecl {
     pub name: String,
     pub pos: Pos,
-    pub type_params: Vec<(String, Option<Bound>)>,
+    pub type_params: Vec<(String, Vec<Bound>)>,
     pub fields: Vec<Field>,
 }
 
@@ -551,7 +555,7 @@ pub struct StructDecl {
 pub struct EnumDecl {
     pub name: String,
     pub pos: Pos,
-    pub type_params: Vec<(String, Option<Bound>)>,
+    pub type_params: Vec<(String, Vec<Bound>)>,
     pub variants: Vec<Variant>,
 }
 
@@ -567,11 +571,30 @@ pub struct Variant {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImplDecl {
+    // The trait in `impl Shape for Rect`.
+    pub of: Option<String>,
     pub name: String,
     pub pos: Pos,
+    // The type with its type arguments, as `Stack<T>`.
+    pub ty: Type,
     // Both methods, which have `self` as their first parameter, and other
     // functions.
     pub methods: Vec<FnDecl>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraitDecl {
+    pub name: String,
+    pub pos: Pos,
+    pub methods: Vec<Signature>,
+}
+
+// A method of a trait, whose type has `Self` as a type parameter.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Signature {
+    pub name: String,
+    pub pos: Pos,
+    pub ty: Type,
 }
 
 // The name of a function in `impl Point`, such as `Point::len`, which it is
@@ -623,6 +646,7 @@ pub enum Stmt {
     Struct(StructDecl),
     Enum(EnumDecl),
     Impl(ImplDecl),
+    Trait(TraitDecl),
     Expr(Expr),
 }
 
@@ -633,7 +657,7 @@ impl Stmt {
         match self {
             Stmt::Let { value, .. } | Stmt::LetPattern { value, .. } => value.mentions(name),
             Stmt::Expr(expr) => expr.mentions(name),
-            Stmt::Fn(_) | Stmt::Struct(_) | Stmt::Enum(_) | Stmt::Impl(_) => false,
+            Stmt::Fn(_) | Stmt::Struct(_) | Stmt::Enum(_) | Stmt::Impl(_) | Stmt::Trait(_) => false,
         }
     }
 }
@@ -647,6 +671,8 @@ pub struct Program {
     // with the wrong number of type arguments, or a map with keys that
     // cannot be ordered, where it is written.
     pub type_names: Vec<(Type, Pos)>,
+    // Likewise each trait named in a bound or in `impl Shape for Rect`.
+    pub trait_names: Vec<(String, Pos)>,
 }
 
 impl Program {

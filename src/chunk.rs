@@ -36,6 +36,12 @@ pub enum Op {
         function: Rc<Function>,
         captures: usize,
     },
+    // Before a call with this many arguments, puts the method `name` of the
+    // type of the first one in the place of the function below them.
+    FindMethod {
+        name: Rc<str>,
+        argc: usize,
+    },
     Call(usize),
     Return,
     Print,

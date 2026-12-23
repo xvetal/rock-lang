@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::ast::{
-    Access, Arm, BinaryOp, Block, Bound, Expr, ExprKind, FnDecl, MAP, Param, Pattern, PatternKind,
-    Program, Stmt, Type, UnaryOp, is_call, name_id, qualified_name, written,
+    Access, Arm, BinaryOp, Block, Bound, Expr, ExprKind, FnDecl, ImplDecl, MAP, Param, Pattern,
+    PatternKind, Program, Stmt, Type, UnaryOp, is_call, name_id, qualified_name, written,
 };
 use crate::coverage::{Case, Cases, Pat, Search, Witness};
 use crate::lexer::Pos;
@@ -59,6 +59,39 @@ pub enum CheckErrorKind {
         found: usize,
     },
     BuiltinType(String),
+    UnknownTrait(String),
+    BuiltinTrait(String),
+    // A trait written where a type goes.
+    TraitAsType(String),
+    AlreadyImplemented {
+        of: String,
+        name: String,
+    },
+    NotImplemented {
+        method: String,
+        of: String,
+        name: String,
+    },
+    NotInTrait {
+        method: String,
+        of: String,
+    },
+    TraitMethodType {
+        method: String,
+        of: String,
+        // The expected type and the found one.
+        types: Box<(Type, Type)>,
+    },
+    TraitMethodSelf {
+        method: String,
+        of: String,
+    },
+    // The traits, both bounds of one type parameter, that have the method.
+    AmbiguousMethod {
+        method: String,
+        first: String,
+        second: String,
+    },
     DuplicateType(String),
     DuplicateField(String),
     DuplicateVariant(String),
@@ -234,6 +267,30 @@ impl fmt::Display for CheckErrorKind {
             }
             CheckErrorKind::UnknownType(name) => write!(f, "unknown type: {name}"),
             CheckErrorKind::BuiltinType(name) => write!(f, "{name} is a built-in type"),
+            CheckErrorKind::UnknownTrait(name) => write!(f, "unknown trait {name}"),
+            CheckErrorKind::BuiltinTrait(name) => write!(f, "{name} is a built-in trait"),
+            CheckErrorKind::TraitAsType(name) => write!(f, "{name} is a trait, not a type"),
+            CheckErrorKind::AlreadyImplemented { of, name } => {
+                write!(f, "{of} is already implemented for {name}")
+            }
+            CheckErrorKind::NotImplemented { method, of, name } => {
+                write!(f, "{name} does not implement {method} of {of}")
+            }
+            CheckErrorKind::NotInTrait { method, of } => {
+                write!(f, "no method {method} in trait {of}")
+            }
+            CheckErrorKind::TraitMethodType { method, of, types } => {
+                let (expected, found) = &**types;
+                write!(f, "{method} of {of} has type {expected}, found {found}")
+            }
+            CheckErrorKind::TraitMethodSelf { method, of } => {
+                write!(f, "{method} of {of} takes self")
+            }
+            CheckErrorKind::AmbiguousMethod {
+                method,
+                first,
+                second,
+            } => write!(f, "{method} is in both {first} and {second}"),
             CheckErrorKind::DuplicateType(name) => write!(f, "duplicate type: {name}"),
             CheckErrorKind::DuplicateField(field) => write!(f, "duplicate field: {field}"),
             CheckErrorKind::DuplicateVariant(variant) => {
@@ -319,14 +376,12 @@ impl fmt::Display for CheckErrorKind {
                 )
             }
             CheckErrorKind::Unsatisfied { param, bound, ty } => {
-                let what = match bound {
-                    Bound::Eq => "compare",
-                    Bound::Ord => "order",
-                };
-                write!(
-                    f,
-                    "{param}: {bound} is not satisfied, cannot {what} values of type {ty}"
-                )
+                write!(f, "{param}: {bound} is not satisfied, ")?;
+                match bound {
+                    Bound::Eq => write!(f, "cannot compare values of type {ty}"),
+                    Bound::Ord => write!(f, "cannot order values of type {ty}"),
+                    Bound::Trait(_) => write!(f, "{ty} does not implement {bound}"),
+                }
             }
             CheckErrorKind::RefAsValue => {
                 write!(
@@ -476,15 +531,21 @@ impl Env {
 #[derive(Debug, Clone)]
 struct TypeInfo {
     name: String,
-    params: Vec<(String, Option<Bound>)>,
+    params: Vec<(String, Vec<Bound>)>,
     kind: TypeKind,
     pos: Pos,
+    // The traits that `impl Shape for Pair<int, T>` blocks implement, each
+    // with the type arguments there.
+    impls: Vec<(String, Vec<Type>)>,
 }
 
 #[derive(Debug, Clone)]
 enum TypeKind {
     Struct(Vec<(String, Type)>),
     Enum(Vec<VariantInfo>),
+    // The methods of a trait, which is kept among the types as it shares
+    // their names, though no value has it as its type.
+    Trait(Vec<(String, Type)>),
 }
 
 #[derive(Debug, Clone)]
@@ -508,9 +569,9 @@ impl TypeInfo {
 
     // This type with its own type parameters as the type arguments.
     fn generic(&self) -> Type {
-        let args = self.params.iter().map(|(name, bound)| Type::Param {
+        let args = self.params.iter().map(|(name, bounds)| Type::Param {
             name: name.clone(),
-            bound: *bound,
+            bounds: bounds.clone(),
         });
         Type::Named(self.name.clone(), args.collect())
     }
@@ -518,7 +579,7 @@ impl TypeInfo {
     // The bounds that the type arguments must satisfy.
     fn bounds(&self) -> Vec<(String, Bound)> {
         (self.params.iter())
-            .filter_map(|(name, bound)| Some((name.clone(), (*bound)?)))
+            .flat_map(|(name, bounds)| bounds.iter().map(|b| (name.clone(), b.clone())))
             .collect()
     }
 
@@ -528,6 +589,7 @@ impl TypeInfo {
         match &self.kind {
             TypeKind::Struct(fields) => fields.iter().map(|(_, ty)| ty).collect(),
             TypeKind::Enum(variants) => variants.iter().flat_map(|v| &v.fields).collect(),
+            TypeKind::Trait(_) => Vec::new(),
         }
     }
 
@@ -548,6 +610,12 @@ impl TypeInfo {
                             .collect(),
                         ..variant.clone()
                     })
+                    .collect(),
+            ),
+            TypeKind::Trait(methods) => TypeKind::Trait(
+                methods
+                    .iter()
+                    .map(|(name, ty)| (name.clone(), resolve(ty, types)))
                     .collect(),
             ),
         }
@@ -694,6 +762,10 @@ pub enum Method {
     // The function that the method compiles to, and whether it takes
     // `&mut self`.
     User { name: String, borrow: bool },
+    // A method of a trait on a value of a type parameter, whose type, known
+    // only when the program runs, gives the function. `borrow` tells
+    // whether it takes `&mut self` or `&self`, if it does not take `self`.
+    Trait { name: String, borrow: Option<bool> },
     Len,
     Push,
     Pop,
@@ -755,6 +827,19 @@ pub fn check(program: &Program, env: &Env) -> Checked {
     );
 
     let mut checker = Checker::new(&functions, &methods, &types, env.locals.clone(), Type::Unit);
+    // The methods of a second `impl` of a trait are not reported as well.
+    let repeated: Vec<Pos> = (program.stmts.iter())
+        .filter_map(|stmt| match stmt {
+            Stmt::Impl(decl) => Some(decl),
+            _ => None,
+        })
+        .filter(|decl| {
+            type_errors.iter().any(|e| {
+                e.pos == decl.pos && matches!(e.kind, CheckErrorKind::AlreadyImplemented { .. })
+            })
+        })
+        .flat_map(|decl| decl.methods.iter().map(|method| method.pos))
+        .collect();
     checker.errors.extend(type_errors);
     for (i, (name, decl)) in decls.iter().enumerate() {
         let twice = decls[..i].iter().any(|(other, _)| other == name);
@@ -763,7 +848,7 @@ pub fn check(program: &Program, env: &Env) -> Checked {
         // variant.
         let earlier =
             name != &decl.name && functions[..declared].iter().any(|(other, _)| other == name);
-        if twice || earlier {
+        if (twice || earlier) && !repeated.contains(&decl.pos) {
             checker.error(CheckErrorKind::DuplicateFunction(name.clone()), decl.pos);
         }
         checker.function(decl);
@@ -806,6 +891,7 @@ pub fn check(program: &Program, env: &Env) -> Checked {
 fn declare_types(program: &Program, env: &Env) -> (Vec<TypeInfo>, Vec<CheckError>) {
     let mut types = env.types.clone();
     let mut errors = Vec::new();
+    let no_params = Vec::new();
     for stmt in &program.stmts {
         let (name, pos, params, kind) = match stmt {
             Stmt::Struct(decl) => {
@@ -856,11 +942,25 @@ fn declare_types(program: &Program, env: &Env) -> (Vec<TypeInfo>, Vec<CheckError
                     TypeKind::Enum(variants),
                 )
             }
+            Stmt::Trait(decl) => {
+                for (i, method) in decl.methods.iter().enumerate() {
+                    if decl.methods[..i].iter().any(|m| m.name == method.name) {
+                        let name = qualified_name(&decl.name, &method.name);
+                        errors.push(CheckErrorKind::DuplicateFunction(name).at(method.pos));
+                    }
+                }
+                let methods = (decl.methods.iter())
+                    .map(|method| (method.name.clone(), method.ty.clone()))
+                    .collect();
+                (&decl.name, decl.pos, &no_params, TypeKind::Trait(methods))
+            }
             _ => continue,
         };
         let name = name.clone();
         if ["int", "float", "bool", "str", "char", "Range", MAP].contains(&name.as_str()) {
             errors.push(CheckErrorKind::BuiltinType(name).at(pos));
+        } else if matches!(kind, TypeKind::Trait(_)) && is_builtin_trait(&name) {
+            errors.push(CheckErrorKind::BuiltinTrait(name).at(pos));
         } else if types.iter().any(|s| s.name == name) {
             errors.push(CheckErrorKind::DuplicateType(name).at(pos));
         } else {
@@ -869,7 +969,30 @@ fn declare_types(program: &Program, env: &Env) -> (Vec<TypeInfo>, Vec<CheckError
                 params: params.clone(),
                 kind,
                 pos,
+                impls: Vec::new(),
             });
+        }
+    }
+    for (name, pos) in &program.trait_names {
+        if is_builtin_trait(name) {
+            errors.push(CheckErrorKind::BuiltinTrait(name.clone()).at(*pos));
+        } else if trait_methods(name, &types).is_none() {
+            errors.push(CheckErrorKind::UnknownTrait(name.clone()).at(*pos));
+        }
+    }
+    // The bounds checked below need every `impl`.
+    for stmt in &program.stmts {
+        if let Stmt::Impl(decl) = stmt
+            && let Some(of) = &decl.of
+            && let Type::Named(name, args) = &decl.ty
+            && let Some(info) = types.iter_mut().find(|info| info.name == *name)
+        {
+            if info.impls.iter().any(|(other, _)| other == of) {
+                let (of, name) = (of.clone(), name.clone());
+                errors.push(CheckErrorKind::AlreadyImplemented { of, name }.at(decl.pos));
+            } else {
+                info.impls.push((of.clone(), args.clone()));
+            }
         }
     }
     for (ty, pos) in &program.type_names {
@@ -885,6 +1008,9 @@ fn declare_types(program: &Program, env: &Env) -> (Vec<TypeInfo>, Vec<CheckError
                 found: *count,
             },
             None => CheckErrorKind::UnknownType(name.clone()),
+            Some(info) if matches!(info.kind, TypeKind::Trait(_)) => {
+                CheckErrorKind::TraitAsType(name.clone())
+            }
             Some(info) if info.params.len() != *count => CheckErrorKind::TypeArgumentCount {
                 name: name.clone(),
                 expected: info.params.len(),
@@ -905,7 +1031,7 @@ fn declare_types(program: &Program, env: &Env) -> (Vec<TypeInfo>, Vec<CheckError
         match ty {
             Type::Map(key, _) => {
                 let key = resolve(key, &types);
-                if !satisfies(&key, Bound::Ord, &types, &mut Vec::new()) {
+                if !satisfies(&key, &Bound::Ord, &types, &mut Vec::new()) {
                     errors.push(CheckErrorKind::CannotOrder(key).at(*pos));
                 }
             }
@@ -954,7 +1080,72 @@ fn declare_types(program: &Program, env: &Env) -> (Vec<TypeInfo>, Vec<CheckError
             }
         }
     }
+    for stmt in &program.stmts {
+        if let Stmt::Impl(decl) = stmt {
+            check_impl(decl, &types, &mut errors);
+        }
+    }
     (types, errors)
+}
+
+// The traits that no declaration gives, which work for the types that can be
+// compared.
+fn is_builtin_trait(name: &str) -> bool {
+    name == "Eq" || name == "Ord"
+}
+
+fn trait_methods<'a>(name: &str, types: &'a [TypeInfo]) -> Option<&'a [(String, Type)]> {
+    let info = types.iter().find(|info| info.name == name)?;
+    match &info.kind {
+        TypeKind::Trait(methods) => Some(methods),
+        _ => None,
+    }
+}
+
+// An `impl` of a trait has the methods of the trait and no others.
+fn check_impl(decl: &ImplDecl, types: &[TypeInfo], errors: &mut Vec<CheckError>) {
+    let Some(of) = &decl.of else {
+        return;
+    };
+    let Some(methods) = trait_methods(of, types) else {
+        return;
+    };
+    for (method, _) in methods {
+        if !decl.methods.iter().any(|m| m.name == *method) {
+            let kind = CheckErrorKind::NotImplemented {
+                method: method.clone(),
+                of: of.clone(),
+                name: decl.name.clone(),
+            };
+            errors.push(kind.at(decl.pos));
+        }
+    }
+    let itself = [("Self".to_string(), resolve(&decl.ty, types))];
+    for found in &decl.methods {
+        let (method, of) = (found.name.clone(), of.clone());
+        let Some((_, expected)) = methods.iter().find(|(name, _)| *name == method) else {
+            errors.push(CheckErrorKind::NotInTrait { method, of }.at(found.pos));
+            continue;
+        };
+        if !found.is_method() {
+            errors.push(CheckErrorKind::TraitMethodSelf { method, of }.at(found.pos));
+            continue;
+        }
+        let expected = substitute(expected, &itself);
+        let ty = resolve(&found.ty(), types);
+        if expected != ty && !has_error(&expected) && !has_error(&ty) {
+            let kind = CheckErrorKind::TraitMethodType {
+                method,
+                of,
+                types: Box::new((expected, ty)),
+            };
+            errors.push(kind.at(found.pos));
+        }
+    }
+}
+
+fn has_error(ty: &Type) -> bool {
+    *ty == Type::Error || type_parts(ty).into_iter().any(has_error)
 }
 
 // Whether a value of type `ty` holds references, so that it goes only where
@@ -1004,7 +1195,9 @@ fn borrowing_part(ty: &Type, types: &[TypeInfo]) -> Option<Type> {
 fn resolve(ty: &Type, types: &[TypeInfo]) -> Type {
     match ty {
         Type::Named(name, args) => match types.iter().find(|s| &s.name == name) {
-            Some(info) if info.params.len() == args.len() => {
+            Some(info)
+                if info.params.len() == args.len() && !matches!(info.kind, TypeKind::Trait(_)) =>
+            {
                 let args: Vec<Type> = args.iter().map(|arg| resolve(arg, types)).collect();
                 if unsatisfied(info, &args, types).is_empty() {
                     Type::Named(name.clone(), args)
@@ -1017,7 +1210,7 @@ fn resolve(ty: &Type, types: &[TypeInfo]) -> Type {
         Type::Array(element) => Type::Array(Box::new(resolve(element, types))),
         Type::Map(key, value) => {
             let key = resolve(key, types);
-            if !satisfies(&key, Bound::Ord, types, &mut Vec::new()) {
+            if !satisfies(&key, &Bound::Ord, types, &mut Vec::new()) {
                 return Type::Error;
             }
             Type::Map(Box::new(key), Box::new(resolve(value, types)))
@@ -1065,14 +1258,12 @@ fn holds(ty: &Type, target: &str, types: &[TypeInfo], seen: &mut Vec<String>) ->
     })
 }
 
-// A type parameter of a struct or an enum, which has no bounds.
-// The type parameters in `ty` that have a bound, with the bound.
+// The type parameters in `ty` that have bounds, with each of the bounds.
 fn bounds(ty: &Type, found: &mut Vec<(String, Bound)>) {
     match ty {
-        Type::Param {
-            name,
-            bound: Some(bound),
-        } if !found.iter().any(|(n, _)| n == name) => found.push((name.clone(), *bound)),
+        Type::Param { name, bounds } if !found.iter().any(|(n, _)| n == name) => {
+            found.extend(bounds.iter().map(|b| (name.clone(), b.clone())));
+        }
         Type::Array(element)
         | Type::Ref {
             target: element, ..
@@ -1399,6 +1590,7 @@ fn cases(types: &[TypeInfo], ty: &Type) -> Option<Cases> {
                     });
                     Some(cases.collect())
                 }
+                TypeKind::Trait(_) => None,
             }
         }
         _ => None,
@@ -1508,27 +1700,60 @@ fn unsatisfied<'a>(
     types: &[TypeInfo],
 ) -> Vec<(&'a str, Bound, Type)> {
     (info.params.iter().zip(args))
-        .filter_map(|((param, bound), arg)| {
-            let bound = (*bound)?;
-            let met = satisfies(arg, bound, types, &mut Vec::new());
-            (!met).then(|| (param.as_str(), bound, arg.clone()))
-        })
+        .flat_map(|((param, bounds), arg)| bounds.iter().map(move |b| (param, b, arg)))
+        .filter(|(_, bound, arg)| !satisfies(arg, bound, types, &mut Vec::new()))
+        .map(|(param, bound, arg)| (param.as_str(), bound.clone(), arg.clone()))
         .collect()
 }
 
-fn satisfies(ty: &Type, bound: Bound, types: &[TypeInfo], seen: &mut Vec<String>) -> bool {
+// Whether `ty` has the methods of the trait `of`.
+fn implements(ty: &Type, of: &str, types: &[TypeInfo]) -> bool {
+    // An unknown trait is reported where it is written.
+    if trait_methods(of, types).is_none() {
+        return true;
+    }
+    match ty {
+        Type::Param { bounds, .. } => bounds
+            .iter()
+            .any(|b| matches!(b, Bound::Trait(t) if t == of)),
+        Type::Never | Type::Error => true,
+        Type::Named(name, args) => {
+            let info = types.iter().find(|info| &info.name == name);
+            let found = info.and_then(|info| info.impls.iter().find(|(name, _)| name == of));
+            let Some((_, params)) = found else {
+                return false;
+            };
+            // `impl<T: Ord> Shape for Stack<T>` is only for some of the
+            // types that `Stack` makes.
+            let mut bindings = Vec::new();
+            let mut needed = Vec::new();
+            for (param, arg) in params.iter().zip(args) {
+                bind(param, arg, &mut bindings);
+                bounds(param, &mut needed);
+            }
+            let fit = (params.iter().zip(args))
+                .all(|(param, arg)| fits(arg, &substitute(param, &bindings)));
+            fit && needed.iter().all(|(param, bound)| {
+                (bindings.iter().find(|(name, _)| name == param))
+                    .is_none_or(|(_, ty)| satisfies(ty, bound, types, &mut Vec::new()))
+            })
+        }
+        _ => false,
+    }
+}
+
+fn satisfies(ty: &Type, bound: &Bound, types: &[TypeInfo], seen: &mut Vec<String>) -> bool {
+    if let Bound::Trait(name) = bound {
+        return implements(ty, name, types);
+    }
     match ty {
         Type::Fn { .. } => false,
-        Type::Param {
-            bound: declared, ..
-        } => match bound {
-            Bound::Eq => declared.is_some(),
-            Bound::Ord => *declared == Some(Bound::Ord),
-        },
-        Type::Ref { .. } | Type::Range => bound == Bound::Eq,
+        // `Ord` values can also be compared with `==`.
+        Type::Param { bounds, .. } => bounds.contains(bound) || bounds.contains(&Bound::Ord),
+        Type::Ref { .. } | Type::Range => *bound == Bound::Eq,
         Type::Array(element) => satisfies(element, bound, types, seen),
         Type::Map(key, value) => {
-            bound == Bound::Eq
+            *bound == Bound::Eq
                 && satisfies(key, bound, types, seen)
                 && satisfies(value, bound, types, seen)
         }
@@ -1892,7 +2117,7 @@ impl<'a> Checker<'a> {
                 Stmt::Expr(expr) => {
                     self.expr(expr);
                 }
-                Stmt::Fn(_) | Stmt::Struct(_) | Stmt::Enum(_) | Stmt::Impl(_) => {}
+                Stmt::Fn(_) | Stmt::Struct(_) | Stmt::Enum(_) | Stmt::Impl(_) | Stmt::Trait(_) => {}
             }
             self.frames.pop();
         }
@@ -2085,8 +2310,10 @@ impl<'a> Checker<'a> {
     // Whether the method at `pos` borrows the value it is called on, with
     // `&mut self` or `&self`.
     fn borrowed_receiver(&self, pos: Pos) -> Option<bool> {
-        let Some(Method::User { name, borrow: true }) = self.resolved.methods.get(&pos) else {
-            return None;
+        let name = match self.resolved.methods.get(&pos)? {
+            Method::User { name, borrow: true } => name,
+            Method::Trait { borrow, .. } => return *borrow,
+            _ => return None,
         };
         let (_, callee) = self.functions.iter().rev().find(|(f, _)| f == name)?;
         match callee {
@@ -2878,7 +3105,9 @@ impl<'a> Checker<'a> {
         let info = types.iter().find(|s| s.name == enum_name);
         let variants = match info.map(|s| &s.kind) {
             Some(TypeKind::Enum(variants)) => Ok(variants),
-            Some(TypeKind::Struct(_)) => Err(CheckErrorKind::NotAVariant(name.to_string())),
+            Some(TypeKind::Struct(_) | TypeKind::Trait(_)) => {
+                Err(CheckErrorKind::NotAVariant(name.to_string()))
+            }
             None => Err(CheckErrorKind::UnknownType(enum_name.to_string())),
         };
         let found = variants.and_then(|variants| {
@@ -3163,8 +3392,12 @@ impl<'a> Checker<'a> {
             .ok_or_else(|| CheckErrorKind::UnknownType(ty.to_string()))?;
         match (&info.kind, variant) {
             (TypeKind::Struct(fields), None) => Ok((info, 0, fields.clone())),
-            (TypeKind::Enum(_), None) => Err(CheckErrorKind::NotAStruct(name.to_string())),
-            (TypeKind::Struct(_), Some(_)) => Err(CheckErrorKind::NotAVariant(name.to_string())),
+            (TypeKind::Enum(_) | TypeKind::Trait(_), None) => {
+                Err(CheckErrorKind::NotAStruct(name.to_string()))
+            }
+            (TypeKind::Struct(_) | TypeKind::Trait(_), Some(_)) => {
+                Err(CheckErrorKind::NotAVariant(name.to_string()))
+            }
             (TypeKind::Enum(variants), Some(variant)) => {
                 let index = (variants.iter().position(|v| v.name == variant)).ok_or_else(|| {
                     CheckErrorKind::UnknownVariant {
@@ -3306,10 +3539,10 @@ impl<'a> Checker<'a> {
             let Some((_, ty)) = bindings.iter().find(|(n, _)| n == param) else {
                 continue;
             };
-            if !satisfies(ty, *bound, self.types, &mut Vec::new()) {
+            if !satisfies(ty, bound, self.types, &mut Vec::new()) {
                 let kind = CheckErrorKind::Unsatisfied {
                     param: param.clone(),
-                    bound: *bound,
+                    bound: bound.clone(),
                     ty: ty.clone(),
                 };
                 self.error(kind, pos);
@@ -3414,7 +3647,7 @@ impl<'a> Checker<'a> {
         let right_ty = self.expr(right);
         if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
             let ty = self.join(left_ty, right_ty, value_pos(right));
-            if !satisfies(&ty, Bound::Eq, self.types, &mut Vec::new()) {
+            if !satisfies(&ty, &Bound::Eq, self.types, &mut Vec::new()) {
                 self.error(CheckErrorKind::CannotCompare(ty), pos);
             }
             return Type::Bool;
@@ -3424,7 +3657,7 @@ impl<'a> Checker<'a> {
             BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
         ) {
             let ty = self.join(left_ty, right_ty, value_pos(right));
-            if !satisfies(&ty, Bound::Ord, self.types, &mut Vec::new()) {
+            if !satisfies(&ty, &Bound::Ord, self.types, &mut Vec::new()) {
                 self.error(CheckErrorKind::CannotOrder(ty), pos);
             }
             return Type::Bool;
@@ -3530,6 +3763,9 @@ impl<'a> Checker<'a> {
                 }
                 (ty @ Type::Named(..), Access::Method { name: method, args }) => {
                     self.method(ty, method, args, receiver, *step_pos)
+                }
+                (Type::Param { name, bounds }, Access::Method { name: method, args }) => {
+                    self.trait_method(name, bounds, method, args, receiver, *step_pos)
                 }
                 (
                     ty @ (Type::Str
@@ -3716,7 +3952,7 @@ impl<'a> Checker<'a> {
         let (item, name) = (item.to_string(), ty.to_string());
         let kind = match self.types.iter().find(|s| s.name == ty).map(|s| &s.kind) {
             None => CheckErrorKind::UnknownType(name),
-            Some(TypeKind::Struct(_)) => CheckErrorKind::UnknownFunction {
+            Some(TypeKind::Struct(_) | TypeKind::Trait(_)) => CheckErrorKind::UnknownFunction {
                 function: item,
                 name,
             },
@@ -3752,7 +3988,7 @@ impl<'a> Checker<'a> {
             let is_field = info.is_some_and(|info| match &info.kind {
                 TypeKind::Struct(fields) => (fields.iter())
                     .any(|(field, ty)| field == method && matches!(ty, Type::Fn { .. })),
-                TypeKind::Enum(_) => false,
+                TypeKind::Enum(_) | TypeKind::Trait(_) => false,
             });
             let (method, name) = (method.to_string(), name.to_string());
             let kind = if is_field {
@@ -3765,7 +4001,87 @@ impl<'a> Checker<'a> {
             };
             return self.error(kind, pos);
         };
-        let Type::Fn { params, ret, .. } = callee.clone() else {
+        let callee = callee.clone();
+        let user = |borrow: Option<bool>| Method::User {
+            name: full,
+            borrow: borrow.is_some(),
+        };
+        self.method_call(ty, method, callee, user, args, receiver, pos)
+    }
+
+    // A method on a value of the type parameter `name`, which one of its
+    // `bounds` has to give.
+    fn trait_method(
+        &mut self,
+        name: String,
+        bounds: Vec<Bound>,
+        method: &str,
+        args: &[Expr],
+        receiver: Receiver,
+        pos: Pos,
+    ) -> Type {
+        let mut found: Vec<(&String, &Type)> = Vec::new();
+        let mut unknown = false;
+        for bound in &bounds {
+            let Bound::Trait(of) = bound else {
+                continue;
+            };
+            let Some(methods) = trait_methods(of, self.types) else {
+                unknown = true;
+                continue;
+            };
+            if let Some((_, ty)) = methods.iter().find(|(name, _)| name == method)
+                && !found.iter().any(|(other, _)| *other == of)
+            {
+                found.push((of, ty));
+            }
+        }
+        let callee = match found[..] {
+            [(_, callee)] => callee.clone(),
+            [] => {
+                self.args(args);
+                // The unknown trait may be the one with the method.
+                if unknown {
+                    return Type::Error;
+                }
+                let method = method.to_string();
+                return self.error(CheckErrorKind::UnknownMethod { method, name }, pos);
+            }
+            [(first, _), (second, _), ..] => {
+                self.args(args);
+                let kind = CheckErrorKind::AmbiguousMethod {
+                    method: method.to_string(),
+                    first: first.clone(),
+                    second: second.clone(),
+                };
+                return self.error(kind, pos);
+            }
+        };
+        let resolved = |borrow| Method::Trait {
+            name: method.to_string(),
+            borrow,
+        };
+        let ty = Type::Param { name, bounds };
+        self.method_call(ty, method, callee, resolved, args, receiver, pos)
+    }
+
+    // A call of a method of type `callee` on a value of type `ty`.
+    // `resolved` makes what the compiler needs from whether the method takes
+    // `&mut self` or `&self`.
+    #[allow(clippy::too_many_arguments)]
+    fn method_call(
+        &mut self,
+        ty: Type,
+        method: &str,
+        callee: Type,
+        resolved: impl FnOnce(Option<bool>) -> Method,
+        args: &[Expr],
+        receiver: Receiver,
+        pos: Pos,
+    ) -> Type {
+        let mut found = Vec::new();
+        bounds(&callee, &mut found);
+        let Type::Fn { params, ret, .. } = callee else {
             panic!("a method is a function");
         };
         let mut loans = Vec::new();
@@ -3775,21 +4091,17 @@ impl<'a> Checker<'a> {
                 if let Some((name, path)) = receiver.place() {
                     loans.extend(self.loan(name, path, mutable, pos));
                 }
-                true
+                Some(mutable)
             }
             _ => {
                 self.use_receiver(receiver, Use::Read, pos);
-                false
+                None
             }
         };
-        self.resolved
-            .methods
-            .insert(pos, Method::User { name: full, borrow });
+        self.resolved.methods.insert(pos, resolved(borrow));
         // The method may be declared for some of the types that the type
         // arguments make, as in `impl Pair<int>`.
         let receiver_ty = auto_deref(params[0].clone());
-        let mut found = Vec::new();
-        bounds(callee, &mut found);
         let mut bindings = Vec::new();
         bind(&receiver_ty, &ty, &mut bindings);
         self.expect(&substitute(&receiver_ty, &bindings), &ty, pos);
@@ -3827,7 +4139,7 @@ impl<'a> Checker<'a> {
         // A map keeps its keys in order. The type of the map becomes
         // `Error`, as a written one would, so the mistake is reported once.
         if let Some((first, _)) = entries.first()
-            && !satisfies(&key, Bound::Ord, self.types, &mut Vec::new())
+            && !satisfies(&key, &Bound::Ord, self.types, &mut Vec::new())
         {
             if !reported {
                 self.error(CheckErrorKind::CannotOrder(key), value_pos(first));
@@ -3878,7 +4190,7 @@ impl<'a> Checker<'a> {
                 if method == "reverse" {
                     (Method::Reverse, vec![], Type::Unit)
                 } else {
-                    if !satisfies(element, Bound::Ord, self.types, &mut Vec::new()) {
+                    if !satisfies(element, &Bound::Ord, self.types, &mut Vec::new()) {
                         self.error(CheckErrorKind::CannotOrder((**element).clone()), pos);
                     }
                     (Method::Sort, vec![], Type::Unit)
@@ -3886,7 +4198,7 @@ impl<'a> Checker<'a> {
             }
             (Type::Array(element), "contains") => {
                 self.use_receiver(receiver, Use::Read, pos);
-                if !satisfies(element, Bound::Eq, self.types, &mut Vec::new()) {
+                if !satisfies(element, &Bound::Eq, self.types, &mut Vec::new()) {
                     self.error(CheckErrorKind::CannotCompare((**element).clone()), pos);
                 }
                 (Method::Contains, vec![(**element).clone()], Type::Bool)
@@ -7374,5 +7686,116 @@ fn g() -> Option<bool> {{ let x: str = \"1\".to_int()?; Option::None }}"
             error("fn f() { struct P { x: int } let p: P = 1; }"),
             "1:41: expected P, found int"
         );
+    }
+
+    #[test]
+    fn traits() {
+        let shape = "trait Shape { fn area(&self) -> int; } struct P { x: int }
+            impl Shape for P { fn area(&self) -> int { self.x } } ";
+        for code in [
+            "fn f<T: Shape + Ord>(a: T, b: T) -> bool { a.area() > 1 && a < b && a == b }
+             f(P { x: 1 }, P { x: 2 })",
+            "struct H<T: Shape> { v: T } impl<T: Shape> Shape for H<T> {
+                 fn area(&self) -> int { self.v.area() }
+             }
+             fn f<T: Shape>(a: T) -> int { a.area() } f(H { v: H { v: P { x: 1 } } })",
+            "fn f<T: Shape>(a: T) -> int { a.area() } let g: fn(P) -> int = f; g(P { x: 1 })",
+            "impl Later for P { fn n(self, p: P) -> Self { p } }
+             trait Later { fn n(self, p: Self) -> Self; } P { x: 1 }.n(P { x: 2 })",
+        ] {
+            let input = format!("{shape}{code}");
+            assert_eq!(warnings(&input), Vec::<String>::new(), "{code}");
+        }
+        for (code, message) in [
+            (
+                "fn f<T: Shape>(a: T) -> int { a.area() } f(1);",
+                "3:42: T: Shape is not satisfied, int does not implement Shape",
+            ),
+            (
+                "struct B<T> { v: T } impl Shape for B<int> { fn area(&self) -> int { self.v } }
+fn f<T: Shape>(a: T) -> int { a.area() } f(B { v: true });",
+                "4:42: T: Shape is not satisfied, B<bool> does not implement Shape",
+            ),
+            (
+                "struct B<T> { v: T } impl<T: Ord> Shape for B<T> { fn area(&self) -> int { 1 } }
+fn f<T: Shape>(a: T) -> int { a.area() } f(B { v: || 1 });",
+                "4:42: T: Shape is not satisfied, B<fn() -> int> does not implement Shape",
+            ),
+            (
+                "fn f<T: Shape>(a: T) -> int { a.area() } fn g<U: Ord>(u: U) -> int { f(u) }",
+                "3:70: T: Shape is not satisfied, U does not implement Shape",
+            ),
+            (
+                "fn f<T: Shape>(a: T) -> bool { a == a }",
+                "3:34: cannot compare values of type T",
+            ),
+            (
+                "fn f<T: Ord>(a: T) -> int { a.area() }",
+                "3:31: no method area on T",
+            ),
+            (
+                "fn f<T: Shape>(a: T) -> int { a.area(1) }",
+                "3:33: area expects 0 arguments, got 1",
+            ),
+            (
+                "trait Flat { fn area(&self) -> int; }
+fn f<T: Shape + Flat>(a: T) -> int { a.area() }",
+                "4:40: area is in both Shape and Flat",
+            ),
+            (
+                "fn f<T: Shap>(a: T) -> int { a.area() } f(1);",
+                "3:9: unknown trait Shap",
+            ),
+            ("fn f(_a: Shape) {}", "3:10: Shape is a trait, not a type"),
+            ("trait P {}", "3:7: duplicate type: P"),
+            ("trait Ord {}", "3:7: Ord is a built-in trait"),
+            (
+                "trait D { fn d(self); fn d(self); }",
+                "3:26: duplicate function: D::d",
+            ),
+        ] {
+            let input = format!("{}\n{code}", shape.trim_end());
+            assert_eq!(error(&input), message, "{code}");
+        }
+    }
+
+    #[test]
+    fn trait_impl_errors() {
+        for (code, expected) in [
+            ("impl A for P {}", vec!["2:12: P does not implement a of A"]),
+            (
+                "impl A for P { fn a(&self) -> str { \"\" } fn b(self) {} }",
+                vec![
+                    "2:19: a of A has type fn(&P) -> int, found fn(&P) -> str",
+                    "2:45: no method b in trait A",
+                ],
+            ),
+            (
+                "impl A for P { fn a(self) -> int { 1 } }",
+                vec!["2:19: a of A has type fn(&P) -> int, found fn(P) -> int"],
+            ),
+            (
+                "impl A for P { fn a(p: &P) -> int { p.x } }",
+                vec!["2:19: a of A takes self"],
+            ),
+            (
+                "impl A for P { fn a(&self) -> int { 1 } } impl A for P { fn a(&self) -> int { 2 } }",
+                vec!["2:54: A is already implemented for P"],
+            ),
+            (
+                "impl A for P { fn a(&self) -> int { 1 } } impl P { fn a(&self) -> int { 2 } }",
+                vec!["2:55: duplicate function: P::a"],
+            ),
+            ("impl B for P {}", vec!["2:6: unknown trait B"]),
+            ("impl P for P {}", vec!["2:6: unknown trait P"]),
+            ("impl Ord for P {}", vec!["2:6: Ord is a built-in trait"]),
+            (
+                "impl A for P { fn a(&self) -> Foo { 1 } }",
+                vec!["2:31: unknown type: Foo"],
+            ),
+        ] {
+            let input = format!("trait A {{ fn a(&self) -> int; }} struct P {{ x: int }}\n{code}");
+            assert_eq!(errors(&input), expected, "{code}");
+        }
     }
 }

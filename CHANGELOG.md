@@ -5,6 +5,11 @@
 ### Added
 - Methods of `float`: `floor`, `ceil` and `round`, which rounds a half away from zero, return a whole number as a float, and `sqrt` returns the square root and stops the program if the number is negative
 - `abs` of an int or a float, which returns the absolute value
+- Traits: `trait Shape { fn area(&self) -> int; }`, implemented for structs and enums with `impl Shape for Rect { ... }`, let a function with a bound `T: Shape` call `x.area()` on a value of `T`
+- Several bounds on a type parameter, as in `T: Shape + Ord`
+
+### Changed
+- `trait` is now a keyword, so it can no longer be a name
 
 ### Fixed
 - A syntax error inside braces, as in `match x { 1.5 => 1 }` or `struct P { x: int; y: int }`, no longer also reports the closing `}` or the rest of the braces

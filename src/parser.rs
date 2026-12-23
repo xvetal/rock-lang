@@ -2,8 +2,8 @@ use std::{fmt, mem};
 
 use crate::ast::{
     Access, Arm, BinaryOp, Block, Bound, EnumDecl, Expr, ExprKind, Field, FnDecl, ImplDecl,
-    LogicalOp, MAP, Param, Pattern, PatternKind, Program, Stmt, StructDecl, Type, UnaryOp, Variant,
-    has_method, is_call, qualified_name,
+    LogicalOp, MAP, Param, Pattern, PatternKind, Program, Signature, Stmt, StructDecl, TraitDecl,
+    Type, UnaryOp, Variant, has_method, is_call, qualified_name,
 };
 use crate::lexer::{Located, Piece, Pos, Token};
 
@@ -27,7 +27,6 @@ pub enum ParseErrorKind {
     FloatPattern,
     EmptyRange,
     DuplicateTypeParam(String),
-    UnknownBound(String),
     ReturnOutsideFn,
     TryOutsideFn,
     SelfOutsideMethod,
@@ -63,9 +62,6 @@ impl fmt::Display for ParseErrorKind {
             ParseErrorKind::DuplicateTypeParam(name) => {
                 write!(f, "type parameter {name} is declared twice")
             }
-            ParseErrorKind::UnknownBound(name) => {
-                write!(f, "unknown bound {name}, expected Eq or Ord")
-            }
             ParseErrorKind::ReturnOutsideFn => write!(f, "'return' outside of a function"),
             ParseErrorKind::TryOutsideFn => write!(f, "'?' outside of a function"),
             ParseErrorKind::SelfOutsideMethod => write!(f, "'self' outside of a method"),
@@ -100,8 +96,9 @@ pub struct Parser {
     // `x {` starts the body, not a struct literal.
     struct_literals: bool,
     type_names: Vec<(Type, Pos)>,
+    trait_names: Vec<(String, Pos)>,
     // The type parameters of the declaration being parsed.
-    type_params: Vec<(String, Option<Bound>)>,
+    type_params: Vec<(String, Vec<Bound>)>,
     // The type of the `impl` block being parsed, which `Self` stands for.
     self_type: Option<Type>,
     names: Vec<Name>,
@@ -123,6 +120,7 @@ impl Parser {
             in_loop: false,
             struct_literals: true,
             type_names: Vec::new(),
+            trait_names: Vec::new(),
             type_params: Vec::new(),
             self_type: None,
             names: Vec::new(),
@@ -150,6 +148,7 @@ impl Parser {
                 stmts,
                 expr,
                 type_names: self.type_names,
+                trait_names: self.trait_names,
             })
         } else {
             Err(self.errors)
@@ -184,6 +183,7 @@ impl Parser {
                 Token::Struct => self.declaration(top_level, Self::struct_decl),
                 Token::Enum => self.declaration(top_level, Self::enum_decl),
                 Token::Impl => self.declaration(top_level, Self::impl_decl),
+                Token::Trait => self.declaration(top_level, Self::trait_decl),
                 _ => match self.expr() {
                     Ok(value) => {
                         let pos = self.peek_pos();
@@ -223,9 +223,13 @@ impl Parser {
                 },
             };
             match stmt {
-                Ok(stmt @ (Stmt::Fn(_) | Stmt::Struct(_) | Stmt::Enum(_) | Stmt::Impl(_)))
-                    if !top_level =>
-                {
+                Ok(
+                    stmt @ (Stmt::Fn(_)
+                    | Stmt::Struct(_)
+                    | Stmt::Enum(_)
+                    | Stmt::Impl(_)
+                    | Stmt::Trait(_)),
+                ) if !top_level => {
                     self.items.push(stmt);
                 }
                 Ok(stmt) => {
@@ -279,9 +283,10 @@ impl Parser {
                 (Token::LBrace, _) => depth += 1,
                 (Token::RBrace, _) if depth == 0 => break,
                 (Token::RBrace, _) => depth -= 1,
-                (token @ (Token::Fn | Token::Struct | Token::Enum), Some(Token::Ident(name)))
-                    if depth == 0 =>
-                {
+                (
+                    token @ (Token::Fn | Token::Struct | Token::Enum | Token::Trait),
+                    Some(Token::Ident(name)),
+                ) if depth == 0 => {
                     found.push((*token == Token::Fn, name.clone()));
                 }
                 _ => {}
@@ -404,6 +409,7 @@ impl Parser {
                 | Token::Struct
                 | Token::Enum
                 | Token::Impl
+                | Token::Trait
         );
         // If the statement fails on its first token, skip that token,
         // otherwise the same error would repeat forever.
@@ -422,7 +428,11 @@ impl Parser {
                     self.advance();
                     return;
                 }
-                Token::Let | Token::Struct | Token::Enum | Token::Impl if can_stop => return,
+                Token::Let | Token::Struct | Token::Enum | Token::Impl | Token::Trait
+                    if can_stop =>
+                {
+                    return;
+                }
                 // Without a name it is a function type or an anonymous function.
                 Token::Fn if can_stop && next != Some(&Token::LParen) => return,
                 _ => {}
@@ -515,23 +525,11 @@ impl Parser {
         receiver: Option<&Type>,
     ) -> Result<FnDecl, ParseError> {
         self.expect(Token::LParen, "'('")?;
-        let mut receiver = receiver.filter(|_| self.takes_self());
-        let method = receiver.is_some();
-        let params = self.list(Token::RParen, |p| match receiver.take() {
-            Some(ty) => p.self_param(ty),
-            None => p.param(),
-        })?;
-        // Only a declared function can return a reference, as the checker
-        // knows from its parameters where the reference leads.
-        let ret = if self.peek() == &Token::Arrow {
-            self.advance();
-            self.binding_type()?
-        } else {
-            Type::Unit
-        };
+        let receiver = receiver.filter(|_| self.takes_self());
+        let (params, ret) = self.signature(receiver)?;
         self.expect(Token::LBrace, "'{'")?;
         self.in_fn = true;
-        self.in_method = method;
+        self.in_method = receiver.is_some();
         let outer = self.names.len();
         self.names.push(Name::Body);
         (self.names).extend(params.iter().map(|p| Name::Var(p.name.clone())));
@@ -547,6 +545,24 @@ impl Parser {
             ret,
             body,
         })
+    }
+
+    // The parameters after `(`, the first one `self` if there is a
+    // `receiver`, and the return type.
+    fn signature(&mut self, mut receiver: Option<&Type>) -> Result<(Vec<Param>, Type), ParseError> {
+        let params = self.list(Token::RParen, |p| match receiver.take() {
+            Some(ty) => p.self_param(ty),
+            None => p.param(),
+        })?;
+        // Only a declared function can return a reference, as the checker
+        // knows from its parameters where the reference leads.
+        let ret = if self.peek() == &Token::Arrow {
+            self.advance();
+            self.binding_type()?
+        } else {
+            Type::Unit
+        };
+        Ok((params, ret))
     }
 
     // Whether the parameters start with `self`, `mut self`, `&self` or
@@ -587,8 +603,6 @@ impl Parser {
         })
     }
 
-    // A broken method, or anything else in the block, is skipped as a
-    // statement would be, so the methods after it are still parsed.
     fn impl_decl(&mut self) -> Result<Stmt, ParseError> {
         self.advance();
         let result = self.type_params().and_then(|_| self.impl_body());
@@ -598,22 +612,89 @@ impl Parser {
     }
 
     fn impl_body(&mut self) -> Result<Stmt, ParseError> {
-        let pos = self.peek_pos();
-        let name = self.ident("type name after 'impl'")?;
+        let mut of = None;
+        let mut pos = self.peek_pos();
+        let mut name = self.ident("type or trait name after 'impl'")?;
+        if self.peek() == &Token::For {
+            self.advance();
+            of = Some(self.trait_name(name, pos));
+            pos = self.peek_pos();
+            name = self.ident("type name after 'for'")?;
+        }
         let name = self.type_name(name);
         let ty = self.named_type(name.clone(), pos)?;
         self.self_type = Some(ty.clone());
+        let methods = self.fn_list(|p| p.function(Some(&ty)))?;
+        Ok(Stmt::Impl(ImplDecl {
+            of,
+            name,
+            pos,
+            ty,
+            methods,
+        }))
+    }
+
+    fn trait_decl(&mut self) -> Result<Stmt, ParseError> {
+        self.advance();
+        let pos = self.peek_pos();
+        let name = self.ident("trait name after 'trait'")?;
+        let name = self.type_name(name);
+        let ty = Type::Param {
+            name: "Self".to_string(),
+            bounds: vec![Bound::Trait(name.clone())],
+        };
+        self.self_type = Some(ty.clone());
+        let methods = self.fn_list(|p| p.trait_method(&ty));
+        self.self_type = None;
+        Ok(Stmt::Trait(TraitDecl {
+            name,
+            pos,
+            methods: methods?,
+        }))
+    }
+
+    // `fn area(&self) -> int;`
+    fn trait_method(&mut self, receiver: &Type) -> Result<Signature, ParseError> {
+        self.advance();
+        let pos = self.peek_pos();
+        let name = self.ident("function name after 'fn'")?;
+        self.expect(Token::LParen, "'('")?;
+        // The type of `self` is what a call finds the method by.
+        if !self.takes_self() {
+            return Err(ParseErrorKind::Expected {
+                what: "'self'",
+                found: self.peek().clone(),
+            }
+            .at(self.peek_pos()));
+        }
+        let (params, ret) = self.signature(Some(receiver))?;
+        self.expect(Token::Semicolon, "';'")?;
+        let ty = Type::Fn {
+            params: params.into_iter().map(|p| p.ty).collect(),
+            ret: Box::new(ret),
+            mutable: false,
+        };
+        Ok(Signature { name, pos, ty })
+    }
+
+    // The functions in the braces of `impl` or `trait`. A broken one, or
+    // anything else in the block, is skipped as a statement would be, so
+    // the functions after it are still parsed.
+    fn fn_list<T>(
+        &mut self,
+        mut function: impl FnMut(&mut Self) -> Result<T, ParseError>,
+    ) -> Result<Vec<T>, ParseError> {
         self.expect(Token::LBrace, "'{'")?;
-        let mut methods = Vec::new();
+        let mut functions = Vec::new();
         loop {
             let start = self.pos;
             match self.peek() {
                 Token::RBrace => {
                     self.advance();
-                    return Ok(Stmt::Impl(ImplDecl { name, pos, methods }));
+                    return Ok(functions);
                 }
-                Token::Fn => match self.function(Some(&ty)) {
-                    Ok(method) => methods.push(method),
+                Token::Fn => match function(self) {
+                    Ok(function) => functions.push(function),
                     Err(error) => self.recover(error, start),
                 },
                 other => {
@@ -630,6 +711,14 @@ impl Parser {
                 }
             }
         }
+    }
+
+    // The checker reports a name that is not that of a trait, which may be
+    // declared later.
+    fn trait_name(&mut self, name: String, pos: Pos) -> String {
+        let name = self.type_name(name);
+        self.trait_names.push((name.clone(), pos));
+        name
     }
 
     fn struct_decl(&mut self) -> Result<Stmt, ParseError> {
@@ -670,10 +759,10 @@ impl Parser {
         result
     }
 
-    // `<A, B: Ord>` after the name of a declaration, which makes `A` and `B`
+    // `<A, B: Shape + Ord>` after the name of a declaration, which makes `A` and `B`
     // types until its end. A method cannot reuse a type parameter of its
     // `impl`, which its parameters may already have.
-    fn type_params(&mut self) -> Result<Vec<(String, Option<Bound>)>, ParseError> {
+    fn type_params(&mut self) -> Result<Vec<(String, Vec<Bound>)>, ParseError> {
         if self.peek() != &Token::Lt {
             return Ok(Vec::new());
         }
@@ -684,21 +773,21 @@ impl Parser {
             if p.type_params.iter().any(|(n, _)| *n == name) {
                 return Err(ParseErrorKind::DuplicateTypeParam(name).at(pos));
             }
-            let bound = if p.peek() == &Token::Colon {
+            let mut bounds = Vec::new();
+            let mut more = p.peek() == &Token::Colon;
+            while more {
                 p.advance();
                 let pos = p.peek_pos();
-                match p.ident("bound")?.as_str() {
-                    "Eq" => Some(Bound::Eq),
-                    "Ord" => Some(Bound::Ord),
-                    other => {
-                        return Err(ParseErrorKind::UnknownBound(other.to_string()).at(pos));
-                    }
-                }
-            } else {
-                None
-            };
-            p.type_params.push((name.clone(), bound));
-            Ok((name, bound))
+                let name = p.ident("bound")?;
+                bounds.push(match name.as_str() {
+                    "Eq" => Bound::Eq,
+                    "Ord" => Bound::Ord,
+                    _ => Bound::Trait(p.trait_name(name, pos)),
+                });
+                more = p.peek() == &Token::Plus;
+            }
+            p.type_params.push((name.clone(), bounds.clone()));
+            Ok((name, bounds))
         })?;
         Ok(params)
     }
@@ -813,7 +902,10 @@ impl Parser {
                 "Range" => Ok(Type::Range),
                 MAP => self.map_type(name, pos),
                 _ => match self.type_params.iter().find(|(n, _)| *n == name) {
-                    Some(&(_, bound)) => Ok(Type::Param { name, bound }),
+                    Some((_, bounds)) => Ok(Type::Param {
+                        name,
+                        bounds: bounds.clone(),
+                    }),
                     None => self.named_type(name, pos),
                 },
             },
@@ -1892,7 +1984,7 @@ impl Parser {
     fn self_name(&self, pos: Pos) -> Result<String, ParseError> {
         match self.self_type(pos)? {
             Type::Named(name, _) => Ok(name),
-            _ => unreachable!("an impl block is for a struct or an enum"),
+            _ => unreachable!("a trait has no expressions"),
         }
     }
 
@@ -2334,6 +2426,10 @@ mod tests {
             Stmt::Impl(decl) => {
                 decl.pos = NO_POS;
                 decl.methods.iter_mut().for_each(strip_fn);
+            }
+            Stmt::Trait(decl) => {
+                decl.pos = NO_POS;
+                decl.methods.iter_mut().for_each(|m| m.pos = NO_POS);
             }
             Stmt::Struct(decl) => {
                 decl.pos = NO_POS;
@@ -2892,7 +2988,8 @@ mod tests {
                     pos: NO_POS
                 })],
                 expr: None,
-                type_names: vec![]
+                type_names: vec![],
+                trait_names: vec![]
             })
         );
     }
@@ -2904,7 +3001,8 @@ mod tests {
             Ok(Program {
                 stmts: vec![Stmt::Expr(if_expr(var("x"), block(vec![], None), None))],
                 expr: Some(array(vec![int(1)])),
-                type_names: vec![]
+                type_names: vec![],
+                trait_names: vec![]
             })
         );
         assert_eq!(
@@ -3225,7 +3323,8 @@ mod tests {
                     None
                 ))],
                 expr: Some(int(2)),
-                type_names: vec![]
+                type_names: vec![],
+                trait_names: vec![]
             })
         );
     }
@@ -3348,7 +3447,8 @@ mod tests {
                     None
                 ))],
                 expr: Some(int(2)),
-                type_names: vec![]
+                type_names: vec![],
+                trait_names: vec![]
             })
         );
     }
@@ -3369,7 +3469,8 @@ mod tests {
                     pos: NO_POS
                 })],
                 expr: None,
-                type_names: vec![]
+                type_names: vec![],
+                trait_names: vec![]
             })
         );
     }
@@ -3391,7 +3492,8 @@ mod tests {
                     pos: NO_POS
                 })],
                 expr: None,
-                type_names: vec![]
+                type_names: vec![],
+                trait_names: vec![]
             })
         );
         assert!(parse_program("*p.x() = 1;").is_ok());
@@ -3411,7 +3513,8 @@ mod tests {
                     pos: NO_POS
                 })],
                 expr: None,
-                type_names: vec![]
+                type_names: vec![],
+                trait_names: vec![]
             })
         );
         // The call ends at the last method, which the receiver comes before.
@@ -3431,7 +3534,8 @@ mod tests {
                     pos: NO_POS
                 })],
                 expr: None,
-                type_names: vec![]
+                type_names: vec![],
+                trait_names: vec![]
             })
         );
         // `*` writes through what `f().r` gives, so the call takes the field
@@ -3452,7 +3556,8 @@ mod tests {
                     pos: NO_POS
                 })],
                 expr: None,
-                type_names: vec![]
+                type_names: vec![],
+                trait_names: vec![]
             })
         );
         // The checker tells whether `p.x` holds a reference.
@@ -3470,7 +3575,8 @@ mod tests {
                     pos: NO_POS
                 })],
                 expr: None,
-                type_names: vec![]
+                type_names: vec![],
+                trait_names: vec![]
             })
         );
     }
@@ -3494,7 +3600,8 @@ mod tests {
                     pos: NO_POS
                 })],
                 expr: None,
-                type_names: vec![]
+                type_names: vec![],
+                trait_names: vec![]
             })
         );
     }
@@ -3527,7 +3634,8 @@ mod tests {
                     })
                 ],
                 expr: None,
-                type_names: vec![]
+                type_names: vec![],
+                trait_names: vec![]
             })
         );
         for (input, op) in [("x += 1;", Add), ("x *= 1;", Mul), ("x /= 1;", Div)] {
@@ -3575,7 +3683,8 @@ mod tests {
                     })
                 ],
                 expr: None,
-                type_names: vec![]
+                type_names: vec![],
+                trait_names: vec![]
             })
         );
     }
@@ -3675,7 +3784,8 @@ mod tests {
                     value: var("t")
                 }],
                 expr: None,
-                type_names: vec![]
+                type_names: vec![],
+                trait_names: vec![]
             })
         );
         let item = Stmt::LetPattern {
@@ -3808,7 +3918,8 @@ mod tests {
             Ok(Program {
                 stmts: vec![Stmt::Expr(while_expr(var("c"), block(vec![], None)))],
                 expr: Some(int(1)),
-                type_names: vec![]
+                type_names: vec![],
+                trait_names: vec![]
             })
         );
     }
@@ -3902,7 +4013,8 @@ mod tests {
                     block(vec![], None)
                 ))],
                 expr: Some(int(1)),
-                type_names: vec![]
+                type_names: vec![],
+                trait_names: vec![]
             })
         );
     }
@@ -3919,7 +4031,8 @@ mod tests {
                     block(vec![], Some(bin(Add, var("a"), var("b"))))
                 )],
                 expr: Some(call("add", vec![int(1), int(2)])),
-                type_names: vec![]
+                type_names: vec![],
+                trait_names: vec![]
             })
         );
     }
@@ -3931,7 +4044,8 @@ mod tests {
             Ok(Program {
                 stmts: vec![fn_decl("zero", &[], Type::Int, block(vec![], Some(int(0))))],
                 expr: None,
-                type_names: vec![]
+                type_names: vec![],
+                trait_names: vec![]
             })
         );
     }
@@ -3948,7 +4062,8 @@ mod tests {
                     block(vec![Stmt::Expr(ret(Some(int(1))))], None)
                 )],
                 expr: None,
-                type_names: vec![]
+                type_names: vec![],
+                trait_names: vec![]
             })
         );
     }
@@ -3965,7 +4080,8 @@ mod tests {
                     block(vec![], Some(ret(None)))
                 )],
                 expr: None,
-                type_names: vec![]
+                type_names: vec![],
+                trait_names: vec![]
             })
         );
     }
@@ -3982,7 +4098,8 @@ mod tests {
                     block(vec![Stmt::Expr(ret(Some(bin(Add, int(1), int(2)))))], None)
                 )],
                 expr: None,
-                type_names: vec![]
+                type_names: vec![],
+                trait_names: vec![]
             })
         );
     }
@@ -4072,7 +4189,8 @@ mod tests {
                     block(vec![], Some(call("f", vec![var("x")])))
                 )],
                 expr: None,
-                type_names: vec![]
+                type_names: vec![],
+                trait_names: vec![]
             })
         );
     }
@@ -4093,7 +4211,8 @@ mod tests {
             Ok(Program {
                 stmts: vec![Stmt::Fn(expected)],
                 expr: None,
-                type_names: vec![]
+                type_names: vec![],
+                trait_names: vec![]
             })
         );
     }
@@ -4126,7 +4245,8 @@ mod tests {
                     }),
                 ],
                 expr: None,
-                type_names: vec![(named("P"), NO_POS)]
+                type_names: vec![(named("P"), NO_POS)],
+                trait_names: vec![]
             })
         );
     }
@@ -4151,7 +4271,8 @@ mod tests {
                     fields: vec![field("r", false), field("m", true)],
                 })],
                 expr: None,
-                type_names: vec![]
+                type_names: vec![],
+                trait_names: vec![]
             })
         );
         let misplaced = "a reference can only be the type of a parameter, a variable, a struct field or what a function returns";
@@ -4188,7 +4309,8 @@ mod tests {
                     ],
                 })],
                 expr: None,
-                type_names: vec![(named("Shape"), NO_POS), (named("Shape"), NO_POS)]
+                type_names: vec![(named("Shape"), NO_POS), (named("Shape"), NO_POS)],
+                trait_names: vec![]
             })
         );
         assert_eq!(
@@ -4473,7 +4595,8 @@ mod tests {
                     pos: NO_POS
                 })],
                 expr: None,
-                type_names: vec![]
+                type_names: vec![],
+                trait_names: vec![]
             })
         );
         let ref_int = |mutable| Type::Ref {
@@ -4495,7 +4618,8 @@ mod tests {
                     block(vec![], None)
                 )],
                 expr: None,
-                type_names: vec![]
+                type_names: vec![],
+                trait_names: vec![]
             })
         );
         assert_eq!(
@@ -4509,7 +4633,8 @@ mod tests {
                     pos: NO_POS
                 }],
                 expr: None,
-                type_names: vec![]
+                type_names: vec![],
+                trait_names: vec![]
             })
         );
     }
@@ -4568,12 +4693,15 @@ mod tests {
             ),
             Ok(Program {
                 stmts: vec![Stmt::Impl(ImplDecl {
+                    of: None,
                     name: "P".to_string(),
                     pos: NO_POS,
+                    ty: named("P"),
                     methods: vec![len, add, new, inc, get],
                 })],
                 expr: None,
-                type_names: vec![(named("P"), NO_POS), (named("P"), NO_POS)]
+                type_names: vec![(named("P"), NO_POS), (named("P"), NO_POS)],
+                trait_names: vec![]
             })
         );
     }
@@ -4588,7 +4716,7 @@ mod tests {
         .unwrap();
         let param = |name: &str| Type::Param {
             name: name.to_string(),
-            bound: None,
+            bounds: Vec::new(),
         };
         let [
             Stmt::Enum(o),
@@ -4600,11 +4728,11 @@ mod tests {
         else {
             panic!("expected four declarations and a let");
         };
-        assert_eq!(o.type_params, [("T".to_string(), None)]);
+        assert_eq!(o.type_params, [("T".to_string(), vec![])]);
         assert_eq!(o.variants[0].fields, [param("T")]);
         assert_eq!(
             p.type_params,
-            [("A".to_string(), None), ("B".to_string(), None)]
+            [("A".to_string(), vec![]), ("B".to_string(), vec![])]
         );
         assert_eq!(
             p.fields[1].ty,
@@ -4645,9 +4773,9 @@ mod tests {
             "impl<T: Eq> P<T> { fn f<U>(self, u: U) {} } fn g<A: Ord, B>(a: A, b: B) {}",
         )
         .unwrap();
-        let param = |name: &str, bound| Type::Param {
+        let param = |name: &str, bound: Option<Bound>| Type::Param {
             name: name.to_string(),
-            bound,
+            bounds: bound.into_iter().collect(),
         };
         let [Stmt::Impl(methods), Stmt::Fn(g)] = &program.stmts[..] else {
             panic!("expected an impl and a function");
@@ -4676,10 +4804,13 @@ mod tests {
         let key = Box::new(param("K", Some(Bound::Ord)));
         assert_eq!(
             s.type_params,
-            [("K".to_string(), Some(Bound::Ord)), ("V".to_string(), None)]
+            [
+                ("K".to_string(), vec![Bound::Ord]),
+                ("V".to_string(), vec![])
+            ]
         );
         assert_eq!(s.fields[0].ty, Type::Map(key, Box::new(param("V", None))));
-        assert_eq!(e.type_params, [("T".to_string(), Some(Bound::Eq))]);
+        assert_eq!(e.type_params, [("T".to_string(), vec![Bound::Eq])]);
         assert_eq!(e.variants[0].fields, [param("T", Some(Bound::Eq))]);
     }
 
@@ -4924,7 +5055,8 @@ mod tests {
             Ok(Program {
                 stmts: vec![],
                 expr: None,
-                type_names: vec![]
+                type_names: vec![],
+                trait_names: vec![]
             })
         );
     }
@@ -4936,7 +5068,8 @@ mod tests {
             Ok(Program {
                 stmts: vec![let_stmt("x", bin(Add, int(1), int(2)))],
                 expr: None,
-                type_names: vec![]
+                type_names: vec![],
+                trait_names: vec![]
             })
         );
     }
@@ -4954,7 +5087,8 @@ mod tests {
                     pos: NO_POS
                 }],
                 expr: None,
-                type_names: vec![]
+                type_names: vec![],
+                trait_names: vec![]
             })
         );
     }
@@ -4972,7 +5106,8 @@ mod tests {
                     pos: NO_POS
                 }],
                 expr: None,
-                type_names: vec![]
+                type_names: vec![],
+                trait_names: vec![]
             })
         );
     }
@@ -4984,7 +5119,8 @@ mod tests {
             Ok(Program {
                 stmts: vec![let_stmt("x", int(1)), let_stmt("y", var("x"))],
                 expr: Some(var("y")),
-                type_names: vec![]
+                type_names: vec![],
+                trait_names: vec![]
             })
         );
     }
@@ -4996,7 +5132,8 @@ mod tests {
             Ok(Program {
                 stmts: vec![Stmt::Expr(bin(Add, int(1), int(2)))],
                 expr: None,
-                type_names: vec![]
+                type_names: vec![],
+                trait_names: vec![]
             })
         );
     }
@@ -5012,7 +5149,8 @@ mod tests {
                     Stmt::Expr(var("x")),
                 ],
                 expr: Some(bin(Add, var("x"), int(1))),
-                type_names: vec![]
+                type_names: vec![],
+                trait_names: vec![]
             })
         );
     }
@@ -5884,7 +6022,11 @@ mod tests {
     fn impl_errors() {
         assert_eq!(
             parse_program("impl {}"),
-            Err(at(expected("type name after 'impl'", Token::LBrace), 1, 6))
+            Err(at(
+                expected("type or trait name after 'impl'", Token::LBrace),
+                1,
+                6
+            ))
         );
         assert_eq!(
             parse_program("impl P { fn f(x: int, self) {} }"),
@@ -5997,11 +6139,7 @@ mod tests {
         );
         assert_eq!(
             errors("impl<T> {}")[0],
-            "1:9: expected type name after 'impl', found '{'"
-        );
-        assert_eq!(
-            errors("fn f<T: Hash>() {}")[0],
-            "1:9: unknown bound Hash, expected Eq or Ord"
+            "1:9: expected type or trait name after 'impl', found '{'"
         );
         assert_eq!(
             errors("fn f<T: 1>() {}")[0],
@@ -6025,7 +6163,7 @@ mod tests {
         );
         assert_eq!(
             errors("impl Self {}")[0],
-            "1:6: expected type name after 'impl', found 'Self'"
+            "1:6: expected type or trait name after 'impl', found 'Self'"
         );
         assert_eq!(
             errors("let Self = 1;")[0],
@@ -6217,5 +6355,91 @@ mod tests {
             errors("while c { || { break; }; }")[0],
             "1:16: 'break' outside of a loop"
         );
+    }
+
+    #[test]
+    fn traits() {
+        let program = parse_program(
+            "trait Shape { fn area(&self) -> int; fn best(self, other: Self) -> Self; }
+             impl<T: Shape + Ord> Shape for Stack<T> { fn area(&self) -> int { 1 } }",
+        )
+        .unwrap();
+        let [Stmt::Trait(shape), Stmt::Impl(stack)] = &program.stmts[..] else {
+            panic!("expected a trait and an impl");
+        };
+        let param = |name: &str, bounds| Type::Param {
+            name: name.to_string(),
+            bounds,
+        };
+        let of_shape = Bound::Trait("Shape".to_string());
+        let itself = param("Self", vec![of_shape.clone()]);
+        let methods: Vec<_> = (shape.methods.iter())
+            .map(|m| (m.name.as_str(), m.ty.clone()))
+            .collect();
+        let method = |params, ret| Type::Fn {
+            params,
+            ret: Box::new(ret),
+            mutable: false,
+        };
+        let by_ref = Type::Ref {
+            target: Box::new(itself.clone()),
+            mutable: false,
+        };
+        assert_eq!(
+            methods,
+            [
+                ("area", method(vec![by_ref], Type::Int)),
+                ("best", method(vec![itself.clone(), itself.clone()], itself))
+            ]
+        );
+        assert_eq!(stack.of.as_deref(), Some("Shape"));
+        assert_eq!(stack.name, "Stack");
+        let t = param("T", vec![of_shape, Bound::Ord]);
+        assert_eq!(stack.ty, Type::Named("Stack".to_string(), vec![t]));
+        let names: Vec<_> = (program.trait_names.iter())
+            .map(|(name, pos)| (name.as_str(), pos.line, pos.col))
+            .collect();
+        assert_eq!(names, [("Shape", 2, 22), ("Shape", 2, 35)]);
+    }
+
+    #[test]
+    fn trait_errors() {
+        for (input, expected) in [
+            (
+                "trait {}",
+                vec!["1:7: expected trait name after 'trait', found '{'"],
+            ),
+            ("trait Into<T> {}", vec!["1:11: expected '{', found '<'"]),
+            (
+                "trait A { fn a(); fn b(x: int); fn c(self) { 1 } fn d(self) }",
+                vec![
+                    "1:16: expected 'self', found ')'",
+                    "1:24: expected 'self', found 'x'",
+                    "1:44: expected ';', found '{'",
+                    "1:61: expected ';', found '}'",
+                ],
+            ),
+            (
+                "trait A { let x = 1; }",
+                vec!["1:11: expected 'fn' or '}', found 'let'"],
+            ),
+            (
+                "impl A for {}",
+                vec!["1:12: expected type name after 'for', found '{'"],
+            ),
+            (
+                "fn f<T: A +>(x: T) {}",
+                vec!["1:12: expected bound, found '>'"],
+            ),
+            (
+                "let x = 1 trait {}",
+                vec![
+                    "1:11: expected ';', found 'trait'",
+                    "1:17: expected trait name after 'trait', found '{'",
+                ],
+            ),
+        ] {
+            assert_eq!(errors(input), expected, "{input}");
+        }
     }
 }
