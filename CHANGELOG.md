@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.31.0] - 2026-12-23
+
 ### Added
 - The type `float` of 64-bit numbers with literals such as `1.5`, `+ - * / %`, unary minus, compound assignment and comparisons; floats and ints do not mix in arithmetic, and floats are printed with a dot, as in `3.0`; division by zero and a result that is too large stop the program with an error, so a float is never NaN or infinite and can be sorted, be a map key and stand for `T: Ord`
 - Conversions to and from `float`: `n.to_float()` of an int, `x.to_int()`, which drops the fraction and stops the program if the result does not fit in an `int`, `x.to_str()`, and `s.to_float()`, which returns `Option::Some` of the number that the string writes, such as `"1.5"` or `"-2"`, or `Option::None`
