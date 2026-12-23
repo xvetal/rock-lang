@@ -2,8 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::ast::{
-    Access, Arm, BinaryOp, Block, Bound, Expr, ExprKind, FnDecl, ImplDecl, MAP, Param, Pattern,
-    PatternKind, Program, Stmt, Type, UnaryOp, is_call, name_id, qualified_name, written,
+    ARRAY, Access, Arm, BUILTIN_TYPES, BinaryOp, Block, Bound, Expr, ExprKind, FnDecl, ImplDecl,
+    MAP, Param, Pattern, PatternKind, Program, Stmt, Type, UnaryOp, is_call, name_id,
+    qualified_name, written,
 };
 use crate::coverage::{Case, Cases, Pat, Search, Witness};
 use crate::lexer::Pos;
@@ -66,6 +67,11 @@ pub enum CheckErrorKind {
     AlreadyImplemented {
         of: String,
         name: String,
+    },
+    // A trait has a method that a built-in type already has.
+    BuiltinMethod {
+        method: String,
+        ty: Type,
     },
     NotImplemented {
         method: String,
@@ -272,6 +278,9 @@ impl fmt::Display for CheckErrorKind {
             CheckErrorKind::TraitAsType(name) => write!(f, "{name} is a trait, not a type"),
             CheckErrorKind::AlreadyImplemented { of, name } => {
                 write!(f, "{of} is already implemented for {name}")
+            }
+            CheckErrorKind::BuiltinMethod { method, ty } => {
+                write!(f, "{ty} already has a method {method}")
             }
             CheckErrorKind::NotImplemented { method, of, name } => {
                 write!(f, "{name} does not implement {method} of {of}")
@@ -534,9 +543,10 @@ struct TypeInfo {
     params: Vec<(String, Vec<Bound>)>,
     kind: TypeKind,
     pos: Pos,
-    // The traits that `impl Shape for Pair<int, T>` blocks implement, each
-    // with the type arguments there.
-    impls: Vec<(String, Vec<Type>)>,
+    // The types that a trait is implemented for, such as `Pair<int, T>` in
+    // `impl Shape for Pair<int, T>`, with no two of the same `impl_name`, as
+    // a call finds the method by it when the program runs.
+    impls: Vec<Type>,
 }
 
 #[derive(Debug, Clone)]
@@ -957,7 +967,7 @@ fn declare_types(program: &Program, env: &Env) -> (Vec<TypeInfo>, Vec<CheckError
             _ => continue,
         };
         let name = name.clone();
-        if ["int", "float", "bool", "str", "char", "Range", MAP].contains(&name.as_str()) {
+        if BUILTIN_TYPES.contains(&name.as_str()) {
             errors.push(CheckErrorKind::BuiltinType(name).at(pos));
         } else if matches!(kind, TypeKind::Trait(_)) && is_builtin_trait(&name) {
             errors.push(CheckErrorKind::BuiltinTrait(name).at(pos));
@@ -984,14 +994,17 @@ fn declare_types(program: &Program, env: &Env) -> (Vec<TypeInfo>, Vec<CheckError
     for stmt in &program.stmts {
         if let Stmt::Impl(decl) = stmt
             && let Some(of) = &decl.of
-            && let Type::Named(name, args) = &decl.ty
-            && let Some(info) = types.iter_mut().find(|info| info.name == *name)
+            && let Some(info) = types.iter_mut().find(|info| info.name == *of)
         {
-            if info.impls.iter().any(|(other, _)| other == of) {
-                let (of, name) = (of.clone(), name.clone());
+            if (info.impls.iter()).any(|ty| ty.impl_name() == Some(&decl.name)) {
+                let name = match &decl.ty {
+                    Type::Array(_) => "arrays".to_string(),
+                    _ => decl.name.clone(),
+                };
+                let of = of.clone();
                 errors.push(CheckErrorKind::AlreadyImplemented { of, name }.at(decl.pos));
             } else {
-                info.impls.push((of.clone(), args.clone()));
+                info.impls.push(decl.ty.clone());
             }
         }
     }
@@ -1115,7 +1128,10 @@ fn check_impl(decl: &ImplDecl, types: &[TypeInfo], errors: &mut Vec<CheckError>)
             let kind = CheckErrorKind::NotImplemented {
                 method: method.clone(),
                 of: of.clone(),
-                name: decl.name.clone(),
+                name: match &decl.ty {
+                    Type::Array(_) => decl.ty.to_string(),
+                    _ => decl.name.clone(),
+                },
             };
             errors.push(kind.at(decl.pos));
         }
@@ -1131,6 +1147,13 @@ fn check_impl(decl: &ImplDecl, types: &[TypeInfo], errors: &mut Vec<CheckError>)
             errors.push(CheckErrorKind::TraitMethodSelf { method, of }.at(found.pos));
             continue;
         }
+        // Otherwise `s.len()` would call another method than `x.len()` in a
+        // function with `T: Len`.
+        if is_builtin_method(&decl.ty, &method) {
+            let ty = decl.ty.clone();
+            errors.push(CheckErrorKind::BuiltinMethod { method, ty }.at(found.pos));
+            continue;
+        }
         let expected = substitute(expected, &itself);
         let ty = resolve(&found.ty(), types);
         if expected != ty && !has_error(&expected) && !has_error(&ty) {
@@ -1142,6 +1165,27 @@ fn check_impl(decl: &ImplDecl, types: &[TypeInfo], errors: &mut Vec<CheckError>)
             errors.push(kind.at(found.pos));
         }
     }
+}
+
+// Whether every value of the kind of `ty` has the method without an `impl`.
+// `join` counts for all arrays, though only those of strings have it.
+fn is_builtin_method(ty: &Type, method: &str) -> bool {
+    let methods: &[&str] = match ty {
+        Type::Int => &["abs", "to_char", "to_float", "to_str"],
+        Type::Float => &["abs", "ceil", "floor", "round", "sqrt", "to_int", "to_str"],
+        Type::Bool => &["to_str"],
+        Type::Char => &["is_alpha", "is_digit", "is_space", "to_int", "to_str"],
+        Type::Str => &[
+            "bytes", "chars", "contains", "len", "push", "split", "to_float", "to_int", "trim",
+        ],
+        Type::Range => &["contains", "len"],
+        Type::Array(_) => &["contains", "join", "len", "pop", "push", "reverse", "sort"],
+        Type::Map(..) => &[
+            "contains", "get", "insert", "keys", "len", "remove", "values",
+        ],
+        _ => &[],
+    };
+    methods.contains(&method)
 }
 
 fn has_error(ty: &Type) -> bool {
@@ -1717,28 +1761,28 @@ fn implements(ty: &Type, of: &str, types: &[TypeInfo]) -> bool {
             .iter()
             .any(|b| matches!(b, Bound::Trait(t) if t == of)),
         Type::Never | Type::Error => true,
-        Type::Named(name, args) => {
-            let info = types.iter().find(|info| &info.name == name);
-            let found = info.and_then(|info| info.impls.iter().find(|(name, _)| name == of));
-            let Some((_, params)) = found else {
+        _ => {
+            let Some(name) = ty.impl_name() else {
+                return false;
+            };
+            let info = types.iter().find(|info| info.name == of);
+            let found =
+                info.and_then(|info| (info.impls.iter()).find(|ty| ty.impl_name() == Some(name)));
+            let Some(declared) = found else {
                 return false;
             };
             // `impl<T: Ord> Shape for Stack<T>` is only for some of the
             // types that `Stack` makes.
             let mut bindings = Vec::new();
             let mut needed = Vec::new();
-            for (param, arg) in params.iter().zip(args) {
-                bind(param, arg, &mut bindings);
-                bounds(param, &mut needed);
-            }
-            let fit = (params.iter().zip(args))
-                .all(|(param, arg)| fits(arg, &substitute(param, &bindings)));
-            fit && needed.iter().all(|(param, bound)| {
-                (bindings.iter().find(|(name, _)| name == param))
-                    .is_none_or(|(_, ty)| satisfies(ty, bound, types, &mut Vec::new()))
-            })
+            bind(declared, ty, &mut bindings);
+            bounds(declared, &mut needed);
+            fits(ty, &substitute(declared, &bindings))
+                && needed.iter().all(|(param, bound)| {
+                    (bindings.iter().find(|(name, _)| name == param))
+                        .is_none_or(|(_, ty)| satisfies(ty, bound, types, &mut Vec::new()))
+                })
         }
-        _ => false,
     }
 }
 
@@ -3108,6 +3152,9 @@ impl<'a> Checker<'a> {
             Some(TypeKind::Struct(_) | TypeKind::Trait(_)) => {
                 Err(CheckErrorKind::NotAVariant(name.to_string()))
             }
+            None if BUILTIN_TYPES.contains(&enum_name) || enum_name == ARRAY => {
+                Err(CheckErrorKind::NotAVariant(name.to_string()))
+            }
             None => Err(CheckErrorKind::UnknownType(enum_name.to_string())),
         };
         let found = variants.and_then(|variants| {
@@ -3951,6 +3998,14 @@ impl<'a> Checker<'a> {
         };
         let (item, name) = (item.to_string(), ty.to_string());
         let kind = match self.types.iter().find(|s| s.name == ty).map(|s| &s.kind) {
+            None if BUILTIN_TYPES.contains(&ty) || ty == ARRAY => CheckErrorKind::UnknownFunction {
+                function: item,
+                name: if ty == ARRAY {
+                    "arrays".to_string()
+                } else {
+                    name
+                },
+            },
             None => CheckErrorKind::UnknownType(name),
             Some(TypeKind::Struct(_) | TypeKind::Trait(_)) => CheckErrorKind::UnknownFunction {
                 function: item,
@@ -3976,21 +4031,23 @@ impl<'a> Checker<'a> {
         receiver: Receiver,
         pos: Pos,
     ) -> Type {
-        let Type::Named(name, _) = &ty else {
-            unreachable!("only structs and enums have methods");
-        };
+        let name = ty.impl_name().expect("the type can have methods");
         let full = qualified_name(name, method);
         let is_method = self.methods.contains(&full);
         let found = self.functions.iter().rev().find(|(f, _)| *f == full);
         let Some((_, callee)) = found.filter(|_| is_method) else {
             self.args(args);
-            let info = self.types.iter().find(|info| &info.name == name);
+            let info = self.types.iter().find(|info| info.name == name);
             let is_field = info.is_some_and(|info| match &info.kind {
                 TypeKind::Struct(fields) => (fields.iter())
                     .any(|(field, ty)| field == method && matches!(ty, Type::Fn { .. })),
                 TypeKind::Enum(_) | TypeKind::Trait(_) => false,
             });
-            let (method, name) = (method.to_string(), name.to_string());
+            let name = match &ty {
+                Type::Named(name, _) => name.clone(),
+                _ => ty.to_string(),
+            };
+            let method = method.to_string();
             let kind = if is_field {
                 CheckErrorKind::FieldNotMethod {
                     field: method,
@@ -4159,6 +4216,9 @@ impl<'a> Checker<'a> {
         receiver: Receiver,
         pos: Pos,
     ) -> Type {
+        if !is_builtin_method(&ty, method) {
+            return self.method(ty, method, args, receiver, pos);
+        }
         let (resolved, params, ret) = match (&ty, method) {
             (Type::Str | Type::Array(_) | Type::Map(..) | Type::Range, "len") => {
                 self.use_receiver(receiver, Use::Read, pos);
@@ -4298,6 +4358,7 @@ impl<'a> Checker<'a> {
                 let ret = Type::Named(OPTION.to_string(), vec![Type::Char]);
                 (Method::ToChar, vec![], ret)
             }
+            // `join` of an array of other values than strings.
             _ => {
                 self.args(args);
                 let kind = CheckErrorKind::UnknownMethod {
@@ -6489,7 +6550,7 @@ fn g() -> Option<bool> {{ let x: str = \"1\".to_int()?; Option::None }}"
     fn qualified_name_errors() {
         assert_eq!(error("Q::new();"), "1:1: unknown type: Q");
         assert_eq!(error("let f = Q::new;"), "1:9: unknown type: Q");
-        assert_eq!(error("str::len();"), "1:1: unknown type: str");
+        assert_eq!(error("str::len();"), "1:1: no function len on str");
         assert_eq!(error("struct P {} P::new();"), "1:13: no function new on P");
         assert_eq!(
             error("struct P {} let f = P::new;"),
@@ -7756,6 +7817,128 @@ fn f<T: Shape + Flat>(a: T) -> int { a.area() }",
         ] {
             let input = format!("{}\n{code}", shape.trim_end());
             assert_eq!(error(&input), message, "{code}");
+        }
+    }
+
+    #[test]
+    fn traits_of_builtin_types() {
+        let show = "trait Show { fn show(&self) -> str; }
+            impl Show for int { fn show(&self) -> str { self.to_str() } }
+            fn f<T: Show>(x: T) -> str { x.show() } ";
+        for code in [
+            "f(1) + 1.show() + int::show(&1)",
+            "impl<T: Show> Show for [T] { fn show(&self) -> str { self[0].show() } }
+             f([[1]]) + [].show() + [1].show()",
+            "impl<K: Ord + Show, V> Show for Map<K, V> { fn show(&self) -> str { \"\" } }
+             f([1: true]) + [1: 2.5].show()",
+            "impl Show for Range { fn show(&self) -> str { self.start().show() } }
+             trait Start { fn start(&self) -> int; }
+             impl Start for Range { fn start(&self) -> int { for i in *self { return i; } 0 } }
+             f(1..2)",
+        ] {
+            let input = format!("{show}{code}");
+            assert_eq!(warnings(&input), Vec::<String>::new(), "{code}");
+        }
+        let blank = "{ fn show(&self) -> str { \"\" } }";
+        for (code, message) in [
+            (
+                "f([1]);",
+                "4:1: T: Show is not satisfied, [int] does not implement Show",
+            ),
+            ("true.show();", "4:6: no method show on bool"),
+            ("[1].show();", "4:5: no method show on [int]"),
+            (
+                "impl Show for int BLANK",
+                "4:15: Show is already implemented for int",
+            ),
+            (
+                "impl Show for [int] BLANK impl<T> Show for [T] BLANK",
+                "4:71: Show is already implemented for arrays",
+            ),
+            (
+                "impl Show for [int] BLANK f([true]);",
+                "4:54: T: Show is not satisfied, [bool] does not implement Show",
+            ),
+            (
+                "impl Show for [int] BLANK [true].show();",
+                "4:61: expected [int], found [bool]",
+            ),
+            (
+                "impl<T: Show> Show for [T] BLANK [true].show();",
+                "4:68: T: Show is not satisfied, bool does not implement Show",
+            ),
+            (
+                "impl Show for [int] {}",
+                "4:15: [int] does not implement show of Show",
+            ),
+            (
+                "impl Show for Map<int> BLANK",
+                "4:15: Map expects 2 type arguments, got 1",
+            ),
+            (
+                "trait Len { fn len(&self) -> int; }
+impl Len for str { fn len(&self) -> int { 0 } }",
+                "5:23: str already has a method len",
+            ),
+            (
+                "trait Inc { fn inc(&mut self); }
+impl Inc for int { fn inc(&mut self) { *self += 1; } } let n = 1; n.inc();",
+                "5:67: cannot borrow immutable variable as mutable: n",
+            ),
+            (
+                "trait A { fn a(self) -> int; }
+impl A for [int] { fn a(self) -> int { if let Self::B = self { 1 } else { 2 } } }",
+                "5:47: []::B is not a variant",
+            ),
+        ] {
+            let code = code.replace("BLANK", blank);
+            assert_eq!(error(&format!("{show}\n{code}")), message, "{code}");
+        }
+    }
+
+    // A trait must not take the name of a method that the type has.
+    #[test]
+    fn builtin_methods_are_taken() {
+        for (ty, value, methods) in [
+            ("int", "1", "abs() to_char() to_float() to_str()"),
+            (
+                "float",
+                "1.5",
+                "abs() ceil() floor() round() sqrt() to_int() to_str()",
+            ),
+            ("bool", "true", "to_str()"),
+            (
+                "char",
+                "'a'",
+                "is_alpha() is_digit() is_space() to_int() to_str()",
+            ),
+            (
+                "str",
+                "\"\"",
+                "bytes() chars() contains(\"\") len() push('a') split(\"\") to_float() to_int() trim()",
+            ),
+            ("Range", "(0..1)", "contains(1) len()"),
+            (
+                "[str]",
+                "[\"\"]",
+                "contains(\"\") join(\"\") len() pop() push(\"\") reverse() sort()",
+            ),
+            (
+                "Map<int, int>",
+                "[1: 2]",
+                "contains(1) get(1) insert(1,1) keys() len() remove(1) values()",
+            ),
+        ] {
+            for call in methods.split(' ') {
+                let input = format!("let mut v: {ty} = {value}; v.{call}; v");
+                assert_eq!(errors(&input), Vec::<String>::new(), "{input}");
+                let (method, _) = call.split_once('(').unwrap();
+                let input = format!(
+                    "trait A {{ fn {method}(self); }} impl A for {ty} {{ fn {method}(self) {{}} }}"
+                );
+                let message = format!("{ty} already has a method {method}");
+                assert!(error(&input).ends_with(&message), "{input}");
+            }
         }
     }
 

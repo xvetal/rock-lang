@@ -1,0 +1,34 @@
+trait Show { fn show(&self) -> str; }
+
+struct Point { x: int, y: int }
+
+impl Show for int { fn show(&self) -> str { self.to_str() } }
+impl Show for bool { fn show(&self) -> str { if *self { "yes" } else { "no" } } }
+impl Show for str { fn show(&self) -> str { "'" + *self + "'" } }
+impl Show for Point {
+    fn show(&self) -> str { "(" + self.x.show() + "; " + self.y.show() + ")" }
+}
+
+impl<T: Show> Show for [T] {
+    fn show(&self) -> str {
+        let mut parts: [str] = [];
+        for x in *self { parts.push(x.show()); }
+        "[" + parts.join(" ") + "]"
+    }
+}
+
+impl<K: Ord + Show, V: Show> Show for Map<K, V> {
+    fn show(&self) -> str {
+        let mut parts: [str] = [];
+        for (k, v) in *self { parts.push(k.show() + " -> " + v.show()); }
+        "\{" + parts.join(", ") + "}"
+    }
+}
+
+fn twice<T: Show>(x: T) -> str { x.show() + x.show() }
+
+print(5.show());
+print(twice(true));
+print([[1, 2], [3]].show());
+print([Point { x: 1, y: 2 }].show());
+print(["a": [1, 2], "b": []].show());

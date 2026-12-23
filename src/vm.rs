@@ -3,6 +3,7 @@ use std::io::{self, Write};
 use std::mem;
 use std::rc::Rc;
 
+use crate::ast::{ARRAY, MAP};
 use crate::chunk::{Bytecode, Function, Op, Step, indexes};
 use crate::runtime::{
     MAX_CALL_DEPTH, RuntimeError, RuntimeErrorKind, abs, binary, bounds, find, insert, map, order,
@@ -166,7 +167,16 @@ impl<W: Write> Vm<W> {
                     let ty = match &receiver {
                         Value::Struct(value) => &value.def.name,
                         Value::Enum(value) => &value.def.name,
-                        _ => panic!("the checker only lets structs and enums have traits"),
+                        // As in `Type::impl_name`.
+                        Value::Int(_) => "int",
+                        Value::Float(_) => "float",
+                        Value::Bool(_) => "bool",
+                        Value::Str(_) => "str",
+                        Value::Char(_) => "char",
+                        Value::Range { .. } => "Range",
+                        Value::Array(_) => ARRAY,
+                        Value::Map(_) => MAP,
+                        _ => panic!("the checker lets no other type have traits"),
                     };
                     let index = self.methods[ty][&*name];
                     let function = Rc::clone(&self.functions[index]);
@@ -3454,6 +3464,48 @@ mod tests {
         assert_eq!(
             output(input),
             "(14, 9)\n([Rect { w: 2, h: 4 }, Rect { w: 6, h: 8 }], [Square(6), Empty], 8)\n"
+        );
+    }
+
+    #[test]
+    fn traits_of_builtin_types() {
+        let kinds = [
+            ("int", "1"),
+            ("float", "1.5"),
+            ("bool", "true"),
+            ("char", "'a'"),
+            ("str", "\"a\""),
+            ("Range", "1..2"),
+            ("[int]", "[]"),
+            ("Map<int, int>", "[:]"),
+        ];
+        let mut input = "trait Kind { fn kind(&self) -> str; }
+            fn f<T: Kind>(x: T) { print(x.kind() + \" \" + (x).kind()); }"
+            .to_string();
+        let mut expected = String::new();
+        for (ty, value) in kinds {
+            input += &format!("impl Kind for {ty} {{ fn kind(&self) -> str {{ \"{ty}\" }} }}");
+            input += &format!("f({value}); print(({value}).kind());");
+            expected += &format!("{ty} {ty}\n{ty}\n");
+        }
+        assert_eq!(output(&input), expected);
+
+        let input = "trait Inc { fn inc(&mut self, by: int); }
+            impl Inc for int { fn inc(&mut self, by: int) { *self += by; } }
+            impl<T: Inc> Inc for [T] {
+                fn inc(&mut self, by: int) { for i in 0..self.len() { self[i].inc(by); } }
+            }
+            impl<K: Ord, V: Inc> Inc for Map<K, V> {
+                fn inc(&mut self, by: int) { for k in self.keys() { self[k].inc(by); } }
+            }
+            fn twice<T: Inc>(x: &mut T) { x.inc(1); x.inc(10); }
+            let mut n = 1; n.inc(1); twice(&mut n);
+            let mut a = [[1], [], [2, 3]]; a[0].inc(100); twice(&mut a);
+            let mut m = [\"a\": 1, \"b\": 2]; twice(&mut m);
+            print((n, a, m));";
+        assert_eq!(
+            output(input),
+            "(13, [[112], [], [13, 14]], [\"a\": 12, \"b\": 13])\n"
         );
     }
 

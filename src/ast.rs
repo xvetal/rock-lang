@@ -357,6 +357,13 @@ impl Access {
 // The built-in type of maps, which no declaration can take the name of.
 pub const MAP: &str = "Map";
 
+// The built-in types with names, which no declaration can take.
+pub const BUILTIN_TYPES: [&str; 7] = ["int", "float", "bool", "str", "char", "Range", MAP];
+
+// Stands for the name of a type in the names of the methods of arrays, as in
+// `[]::show`. A program cannot write it.
+pub const ARRAY: &str = "[]";
+
 // A change through a method would go to the value it returns and be lost.
 pub fn has_method(path: &[(Pos, Access)]) -> bool {
     path.iter()
@@ -430,6 +437,25 @@ pub enum Type {
         target: Box<Type>,
         mutable: bool,
     },
+}
+
+impl Type {
+    // The name that the methods of this type are kept by, whatever its type
+    // arguments are, or none if it cannot have any.
+    pub fn impl_name(&self) -> Option<&str> {
+        match self {
+            Type::Int => Some("int"),
+            Type::Float => Some("float"),
+            Type::Bool => Some("bool"),
+            Type::Str => Some("str"),
+            Type::Char => Some("char"),
+            Type::Range => Some("Range"),
+            Type::Array(_) => Some(ARRAY),
+            Type::Map(..) => Some(MAP),
+            Type::Named(name, _) => Some(name),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for Type {
@@ -573,6 +599,7 @@ pub struct Variant {
 pub struct ImplDecl {
     // The trait in `impl Shape for Rect`.
     pub of: Option<String>,
+    // The `impl_name` of `ty`.
     pub name: String,
     pub pos: Pos,
     // The type with its type arguments, as `Stack<T>`.

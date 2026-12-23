@@ -1,9 +1,9 @@
 use std::{fmt, mem};
 
 use crate::ast::{
-    Access, Arm, BinaryOp, Block, Bound, EnumDecl, Expr, ExprKind, Field, FnDecl, ImplDecl,
-    LogicalOp, MAP, Param, Pattern, PatternKind, Program, Signature, Stmt, StructDecl, TraitDecl,
-    Type, UnaryOp, Variant, has_method, is_call, qualified_name,
+    Access, Arm, BUILTIN_TYPES, BinaryOp, Block, Bound, EnumDecl, Expr, ExprKind, Field, FnDecl,
+    ImplDecl, LogicalOp, MAP, Param, Pattern, PatternKind, Program, Signature, Stmt, StructDecl,
+    TraitDecl, Type, UnaryOp, Variant, has_method, is_call, qualified_name, written,
 };
 use crate::lexer::{Located, Piece, Pos, Token};
 
@@ -31,6 +31,10 @@ pub enum ParseErrorKind {
     TryOutsideFn,
     SelfOutsideMethod,
     SelfTypeOutsideImpl,
+    // `impl int` without a trait.
+    BuiltinImpl(String),
+    // A type that no trait can be implemented for, such as a tuple.
+    ImplFor(Type),
     MisplacedRef,
     BreakOutsideLoop,
     ContinueOutsideLoop,
@@ -66,6 +70,17 @@ impl fmt::Display for ParseErrorKind {
             ParseErrorKind::TryOutsideFn => write!(f, "'?' outside of a function"),
             ParseErrorKind::SelfOutsideMethod => write!(f, "'self' outside of a method"),
             ParseErrorKind::SelfTypeOutsideImpl => write!(f, "'Self' outside of an impl block"),
+            ParseErrorKind::BuiltinImpl(name) => write!(
+                f,
+                "{name} is a built-in type, only a trait can be implemented for it"
+            ),
+            ParseErrorKind::ImplFor(ty) => {
+                write!(
+                    f,
+                    "cannot implement a trait for {}",
+                    written(&ty.to_string())
+                )
+            }
             ParseErrorKind::MisplacedRef => {
                 write!(
                     f,
@@ -606,15 +621,29 @@ impl Parser {
     fn impl_body(&mut self) -> Result<Stmt, ParseError> {
         let mut of = None;
         let mut pos = self.peek_pos();
-        let mut name = self.ident("type or trait name after 'impl'")?;
-        if self.peek() == &Token::For {
+        let name = self.ident("type or trait name after 'impl'")?;
+        let ty = if self.peek() == &Token::For {
             self.advance();
             of = Some(self.trait_name(name, pos));
             pos = self.peek_pos();
-            name = self.ident("type name after 'for'")?;
-        }
-        let name = self.type_name(name);
-        let ty = self.named_type(name.clone(), pos)?;
+            match self.peek() {
+                Token::Ident(_) | Token::LBracket | Token::LParen | Token::Fn => self.ty()?,
+                found => {
+                    return Err(ParseErrorKind::Expected {
+                        what: "type name after 'for'",
+                        found: found.clone(),
+                    }
+                    .at(pos));
+                }
+            }
+        } else if BUILTIN_TYPES.contains(&name.as_str()) {
+            return Err(ParseErrorKind::BuiltinImpl(name).at(pos));
+        } else {
+            self.named_type(name, pos)?
+        };
+        let Some(name) = ty.impl_name().map(str::to_string) else {
+            return Err(ParseErrorKind::ImplFor(ty).at(pos));
+        };
         self.self_type = Some(ty.clone());
         let methods = self.fn_list(|p| p.function(Some(&ty)))?;
         Ok(Stmt::Impl(ImplDecl {
@@ -1373,9 +1402,17 @@ impl Parser {
             Token::False => Ok(ExprKind::Bool(false).at(pos)),
             Token::SelfType => {
                 let name = self.self_name(pos)?;
-                if !matches!(self.peek(), Token::ColonColon | Token::LBrace) {
+                // Only a struct has literals.
+                let declared = matches!(self.self_type, Some(Type::Named(..)));
+                let what = if declared {
+                    "'::' or '{' after 'Self'"
+                } else {
+                    "'::' after 'Self'"
+                };
+                if self.peek() != &Token::ColonColon && !(declared && self.peek() == &Token::LBrace)
+                {
                     return Err(ParseErrorKind::Expected {
-                        what: "'::' or '{' after 'Self'",
+                        what,
                         found: self.peek().clone(),
                     }
                     .at(self.peek_pos()));
@@ -1662,7 +1699,11 @@ impl Parser {
                 let name = self.self_name(pos)?;
                 self.variant_pattern(name)?
             }
-            Token::SelfType if self.peek() == &Token::LBrace => {
+            // A built-in type has no fields.
+            Token::SelfType
+                if self.peek() == &Token::LBrace
+                    && matches!(self.self_type, None | Some(Type::Named(..))) =>
+            {
                 let name = self.self_name(pos)?;
                 self.struct_pattern(name)?
             }
@@ -2006,10 +2047,9 @@ impl Parser {
 
     // The name of the type that `Self` stands for, as in `Self::new()`.
     fn self_name(&self, pos: Pos) -> Result<String, ParseError> {
-        match self.self_type(pos)? {
-            Type::Named(name, _) => Ok(name),
-            _ => unreachable!("a trait has no expressions"),
-        }
+        let ty = self.self_type(pos)?;
+        let name = ty.impl_name().expect("a trait has no expressions");
+        Ok(name.to_string())
     }
 
     fn with_struct_literals<T>(
@@ -6441,6 +6481,26 @@ mod tests {
     }
 
     #[test]
+    fn impl_for_builtin_types() {
+        for (ty, name) in [
+            ("int", "int"),
+            ("Range", "Range"),
+            ("[T]", "[]"),
+            ("[[int]]", "[]"),
+            ("Map<str, T>", "Map"),
+        ] {
+            let input = format!("impl<T> A for {ty} {{ fn a(self) -> Self {{ Self::a(self) }} }}");
+            let program = parse_program(&input).unwrap();
+            let [Stmt::Impl(decl)] = &program.stmts[..] else {
+                panic!("expected an impl");
+            };
+            assert_eq!((&*decl.name, &*decl.ty.to_string()), (name, ty));
+            assert_eq!(decl.methods[0].params[0].ty, decl.ty);
+            assert_eq!(decl.methods[0].ret, decl.ty);
+        }
+    }
+
+    #[test]
     fn trait_errors() {
         for (input, expected) in [
             (
@@ -6464,6 +6524,35 @@ mod tests {
             (
                 "impl A for {}",
                 vec!["1:12: expected type name after 'for', found '{'"],
+            ),
+            (
+                "impl A for &int { fn a(self) {} } impl A for Self {}",
+                vec![
+                    "1:12: expected type name after 'for', found '&'",
+                    "1:46: expected type name after 'for', found 'Self'",
+                ],
+            ),
+            (
+                "impl int { fn a(self) {} } impl Map<int, int> {}",
+                vec![
+                    "1:6: int is a built-in type, only a trait can be implemented for it",
+                    "1:33: Map is a built-in type, only a trait can be implemented for it",
+                ],
+            ),
+            (
+                "impl A for (int, P) {} impl A for fn(int) {} impl<T> A for T { fn a(self) {} }",
+                vec![
+                    "1:12: cannot implement a trait for (int, P)",
+                    "1:35: cannot implement a trait for fn(int)",
+                    "1:60: cannot implement a trait for T",
+                ],
+            ),
+            (
+                "impl A for int { fn a(self) { Self { x: 1 }; } fn b(self) { let Self { x } = 1; } }",
+                vec![
+                    "1:36: expected '::' after 'Self', found '{'",
+                    "1:65: expected pattern, found 'Self'",
+                ],
             ),
             (
                 "fn f<T: A +>(x: T) {}",
