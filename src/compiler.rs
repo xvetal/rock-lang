@@ -1230,6 +1230,9 @@ impl<'a> Compiler<'a> {
                     Method::ToChar => Op::ToChar(self.option()),
                     Method::ToStr => Op::ToStr,
                     Method::ParseInt => Op::ParseInt(self.option()),
+                    Method::ToFloat => Op::ToFloat,
+                    Method::Truncate => Op::Truncate,
+                    Method::ParseFloat => Op::ParseFloat(self.option()),
                     Method::Trim => Op::Trim,
                     Method::Keys => Op::Keys,
                     Method::Values => Op::Values,
@@ -2039,6 +2042,14 @@ mod tests {
         assert_eq!(
             code("1.5 + 2.0"),
             [Op::Float(1.5), Op::Float(2.0), Op::Binary(Add)]
+        );
+    }
+
+    #[test]
+    fn float_conversions() {
+        assert_eq!(
+            code("1.to_float().to_int()"),
+            [Op::Int(1), Op::ToFloat, Op::Truncate]
         );
     }
 

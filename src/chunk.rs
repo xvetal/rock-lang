@@ -58,11 +58,19 @@ pub enum Op {
     // Replaces a code with `Some` of its character, or `None` if no
     // character has it, as `ArrayPop` does with `option`.
     ToChar(Rc<EnumDef>),
-    // Replaces an int, a char or a bool with the string that writes it.
+    // Replaces an int, a float, a char or a bool with the string that writes
+    // it.
     ToStr,
     // Replaces a string with `Some` of the int it writes, or `None`, as
     // `ToChar` does.
     ParseInt(Rc<EnumDef>),
+    // Replaces an int with the nearest float.
+    ToFloat,
+    // Replaces a float with the int left without its fraction.
+    Truncate,
+    // Replaces a string with `Some` of the float it writes, or `None`, as
+    // `ToChar` does.
+    ParseFloat(Rc<EnumDef>),
     // Replaces a string with it without white space at the start and the end.
     Trim,
     // Takes a string and a separator and gives the array of the parts

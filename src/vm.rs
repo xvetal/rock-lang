@@ -5,7 +5,7 @@ use std::rc::Rc;
 use crate::chunk::{Bytecode, Function, Op, Step, indexes};
 use crate::runtime::{
     MAX_CALL_DEPTH, RuntimeError, RuntimeErrorKind, binary, bounds, find, insert, map, order,
-    range_len, slice, slice_by, unary,
+    parse_float, range_len, slice, slice_by, truncate, unary,
 };
 use crate::value::{Closure, Enum, EnumDef, Key, Place, Struct, Value, inner};
 
@@ -285,8 +285,11 @@ impl<W: Write> Vm<W> {
                 }
                 Op::ToStr => {
                     let value = self.pop();
-                    if !matches!(value, Value::Int(_) | Value::Char(_) | Value::Bool(_)) {
-                        panic!("the checker only lets to_str take an int, a char or a bool");
+                    if !matches!(
+                        value,
+                        Value::Int(_) | Value::Float(_) | Value::Char(_) | Value::Bool(_)
+                    ) {
+                        panic!("the checker only lets to_str take a number, a char or a bool");
                     }
                     self.stack.push(Value::Str(value.to_string().into()));
                 }
@@ -296,6 +299,23 @@ impl<W: Write> Vm<W> {
                     };
                     let n = s.parse().ok().map(Value::Int);
                     self.stack.push(option_value(option, n));
+                }
+                Op::ToFloat => {
+                    let n = self.pop().as_int();
+                    self.stack.push(Value::Float(n as f64));
+                }
+                Op::Truncate => {
+                    let Value::Float(x) = self.pop() else {
+                        panic!("the checker only lets Truncate take a float");
+                    };
+                    self.stack.push(truncate(x).map_err(at)?);
+                }
+                Op::ParseFloat(option) => {
+                    let Value::Str(s) = self.pop() else {
+                        panic!("the checker only lets to_float take a string");
+                    };
+                    let x = parse_float(&s).map(Value::Float);
+                    self.stack.push(option_value(option, x));
                 }
                 Op::Trim => {
                     let Value::Str(s) = self.pop() else {
@@ -2775,6 +2795,34 @@ mod tests {
              [100000000000000000000.0, 0.0000001]\n\
              2.5\n[-1.0, 0.5, 2.5]\n[0.0: \"z\", 0.5: \"b\"]\n4.5 true true\n"
         );
+    }
+
+    #[test]
+    fn float_conversions() {
+        let input = r#"print([2.7.to_int(), (-2.7).to_int(), (-0.5).to_int()]);
+            print([1.to_float(), 9007199254740993.to_float()]);
+            print(3.0.to_str() + "|" + (-0.1).to_str());
+            print((-9223372036854775808.0).to_int());
+            for s in ["1.5", "-2", "+0.5", "007.0"] { print(s.to_float()); }"#;
+        assert_eq!(
+            output(input),
+            "[2, -2, 0]\n[1.0, 9007199254740992.0]\n3.0|-0.1\n-9223372036854775808\n\
+             Some(1.5)\nSome(-2.0)\nSome(0.5)\nSome(7.0)\n"
+        );
+        let huge = "9".repeat(400);
+        for s in [
+            "", "-", ".", "1.", ".5", "1e5", "nan", "inf", " 1.5", "1.5.0", "--1", "1.-5", &huge,
+        ] {
+            assert_eq!(
+                output(&format!("print(\"{s}\".to_float());")),
+                "None\n",
+                "{s}"
+            );
+        }
+        for x in ["9223372036854775808.0", "(-9223372036854777856.0)"] {
+            let message = error(&format!("{x}.to_int()"));
+            assert!(message.ends_with(": integer overflow"), "{x}: {message}");
+        }
     }
 
     #[test]

@@ -129,6 +129,26 @@ fn float_arithmetic(op: &BinaryOp, l: f64, r: f64) -> Option<Result<f64, Runtime
     })
 }
 
+pub fn truncate(x: f64) -> Result<Value, RuntimeErrorKind> {
+    // `i64::MAX` has no float of its own and would round up to 2^63, which
+    // does not fit, so the end is `-i64::MIN`.
+    let least = i64::MIN as f64;
+    let whole = x.trunc();
+    checked((least..-least).contains(&whole).then_some(whole as i64))
+}
+
+// The float that `s` writes as a literal does, though the fraction may be
+// left out and a sign may come first, as in `to_int`.
+pub fn parse_float(s: &str) -> Option<f64> {
+    let unsigned = s.strip_prefix(['-', '+']).unwrap_or(s);
+    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, "0"));
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(whole) || !digits(fraction) {
+        return None;
+    }
+    s.parse().ok().filter(|x: &f64| x.is_finite())
+}
+
 // The first and the last int in a range. An empty range gives a first int
 // greater than the last, which for `start..i64::MIN` takes another pair.
 pub fn bounds(start: i64, end: i64, inclusive: bool) -> (i64, i64) {

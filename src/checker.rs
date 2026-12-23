@@ -707,6 +707,9 @@ pub enum Method {
     ToStr,
     Contains,
     ParseInt,
+    ToFloat,
+    Truncate,
+    ParseFloat,
     Trim,
     Split,
     Sort,
@@ -3529,6 +3532,7 @@ impl<'a> Checker<'a> {
                     | Type::Map(..)
                     | Type::Char
                     | Type::Int
+                    | Type::Float
                     | Type::Bool
                     | Type::Range),
                     Access::Method { name: method, args },
@@ -3927,13 +3931,17 @@ impl<'a> Checker<'a> {
                 self.use_receiver(receiver, Use::Read, pos);
                 (Method::Contains, vec![Type::Int], Type::Bool)
             }
-            (Type::Str, "contains" | "to_int" | "trim" | "split") => {
+            (Type::Str, "contains" | "to_int" | "to_float" | "trim" | "split") => {
                 self.use_receiver(receiver, Use::Read, pos);
                 match method {
                     "contains" => (Method::Contains, vec![Type::Str], Type::Bool),
                     "to_int" => {
                         let ret = Type::Named(OPTION.to_string(), vec![Type::Int]);
                         (Method::ParseInt, vec![], ret)
+                    }
+                    "to_float" => {
+                        let ret = Type::Named(OPTION.to_string(), vec![Type::Float]);
+                        (Method::ParseFloat, vec![], ret)
                     }
                     "trim" => (Method::Trim, vec![], Type::Str),
                     _ => {
@@ -3942,9 +3950,17 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-            (Type::Int | Type::Char | Type::Bool, "to_str") => {
+            (Type::Int | Type::Float | Type::Char | Type::Bool, "to_str") => {
                 self.use_receiver(receiver, Use::Read, pos);
                 (Method::ToStr, vec![], Type::Str)
+            }
+            (Type::Int, "to_float") => {
+                self.use_receiver(receiver, Use::Read, pos);
+                (Method::ToFloat, vec![], Type::Float)
+            }
+            (Type::Float, "to_int") => {
+                self.use_receiver(receiver, Use::Read, pos);
+                (Method::Truncate, vec![], Type::Int)
             }
             (Type::Int, "to_char") => {
                 self.use_receiver(receiver, Use::Read, pos);
@@ -5883,6 +5899,25 @@ fn g() -> Option<bool> {{ let x: str = \"1\".to_int()?; Option::None }}"
                 "1:23: expected float, found int",
             ),
             ("struct float {}", "1:8: float is a built-in type"),
+        ] {
+            assert_eq!(error(input), message, "{input}");
+        }
+    }
+
+    #[test]
+    fn float_conversions() {
+        let ok = "let x: float = 1.to_float(); let n: int = x.to_int();
+            let s: str = x.to_str(); let o: Option<float> = s.to_float(); (n, o)";
+        assert_eq!(warnings(ok), Vec::<String>::new());
+        for (input, message) in [
+            ("1.5.to_float();", "1:5: no method to_float on float"),
+            ("1.to_int();", "1:3: no method to_int on int"),
+            ("1.5.len();", "1:5: no method len on float"),
+            ("1.to_float(2);", "1:3: to_float expects 0 arguments, got 1"),
+            (
+                "let x: float = \"1\".to_float();",
+                "1:20: expected float, found Option<float>",
+            ),
         ] {
             assert_eq!(error(input), message, "{input}");
         }
