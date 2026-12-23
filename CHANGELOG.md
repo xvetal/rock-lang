@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- A syntax error inside braces, as in `match x { 1.5 => 1 }` or `struct P { x: int; y: int }`, no longer also reports the closing `}` or the rest of the braces
+
 ## [0.31.0] - 2026-12-23
 
 ### Added

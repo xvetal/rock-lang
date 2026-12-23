@@ -372,8 +372,9 @@ impl Parser {
     }
 
     // Records the error and skips the rest of the broken statement: up to and
-    // including `;`, or up to `}`, `let`, `fn`, `struct` or `impl`, unless they are
-    // inside brackets opened while skipping.
+    // including `;`, or up to a `}` that the statement did not open, `let` or a
+    // declaration, unless they are inside brackets opened while skipping. A
+    // statement such as `match` or `fn` also ends at the `}` of its body.
     fn recover(&mut self, error: ParseError, start: usize) {
         // The failed rule may have consumed the token it complains about.
         // Step back to it: it may be the `;` or `}` to stop at.
@@ -385,30 +386,58 @@ impl Parser {
         if self.errors.last().is_none_or(|last| last.pos != error.pos) {
             self.errors.push(error);
         }
-        let mut depth = 0;
+        let mut open = Vec::new();
+        for located in self.tokens.iter().take(self.pos).skip(start) {
+            track_bracket(&mut open, &located.token);
+        }
+        // How many of the open brackets were there before the error. They may
+        // be what is broken, as in `f(1;`, so they do not hide where to stop.
+        let mut before = open.len();
+        let ends_at_brace = matches!(
+            self.tokens[start].token,
+            Token::LBrace
+                | Token::If
+                | Token::While
+                | Token::For
+                | Token::Match
+                | Token::Fn
+                | Token::Struct
+                | Token::Enum
+                | Token::Impl
+        );
         // If the statement fails on its first token, skip that token,
         // otherwise the same error would repeat forever.
         let mut skip = self.pos == start;
         loop {
-            match self.peek() {
+            let token = self.peek().clone();
+            let next = self.tokens.get(self.pos + 1).map(|t| &t.token);
+            let in_braces = open.contains(&Token::LBrace);
+            let can_stop = !skip && open.len() <= before;
+            match token {
                 Token::Eof => return,
-                Token::LParen | Token::LBrace | Token::LBracket => depth += 1,
-                Token::RParen | Token::RBrace | Token::RBracket if depth > 0 => depth -= 1,
-                _ if skip || depth > 0 => {}
-                Token::Semicolon => {
+                Token::RBrace if !skip && !in_braces => return,
+                // A `;` in the braces of the statement does not end it, as in
+                // `struct P { x: int; y: int }`.
+                Token::Semicolon if can_stop && !in_braces => {
                     self.advance();
                     return;
                 }
-                Token::RBrace
-                | Token::Let
-                | Token::Fn
-                | Token::Struct
-                | Token::Enum
-                | Token::Impl => return,
+                Token::Let | Token::Struct | Token::Enum | Token::Impl if can_stop => return,
+                // Without a name it is a function type or an anonymous function.
+                Token::Fn if can_stop && next != Some(&Token::LParen) => return,
                 _ => {}
             }
             skip = false;
             self.advance();
+            track_bracket(&mut open, &token);
+            before = before.min(open.len());
+            if token == Token::RBrace
+                && open.is_empty()
+                && ends_at_brace
+                && self.peek() != &Token::Else
+            {
+                return;
+            }
         }
     }
 
@@ -2047,6 +2076,30 @@ fn binding_kind(name: String) -> PatternKind {
             mutable: false,
             subpattern: None,
         }
+    }
+}
+
+// Updates the unclosed brackets `open` with the next token. A `}` also closes
+// the unclosed `(` and `[` after its `{`; a bracket without a pair is ignored.
+fn track_bracket(open: &mut Vec<Token>, token: &Token) {
+    let pair = match token {
+        Token::LParen | Token::LBrace | Token::LBracket => {
+            open.push(token.clone());
+            return;
+        }
+        Token::RBrace => open.iter().rposition(|t| *t == Token::LBrace),
+        Token::RParen => open
+            .len()
+            .checked_sub(1)
+            .filter(|&i| open[i] == Token::LParen),
+        Token::RBracket => open
+            .len()
+            .checked_sub(1)
+            .filter(|&i| open[i] == Token::LBracket),
+        _ => None,
+    };
+    if let Some(i) = pair {
+        open.truncate(i);
     }
 }
 
@@ -5510,6 +5563,71 @@ mod tests {
     }
 
     #[test]
+    fn recovery_closes_the_braces_of_the_statement() {
+        for (input, error) in [
+            ("match x { 1.5 => 1 }", "1:11: a float cannot be a pattern"),
+            (
+                "match x { 1.5 => { 1; 2 }, _ => 3 }",
+                "1:11: a float cannot be a pattern",
+            ),
+            (
+                "fn f() { match x { 1.5 => 1 } }",
+                "1:20: a float cannot be a pattern",
+            ),
+            (
+                "match x { 1.5 => fn(a: int) { a }, _ => 3 }",
+                "1:11: a float cannot be a pattern",
+            ),
+            (
+                "f(match x { 1.5 => 1 }, 2);",
+                "1:13: a float cannot be a pattern",
+            ),
+            (
+                "struct P { x: int; y: int; }",
+                "1:18: expected ',' or '}', found ';'",
+            ),
+            (
+                "struct P { x int, f: fn(int) -> int }",
+                "1:14: expected ':', found 'int'",
+            ),
+        ] {
+            assert_eq!(errors(input), [error], "{input}");
+        }
+    }
+
+    #[test]
+    fn recovery_goes_on_after_the_closing_brace() {
+        assert_eq!(
+            errors("match x { 1.5 => 1 }\ny = ;\nlet a = match x { 1.5 => 1 };\ny = ;"),
+            [
+                "1:11: a float cannot be a pattern",
+                "2:5: expected expression, found ';'",
+                "3:19: a float cannot be a pattern",
+                "4:5: expected expression, found ';'"
+            ]
+        );
+        assert_eq!(
+            errors("fn f() { match x { 1.5 => 1 } y = ; }\nbreak;"),
+            [
+                "1:20: a float cannot be a pattern",
+                "1:35: expected expression, found ';'",
+                "2:1: 'break' outside of a loop"
+            ]
+        );
+    }
+
+    #[test]
+    fn recovery_from_an_unclosed_brace_stops_at_let() {
+        assert_eq!(
+            errors("x = P { a: 1;\nlet y = ;"),
+            [
+                "1:13: expected ',' or '}', found ';'",
+                "2:9: expected expression, found ';'"
+            ]
+        );
+    }
+
+    #[test]
     fn unclosed_block_is_reported_once() {
         assert_eq!(
             errors("fn f() { while true { if x { 1"),
@@ -5737,10 +5855,7 @@ mod tests {
             parse_program("P { x: 1;"),
             Err(at(expected("',' or '}'", Token::Semicolon), 1, 9))
         );
-        assert_eq!(
-            errors("P { 1 }"),
-            ["1:5: expected field name, found '1'", "1:7: unexpected '}'"]
-        );
+        assert_eq!(errors("P { 1 }"), ["1:5: expected field name, found '1'"]);
         assert_eq!(
             parse_program("if p == P { x: 1 } {}"),
             Err(at(expected("'}'", Token::Colon), 1, 14))
