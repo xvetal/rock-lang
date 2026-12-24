@@ -60,3 +60,57 @@ pub fn zip<T, U>(a: [T], b: [U]) -> [(T, U)] {
     }
     pairs
 }
+
+// The index of the first item that `test` accepts.
+pub fn position<T>(a: [T], mut test: fn mut(T) -> bool) -> Option<int> {
+    for i in 0..a.len() {
+        if test(a[i]) { return Option::Some(i); }
+    }
+    Option::None
+}
+
+pub fn count<T>(a: [T], mut test: fn mut(T) -> bool) -> int {
+    let mut n = 0;
+    for x in a {
+        if test(x) { n += 1; }
+    }
+    n
+}
+
+// From the least key up. Items with equal keys keep their order, as their
+// indexes are compared next.
+pub fn sort_by<T, K: Ord>(a: [T], mut key: fn mut(T) -> K) -> [T] {
+    let mut keys: [(K, int)] = [];
+    for i in 0..a.len() { keys.push((key(a[i]), i)); }
+    keys.sort();
+    let mut sorted: [T] = [];
+    for (_, i) in keys { sorted.push(a[i]); }
+    sorted
+}
+
+// The items with each key, in the order that they have in `a`.
+pub fn group_by<T, K: Ord>(a: [T], mut key: fn mut(T) -> K) -> Map<K, [T]> {
+    let mut groups: Map<K, [T]> = [:];
+    for x in a {
+        let k = key(x);
+        if groups.contains(k) { groups[k].push(x); } else { groups[k] = [x]; }
+    }
+    groups
+}
+
+// The first of equal items stays.
+pub fn unique<T: Eq>(a: [T]) -> [T] {
+    let mut found: [T] = [];
+    for x in a {
+        if !found.contains(x) { found.push(x); }
+    }
+    found
+}
+
+pub fn flatten<T>(a: [[T]]) -> [T] {
+    let mut all: [T] = [];
+    for items in a {
+        for x in items { all.push(x); }
+    }
+    all
+}

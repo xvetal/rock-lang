@@ -28,3 +28,55 @@ pub fn repeat(s: str, n: int) -> str {
     for _ in 0..n { result += s; }
     result
 }
+
+// What is between white space, never empty.
+pub fn words(s: str) -> [str] {
+    let mut found: [str] = [];
+    let mut word = "";
+    for c in s {
+        if !c.is_space() {
+            word.push(c);
+        } else if word != "" {
+            found.push(word);
+            word = "";
+        }
+    }
+    if word != "" { found.push(word); }
+    found
+}
+
+// A line break at the end does not start another line.
+pub fn lines(s: str) -> [str] {
+    let mut found = s.split("\n");
+    if found[found.len() - 1] == "" { found.pop(); }
+    found
+}
+
+// What is before and after the first `sep`.
+pub fn split_once(s: str, sep: str) -> Option<(str, str)> {
+    match find(s, sep) {
+        Option::Some(i) => Option::Some((s[..i], s[i + sep.len()..])),
+        Option::None => Option::None,
+    }
+}
+
+pub fn trim_start(s: str) -> str { s[margin(s)..] }
+
+pub fn trim_end(s: str) -> str {
+    if s.trim() == "" { "" } else { s[..margin(s) + s.trim().len()] }
+}
+
+// The length of the white space at the start.
+fn margin(s: str) -> int {
+    let rest = s.trim();
+    if rest == "" { s.len() } else { s.split(rest)[0].len() }
+}
+
+// These count characters, not bytes.
+pub fn pad_start(s: str, width: int, c: char) -> str { padding(s, width, c) + s }
+
+pub fn pad_end(s: str, width: int, c: char) -> str { s + padding(s, width, c) }
+
+fn padding(s: str, width: int, c: char) -> str {
+    repeat(c.to_str(), width - s.chars().len())
+}
