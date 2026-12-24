@@ -15,6 +15,7 @@ pub const RESULT: &str = "Result";
 pub const PRINT: &str = "print";
 pub const READ_LINE: &str = "read_line";
 pub const ARGS: &str = "args";
+pub const PANIC: &str = "panic";
 
 // The declarations that every program starts with, as if an earlier line of
 // the REPL had made them. `None` comes first so that it is less than any

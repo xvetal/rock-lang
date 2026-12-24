@@ -38,6 +38,8 @@ pub enum RuntimeErrorKind {
     KeyNotFound(String),
     Output(io::ErrorKind),
     Input(io::ErrorKind),
+    // The message that the program gives to `panic`.
+    Panic(String),
 }
 
 impl RuntimeErrorKind {
@@ -71,6 +73,7 @@ impl fmt::Display for RuntimeErrorKind {
             RuntimeErrorKind::KeyNotFound(key) => write!(f, "key not found: {key}"),
             RuntimeErrorKind::Output(kind) => write!(f, "cannot write output: {kind}"),
             RuntimeErrorKind::Input(kind) => write!(f, "cannot read input: {kind}"),
+            RuntimeErrorKind::Panic(message) => write!(f, "{message}"),
         }
     }
 }

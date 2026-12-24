@@ -254,6 +254,10 @@ impl<W: Write> Vm<W> {
                     });
                     self.stack.push(option_value(option, line));
                 }
+                Op::Panic => {
+                    let message = self.pop().to_string();
+                    return Err(at(RuntimeErrorKind::Panic(message)));
+                }
                 Op::Args => self.stack.push(Value::Array(Rc::clone(&self.args))),
                 Op::Len => {
                     let len = match self.pop() {
@@ -2941,6 +2945,23 @@ mod tests {
         assert_eq!(error(grow), "1:34: float overflow");
         let shrink = "let mut x = -10.0; while true { x = x * 10.0; }";
         assert_eq!(error(shrink), "1:39: float overflow");
+    }
+
+    #[test]
+    fn panic_stops_the_program() {
+        for (input, message) in [
+            ("let x = 5; panic(\"bad {x}\"); print(1);", "1:12: bad 5"),
+            ("fn f() -> int { panic(\"a\") } 1 + f()", "1:17: a"),
+            ("panic(panic(\"a\"))", "1:7: a"),
+            (
+                "for x in [1, 2] { if x == 2 { panic(\"{x}\"); } }",
+                "1:31: 2",
+            ),
+        ] {
+            assert_eq!(error(input), message, "{input}");
+        }
+        let hidden = "fn panic(n: int) -> int { n } print(panic(3));";
+        assert_eq!(output(hidden), "3\n");
     }
 
     #[test]

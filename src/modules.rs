@@ -749,6 +749,8 @@ let none: [int] = [];\nprint((min(none), max(none)));";
         ] {
             assert_eq!(run(main, &[]).unwrap_err(), [error], "{main}");
         }
+        let a = ("a.rk", "pub fn f() {\n  panic(\"no\") }");
+        assert_eq!(run("use a;\na::f();", &[a]).unwrap_err(), ["a.rk:2:3: no"]);
         let modules = [
             (
                 "a.rk",

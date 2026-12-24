@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Added
+- The built-in function `panic`, which stops the program with a message of its own as the error, as in `panic("{n} is odd")`, and fits where any type is expected, as in `Option::None => panic("no value")`
 - Other names in `use`, as in `use std::math as m;` and `use geo::{Point as P, area};`, so that a program can use its own `math` and `std::math` together; `as` is still a name elsewhere
 - `use` in the REPL, as in `use std::math;`, whose names also serve the next lines; files are found from the folder where `rock` was started, and each is read only once
 - A standard library, whose modules every program can use, as in `use std::math;` and `use std::list::{sum, find};`: `std::math` with `min`, `max`, `clamp`, `pow` and `gcd`; `std::list` with `sum`, `min`, `max`, `find`, `position`, `any`, `all`, `count`, `fold`, `zip`, `sort_by`, `group_by`, `unique` and `flatten`; `std::text` with `starts_with`, `ends_with`, `find`, `replace`, `repeat`, `words`, `lines`, `split_once`, `trim_start`, `trim_end`, `pad_start` and `pad_end`

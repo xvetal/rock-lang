@@ -52,6 +52,8 @@ pub enum Op {
     ReadLine(Rc<EnumDef>),
     // Gives the arguments of the program as an array of strings.
     Args,
+    // Stops the program with the string on the stack as the error.
+    Panic,
     Len,
     Bytes,
     // Replaces a string with the array of its characters.

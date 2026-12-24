@@ -8,7 +8,7 @@ use crate::ast::{
 };
 use crate::coverage::{Case, Cases, Pat, Search, Witness};
 use crate::lexer::Pos;
-use crate::prelude::{ARGS, OPTION, PRINT, READ_LINE, RESULT};
+use crate::prelude::{ARGS, OPTION, PANIC, PRINT, READ_LINE, RESULT};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckError {
@@ -2904,6 +2904,7 @@ impl<'a> Checker<'a> {
                     None if name == PRINT => return self.print(args, pos),
                     None if name == READ_LINE => return self.read_line(args, pos),
                     None if name == ARGS => return self.program_args(args, pos),
+                    None if name == PANIC => return self.panic(args, pos),
                     None => {
                         let kind = CheckErrorKind::UndefinedFunction(name.clone());
                         (self.undefined(name, kind, pos), false)
@@ -4950,6 +4951,18 @@ impl<'a> Checker<'a> {
         Type::Array(Box::new(Type::Str))
     }
 
+    // Nothing runs after it, as after `return`, so it fits any type.
+    fn panic(&mut self, args: &[Expr], pos: Pos) -> Type {
+        if let [message] = args {
+            let found = self.expr(message);
+            self.expect(&Type::Str, &found, value_pos(message));
+        } else {
+            self.builtin_args(PANIC, 1, args, pos);
+        }
+        self.diverges = true;
+        Type::Never
+    }
+
     // The arguments of a call of a built-in function that takes `expected`
     // of them, but not as many as there are.
     fn builtin_args(&mut self, name: &str, expected: usize, args: &[Expr], pos: Pos) {
@@ -5968,6 +5981,42 @@ fn g() -> Option<bool> {{ let x: str = \"1\".to_int()?; Option::None }}"
         assert_eq!(error("fn f() {} fn f() {}"), "1:14: duplicate function: f");
         assert_eq!(error("fn f() {} f = 1;"), "1:11: undefined variable: f");
         assert_eq!(error("print(1, 2)"), "1:1: print expects 1 argument, got 2");
+    }
+
+    #[test]
+    fn panic_fits_any_type() {
+        for input in [
+            "fn f() -> int { panic(\"a\") }",
+            "fn f() -> str { panic(\"a\"); }",
+            "fn f<T>(o: Option<T>) -> T {
+                 match o { Option::Some(x) => x, Option::None => panic(\"a\") }
+             }",
+            "fn f(x: int) -> str { if x > 0 { \"a\" } else { panic(\"b\") } }",
+            "fn f(x: int) -> int { 1 + if x > 0 { x } else { panic(\"b\") } }",
+            "let _x: int = panic(\"a\");",
+            "fn f(g: fn(int) -> int) -> int { g(1) } f(|x| panic(\"{x}\"));",
+        ] {
+            assert_eq!(warnings(input), [""; 0], "{input}");
+        }
+    }
+
+    #[test]
+    fn panic_errors() {
+        for (input, error) in [
+            ("panic(5);", "1:7: expected str, found int"),
+            ("panic();", "1:1: panic expects 1 argument, got 0"),
+            (
+                "panic(\"a\", \"b\");",
+                "1:1: panic expects 1 argument, got 2",
+            ),
+            ("let _f = panic;", "1:10: undefined variable: panic"),
+            (
+                "fn f(x: int) -> int { while x > 0 { panic(\"a\"); } }",
+                "1:23: expected int, found ()",
+            ),
+        ] {
+            assert_eq!(errors(input), [error], "{input}");
+        }
     }
 
     #[test]
