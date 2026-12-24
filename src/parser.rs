@@ -48,6 +48,7 @@ pub enum ParseErrorKind {
     PrivateInModule { name: String, module: String },
     MisplacedPub,
     PubInBlock,
+    PubInTrait,
     // `geo` in `geo::Point` without `use geo;`.
     UnknownModule(String),
     // A name in `use` that the file already has.
@@ -122,6 +123,7 @@ impl fmt::Display for ParseErrorKind {
                 )
             }
             ParseErrorKind::PubInBlock => write!(f, "'pub' cannot be used in a block"),
+            ParseErrorKind::PubInTrait => write!(f, "methods of a trait cannot have 'pub'"),
             ParseErrorKind::UnknownModule(name) => write!(f, "unknown module: {name}"),
             ParseErrorKind::AlreadyDeclared(name) => write!(f, "{name} is already declared"),
             ParseErrorKind::BreakOutsideLoop => write!(f, "'break' outside of a loop"),
@@ -908,13 +910,25 @@ impl Parser {
             return Err(ParseErrorKind::ImplFor(ty).at(pos));
         };
         self.self_type = Some(ty.clone());
-        let methods = self.fn_list(|p| p.function(Some(&ty)))?;
+        let mut private = Vec::new();
+        let methods = self.fn_list(|p, public| {
+            // The methods of a trait are seen wherever the trait is.
+            if of.is_some() {
+                p.no_pub(public);
+            }
+            let method = p.function(Some(&ty))?;
+            if of.is_none() && public.is_none() {
+                private.push(method.name.clone());
+            }
+            Ok(method)
+        })?;
         Ok(Stmt::Impl(ImplDecl {
             of,
             name,
             pos,
             ty,
             methods,
+            private,
         }))
     }
 
@@ -929,7 +943,10 @@ impl Parser {
             bounds: vec![Bound::Trait(name.clone())],
         };
         self.self_type = Some(ty.clone());
-        let methods = self.fn_list(|p| p.trait_method(&ty));
+        let methods = self.fn_list(|p, public| {
+            p.no_pub(public);
+            p.trait_method(&ty)
+        });
         self.self_type = None;
         Ok(Stmt::Trait(TraitDecl {
             name,
@@ -981,23 +998,35 @@ impl Parser {
         })
     }
 
-    // The functions in the braces of `impl` or `trait`. A broken one, or
+    fn no_pub(&mut self, public: Option<Pos>) {
+        if let Some(pos) = public {
+            self.errors.push(ParseErrorKind::PubInTrait.at(pos));
+        }
+    }
+
+    // The functions in the braces of `impl` or `trait`, each parsed by
+    // `function`, which also takes the place of `pub` before it. A broken one, or
     // anything else in the block, is skipped as a statement would be, so
     // the functions after it are still parsed.
     fn fn_list<T>(
         &mut self,
-        mut function: impl FnMut(&mut Self) -> Result<T, ParseError>,
+        mut function: impl FnMut(&mut Self, Option<Pos>) -> Result<T, ParseError>,
     ) -> Result<Vec<T>, ParseError> {
         self.expect(Token::LBrace, "'{'")?;
         let mut functions = Vec::new();
         loop {
+            let mut public = None;
+            if self.peek() == &Token::Pub && self.tokens[self.pos + 1].token == Token::Fn {
+                public = Some(self.peek_pos());
+                self.advance();
+            }
             let start = self.pos;
             match self.peek() {
                 Token::RBrace => {
                     self.advance();
                     return Ok(functions);
                 }
-                Token::Fn => match function(self) {
+                Token::Fn => match function(self, public) {
                     Ok(function) => functions.push(function),
                     Err(error) => self.recover(error, start),
                 },
@@ -1149,7 +1178,12 @@ impl Parser {
 
     // A field of a struct can hold a reference, unlike one of a variant.
     fn struct_field(&mut self) -> Result<Field, ParseError> {
-        self.field_with(Self::binding_type)
+        let is_pub = self.peek() == &Token::Pub;
+        if is_pub {
+            self.advance();
+        }
+        let field = self.field_with(Self::binding_type)?;
+        Ok(Field { is_pub, ..field })
     }
 
     fn field_with(
@@ -1160,7 +1194,12 @@ impl Parser {
         let name = self.ident("field name")?;
         self.expect(Token::Colon, "':'")?;
         let ty = ty(self)?;
-        Ok(Field { name, ty, pos })
+        Ok(Field {
+            name,
+            is_pub: false,
+            ty,
+            pos,
+        })
     }
 
     fn param(&mut self) -> Result<Param, ParseError> {
@@ -4709,6 +4748,7 @@ mod tests {
     #[test]
     fn struct_declaration() {
         let field = |name: &str, ty| Field {
+            is_pub: false,
             name: name.to_string(),
             ty,
             pos: NO_POS,
@@ -4743,6 +4783,7 @@ mod tests {
     #[test]
     fn struct_with_references() {
         let field = |name: &str, mutable| Field {
+            is_pub: false,
             name: name.to_string(),
             ty: Type::Ref {
                 target: Box::new(Type::Int),
@@ -5177,8 +5218,8 @@ mod tests {
         };
         assert_eq!(
             parse_program(
-                "impl P { fn len(self) -> int { self.x } fn add(mut self, n: int) {}
-                 fn new(x: int) -> P { P { x: x } } fn inc(&mut self) {} fn get(&self) {} }"
+                "impl P { pub fn len(self) -> int { self.x } fn add(mut self, n: int) {}
+                 pub fn new(x: int) -> P { P { x: x } } fn inc(&mut self) {} fn get(&self) {} }"
             ),
             Ok(Program {
                 stmts: vec![Stmt::Impl(ImplDecl {
@@ -5187,6 +5228,7 @@ mod tests {
                     pos: NO_POS,
                     ty: named("P"),
                     methods: vec![len, add, new, inc, get],
+                    private: ["add", "inc", "get"].map(str::to_string).to_vec(),
                 })],
                 expr: None,
                 type_names: vec![(named("P"), NO_POS), (named("P"), NO_POS)],

@@ -164,8 +164,8 @@ mod tests {
 
     const GEO: (&str, &str) = (
         "geo.rk",
-        "pub struct Point { x: int, y: int }
-impl Point { fn new(x: int, y: int) -> Point { Point { x, y } } }
+        "pub struct Point { pub x: int, pub y: int }
+impl Point { pub fn new(x: int, y: int) -> Point { Point { x, y } } }
 pub trait Shape { fn area(&self) -> int; }
 pub enum Color { Red, Mix(int) }
 pub fn total<T: Shape>(shapes: [T]) -> int {
@@ -310,7 +310,7 @@ pub fn half(a: int, b: int) -> int { a / b }",
             GEO,
             (
                 "b.rk",
-                "use geo::Point;\nimpl Point { fn sum(&self) -> int { self.x + self.y } }",
+                "use geo::Point;\nimpl Point { pub fn sum(&self) -> int { self.x + self.y } }",
             ),
         ];
         let main = "use a;\nuse b;\nprint(a::p().sum());";
@@ -349,7 +349,7 @@ pub fn half(a: int, b: int) -> int { a / b }",
         let module = [(
             "a.rk",
             "struct Secret { n: int }
-impl Secret { fn get(&self) -> int { self.n } }
+impl Secret { pub fn get(&self) -> int { self.n } }
 fn helper() -> Secret { Secret { n: 5 } }
 pub fn make() -> Secret { helper() }
 trait Hidden {}
@@ -400,8 +400,16 @@ fn f<T: a::Hidden>(t: T) {}\nprint(\"{a::helper()}\");",
         );
         for (code, error) in [
             (
-                "struct S { pub x: int, pub y: int }",
-                "1:12: expected field name, found 'pub'",
+                "enum E { A { pub x: int } }",
+                "1:14: expected field name, found 'pub'",
+            ),
+            (
+                "trait T { pub fn f(&self); }",
+                "1:11: methods of a trait cannot have 'pub'",
+            ),
+            (
+                "trait T { fn f(&self); } impl T for int { pub fn f(&self) {} }",
+                "1:43: methods of a trait cannot have 'pub'",
             ),
             (
                 "fn f(pub a: int) {}",
@@ -414,8 +422,109 @@ fn f<T: a::Hidden>(t: T) {}\nprint(\"{a::helper()}\");",
 
     #[test]
     fn pub_changes_nothing_in_one_file() {
-        let main = "pub struct P { x: int }\npub fn f() -> P { P { x: 1 } }\nprint(f());";
-        assert_eq!(output(main), "P { x: 1 }\n");
+        let main = "pub struct P { pub x: int, y: int }
+impl P { pub fn a(&self) -> int { self.b() } fn b(&self) -> int { self.y } }
+pub fn f() -> P { P { x: 1, y: 2 } }
+let P { x, y } = f();
+print((x, y, f().a(), f().b(), P::b(&f())));";
+        assert_eq!(output(main), "(1, 2, 2, 2, 2)\n");
+    }
+
+    const STACK: (&str, &str) = (
+        "stack.rk",
+        "pub struct Stack<T> { items: [T], pub name: str }
+impl<T> Stack<T> {
+    pub fn new(name: str) -> Stack<T> { Stack { items: [], name } }
+    pub fn push(&mut self, x: T) { self.check(); self.items.push(x); }
+    pub fn len(&self) -> int { self.items.len() }
+    fn check(&self) {}
+    fn make() -> int { 1 }
+}",
+    );
+
+    #[test]
+    fn public_fields_and_methods() {
+        let main = "use stack::Stack;
+let mut s: Stack<int> = Stack::new(\"a\");
+s.push(1);
+Stack::push(&mut s, 2);
+s.name.push('!');
+print((s.name, s.len()));
+let Stack { name, .. } = s;
+let t = Stack { name: name + \"?\", ..s };
+print(t);
+print(t == s);";
+        assert_eq!(
+            run(main, &[STACK]).unwrap(),
+            "(\"a!\", 2)\nStack { items: [1, 2], name: \"a!?\" }\nfalse\n"
+        );
+    }
+
+    #[test]
+    fn private_fields_and_methods() {
+        let start = "use stack::Stack;\nlet mut s: Stack<int> = Stack::new(\"a\"); s.push(1);\n";
+        for (code, error) in [
+            ("s.items;", "3:3: field items of Stack is private"),
+            ("s.items.push(2);", "3:3: field items of Stack is private"),
+            ("s.items = [];", "3:3: field items of Stack is private"),
+            ("s.items[0] += 1;", "3:3: field items of Stack is private"),
+            (
+                "let _r = &mut s.items;",
+                "3:17: field items of Stack is private",
+            ),
+            ("(|| s.items)();", "3:7: field items of Stack is private"),
+            (
+                "print(\"{s.items}\");",
+                "3:11: field items of Stack is private",
+            ),
+            ("s.check();", "3:3: method check of Stack is private"),
+            ("Stack::check(&s);", "3:1: method check of Stack is private"),
+            ("Stack::make();", "3:1: method make of Stack is private"),
+            (
+                "let _f = Stack::make;",
+                "3:10: method make of Stack is private",
+            ),
+            (
+                "Stack { items: [1], name: \"\" };",
+                "3:9: field items of Stack is private",
+            ),
+            (
+                "Stack { items: [1], ..s };",
+                "3:9: field items of Stack is private",
+            ),
+            (
+                "Stack { name: \"\" };",
+                "3:1: cannot make Stack here: field items is private",
+            ),
+            (
+                "let Stack { items: _, .. } = s;",
+                "3:13: field items of Stack is private",
+            ),
+            (
+                "let Stack { name: _ } = s;",
+                "3:5: Stack has private fields, so its pattern needs '..'",
+            ),
+        ] {
+            let errors = run(&format!("{start}{code}"), &[STACK]).unwrap_err();
+            assert_eq!(errors, [error], "{code}");
+        }
+    }
+
+    #[test]
+    fn methods_are_private_to_the_file_of_their_impl() {
+        let geo = (
+            "geo.rk",
+            "pub struct P { x: int }\npub fn p() -> P { P { x: 1 } }",
+        );
+        let user = ("a.rk", "use geo;\npub fn f() -> int { geo::p().sum() }");
+        let main =
+            "use a;\nuse geo::{P, p};\nimpl P { fn sum(&self) -> int { 5 } }\nprint(p().sum());";
+        assert_eq!(run(main, &[geo]).unwrap_err().len(), 1);
+        assert_eq!(run(&main.replace("use a;", ""), &[geo]).unwrap(), "5\n");
+        assert_eq!(
+            run(main, &[geo, user]).unwrap_err(),
+            ["a.rk:2:30: method sum of P is private"]
+        );
     }
 
     #[test]

@@ -115,6 +115,22 @@ pub enum CheckErrorKind {
         field: String,
         name: String,
     },
+    // A field or a method that another file declares without `pub`.
+    PrivateField {
+        field: String,
+        name: String,
+    },
+    PrivateMethod {
+        method: String,
+        name: String,
+    },
+    // A literal that cannot give a value to a private field.
+    PrivateLiteral {
+        field: String,
+        name: String,
+    },
+    // A pattern without `..` for such fields.
+    PrivatePattern(String),
     NoFields(Type),
     UnknownMethod {
         method: String,
@@ -318,6 +334,18 @@ impl fmt::Display for CheckErrorKind {
             }
             CheckErrorKind::UnknownField { field, name } => {
                 write!(f, "unknown field {field} in {name}")
+            }
+            CheckErrorKind::PrivateField { field, name } => {
+                write!(f, "field {field} of {name} is private")
+            }
+            CheckErrorKind::PrivateMethod { method, name } => {
+                write!(f, "method {method} of {name} is private")
+            }
+            CheckErrorKind::PrivateLiteral { field, name } => {
+                write!(f, "cannot make {name} here: field {field} is private")
+            }
+            CheckErrorKind::PrivatePattern(name) => {
+                write!(f, "{name} has private fields, so its pattern needs '..'")
             }
             CheckErrorKind::NoFields(ty) => write!(f, "{ty} has no fields"),
             CheckErrorKind::UnknownMethod { method, name } => {
@@ -848,6 +876,39 @@ pub struct Checked {
     pub resolved: Resolved,
 }
 
+// The fields and methods without `pub`, as `Stack::items`, with the numbers of
+// the files that see them. An earlier line of the REPL is in the same file as
+// the next one, so `Env` does not need them.
+#[derive(Default)]
+struct Private {
+    fields: HashMap<String, usize>,
+    methods: HashMap<String, usize>,
+}
+
+impl Private {
+    fn new(program: &Program) -> Self {
+        let mut private = Private::default();
+        for stmt in &program.stmts {
+            match stmt {
+                Stmt::Struct(decl) => {
+                    for field in decl.fields.iter().filter(|field| !field.is_pub) {
+                        let name = qualified_name(&decl.name, &field.name);
+                        private.fields.insert(name, field.pos.file);
+                    }
+                }
+                Stmt::Impl(decl) => {
+                    for method in &decl.private {
+                        let name = qualified_name(&decl.name, method);
+                        private.methods.insert(name, decl.pos.file);
+                    }
+                }
+                _ => {}
+            }
+        }
+        private
+    }
+}
+
 pub fn check(program: &Program, env: &Env) -> Checked {
     let (types, type_errors) = declare_types(program, env);
     let decls = program.functions();
@@ -873,7 +934,15 @@ pub fn check(program: &Program, env: &Env) -> Checked {
         methods.push(name.clone());
     }
 
-    let mut checker = Checker::new(&functions, &methods, &types, env.locals.clone(), Type::Unit);
+    let private = Private::new(program);
+    let mut checker = Checker::new(
+        &functions,
+        &methods,
+        &types,
+        &private,
+        env.locals.clone(),
+        Type::Unit,
+    );
     // The methods of a second `impl` of a trait are not reported as well, nor
     // are those that it takes from the trait, which have its place.
     let repeated: Vec<Pos> = (program.stmts.iter())
@@ -1952,6 +2021,7 @@ struct Checker<'a> {
     functions: &'a [(String, Type)],
     methods: &'a [String],
     types: &'a [TypeInfo],
+    private: &'a Private,
     locals: Vec<Local>,
     ret: Type,
     // In the body of a function, the number of its first locals that are
@@ -1991,6 +2061,7 @@ impl<'a> Checker<'a> {
         functions: &'a [(String, Type)],
         methods: &'a [String],
         types: &'a [TypeInfo],
+        private: &'a Private,
         locals: Vec<Local>,
         ret: Type,
     ) -> Self {
@@ -1998,6 +2069,7 @@ impl<'a> Checker<'a> {
             functions,
             methods,
             types,
+            private,
             locals,
             ret,
             params: 0,
@@ -2018,6 +2090,30 @@ impl<'a> Checker<'a> {
     fn error(&mut self, kind: CheckErrorKind, pos: Pos) -> Type {
         self.errors.push(kind.at(pos));
         Type::Error
+    }
+
+    // Whether the code at `pos` cannot use `field` of the struct `name`.
+    fn hides_field(&self, name: &str, field: &str, pos: Pos) -> bool {
+        let file = self.private.fields.get(&qualified_name(name, field));
+        file.is_some_and(|&file| file != pos.file)
+    }
+
+    fn use_field(&mut self, name: &str, field: &str, pos: Pos) {
+        if self.hides_field(name, field, pos) {
+            let (field, name) = (field.to_string(), name.to_string());
+            self.error(CheckErrorKind::PrivateField { field, name }, pos);
+        }
+    }
+
+    // `function` is a name such as `Stack::push`, or that of a function
+    // outside of `impl`.
+    fn use_function(&mut self, function: &str, pos: Pos) {
+        if let Some((name, method)) = function.split_once("::")
+            && (self.private.methods.get(function)).is_some_and(|&file| file != pos.file)
+        {
+            let (method, name) = (method.to_string(), name.to_string());
+            self.error(CheckErrorKind::PrivateMethod { method, name }, pos);
+        }
     }
 
     fn expect(&mut self, expected: &Type, found: &Type, pos: Pos) {
@@ -2057,6 +2153,7 @@ impl<'a> Checker<'a> {
             self.functions,
             self.methods,
             self.types,
+            self.private,
             params,
             ret.clone(),
         );
@@ -2139,7 +2236,14 @@ impl<'a> Checker<'a> {
         }
         let declared = ret.map(|ty| resolve(ty, self.types));
         let first = declared.clone().unwrap_or(Type::Never);
-        let mut inner = Checker::new(self.functions, self.methods, self.types, locals, first);
+        let mut inner = Checker::new(
+            self.functions,
+            self.methods,
+            self.types,
+            self.private,
+            locals,
+            first,
+        );
         inner.infer_ret = declared.is_none();
         inner.captures = outer;
         inner.hint = declared.clone().or(hinted_ret);
@@ -2790,6 +2894,7 @@ impl<'a> Checker<'a> {
                 });
                 let (ty, declared) = match self.lookup(name) {
                     Some((ty, declared)) => {
+                        self.use_function(name, pos);
                         self.use_place(name, &[], Use::Read, pos);
                         // A function in a `&` or `&mut` is called through it.
                         let ty = match ty {
@@ -3367,6 +3472,7 @@ impl<'a> Checker<'a> {
             if fields[..i].iter().any(|(other, _, _)| other == field) {
                 self.error(CheckErrorKind::DuplicateField(field.clone()), *field_pos);
             } else if let Some(place) = place {
+                self.use_field(name, field, *field_pos);
                 self.resolved.fields.insert(*field_pos, place);
                 pats[place] = pat;
             } else {
@@ -3377,8 +3483,13 @@ impl<'a> Checker<'a> {
                 self.error(kind, *field_pos);
             }
         }
+        let left_out = |field: &str| !rest && !fields.iter().any(|(given, _, _)| given == field);
+        if (declared.iter()).any(|(field, _)| left_out(field) && self.hides_field(name, field, pos))
+        {
+            self.error(CheckErrorKind::PrivatePattern(name.to_string()), pos);
+        }
         for (field, _) in &declared {
-            if !rest && !fields.iter().any(|(given, _, _)| given == field) {
+            if left_out(field) && !self.hides_field(name, field, pos) {
                 let kind = CheckErrorKind::MissingField {
                     field: field.clone(),
                     name: name.to_string(),
@@ -3521,6 +3632,7 @@ impl<'a> Checker<'a> {
             if fields[..i].iter().any(|(other, _, _)| other == field) {
                 self.error(CheckErrorKind::DuplicateField(field.clone()), *field_pos);
             } else if let Some((_, ty)) = declared.iter().find(|(n, _)| n == field) {
+                self.use_field(name, field, *field_pos);
                 self.expect(&substitute(ty, &bindings), &found[i], value_pos(value));
             } else {
                 let kind = CheckErrorKind::UnknownField {
@@ -3533,8 +3645,16 @@ impl<'a> Checker<'a> {
         if let Some((found, base_pos)) = &base {
             self.expect(&substitute(&generic, &bindings), found, *base_pos);
         }
+        let left_out =
+            |field: &str| base.is_none() && !fields.iter().any(|(given, _, _)| given == field);
+        if let Some((field, _)) = (declared.iter())
+            .find(|(field, _)| left_out(field) && self.hides_field(name, field, pos))
+        {
+            let (field, name) = (field.clone(), name.to_string());
+            self.error(CheckErrorKind::PrivateLiteral { field, name }, pos);
+        }
         for (field, _) in &declared {
-            if base.is_none() && !fields.iter().any(|(given, _, _)| given == field) {
+            if left_out(field) && !self.hides_field(name, field, pos) {
                 let kind = CheckErrorKind::MissingField {
                     field: field.clone(),
                     name: name.to_string(),
@@ -4003,6 +4123,7 @@ impl<'a> Checker<'a> {
             };
             return self.error(kind, pos);
         };
+        self.use_field(name, field, pos);
         self.resolved.fields.insert(pos, place);
         if let Type::Ref { mutable, .. } = fields[place].1 {
             self.resolved.ref_fields.insert(pos, mutable);
@@ -4109,6 +4230,7 @@ impl<'a> Checker<'a> {
         if !declared {
             return ty;
         }
+        self.use_function(name, pos);
         let mut bindings = Vec::new();
         if let Some(hint) = hint {
             bind(&ty, &hint, &mut bindings);
@@ -4189,6 +4311,7 @@ impl<'a> Checker<'a> {
             return self.error(kind, pos);
         };
         let callee = callee.clone();
+        self.use_function(&full, pos);
         let user = |borrow: Option<bool>| Method::User {
             name: full,
             borrow: borrow.is_some(),

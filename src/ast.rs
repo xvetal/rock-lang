@@ -565,6 +565,8 @@ impl FnDecl {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Field {
     pub name: String,
+    // Whether other files see it.
+    pub is_pub: bool,
     pub ty: Type,
     pub pos: Pos,
 }
@@ -607,6 +609,8 @@ pub struct ImplDecl {
     // Both methods, which have `self` as their first parameter, and other
     // functions.
     pub methods: Vec<FnDecl>,
+    // The names of the methods that other files do not see.
+    pub private: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -1,8 +1,8 @@
 // Declarations for modules.rk.
-pub struct Point { x: int, y: int }
+pub struct Point { pub x: int, pub y: int }
 
 impl Point {
-    fn new(x: int, y: int) -> Self { Self { x, y } }
+    pub fn new(x: int, y: int) -> Self { Self { x, y } }
 }
 
 pub trait Shape { fn area(&self) -> int; }
