@@ -4,7 +4,7 @@ A toy programming language written in Rust, built for learning.
 
 ## Status
 
-Version 0.32.0: programs are statically typed and type-checked before they run, then executed on a bytecode virtual machine; all syntax and type errors are reported at once, together with warnings for unused variables, unneeded `mut`, unreachable `match` arms and `if let` or `while let` patterns that match every value.
+Version 0.33.0: programs are statically typed and type-checked before they run, then executed on a bytecode virtual machine; all syntax and type errors are reported at once, together with warnings for unused variables, unneeded `mut`, unreachable `match` arms and `if let` or `while let` patterns that match every value.
 
 - Integer, float, boolean and string literals, `+ - * / %`, unary minus, parentheses
 - Floats of 64 bits such as `1.5`, which do not mix with ints in arithmetic; they are never NaN or infinite, since an operation that would give that stops the program, so floats can be sorted and be map keys

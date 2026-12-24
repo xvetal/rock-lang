@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.33.0] - 2026-12-24
+
 ### Added
 - Programs of several files: `use geo;` at the start of a file gives it what `geo.rk` in the same folder declares, as `geo::area(1)` and `geo::Point`, and `use geo::{Point, area};` gives these names without the prefix; such a file has only declarations, files can use each other, and errors and warnings in it start with its name, as in `geo.rk:3:5: division by zero`
 
