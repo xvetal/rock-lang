@@ -44,6 +44,10 @@ pub enum ParseErrorKind {
     CodeInModule,
     // A name that a module does not declare.
     NotInModule { name: String, module: String },
+    // One that it declares without `pub`.
+    PrivateInModule { name: String, module: String },
+    MisplacedPub,
+    PubInBlock,
     // `geo` in `geo::Point` without `use geo;`.
     UnknownModule(String),
     // A name in `use` that the file already has.
@@ -108,6 +112,16 @@ impl fmt::Display for ParseErrorKind {
             ParseErrorKind::NotInModule { name, module } => {
                 write!(f, "no {name} in module {module}")
             }
+            ParseErrorKind::PrivateInModule { name, module } => {
+                write!(f, "{name} is private in module {module}")
+            }
+            ParseErrorKind::MisplacedPub => {
+                write!(
+                    f,
+                    "'pub' must come before 'fn', 'struct', 'enum' or 'trait'"
+                )
+            }
+            ParseErrorKind::PubInBlock => write!(f, "'pub' cannot be used in a block"),
             ParseErrorKind::UnknownModule(name) => write!(f, "unknown module: {name}"),
             ParseErrorKind::AlreadyDeclared(name) => write!(f, "{name} is already declared"),
             ParseErrorKind::BreakOutsideLoop => write!(f, "'break' outside of a loop"),
@@ -137,6 +151,8 @@ pub struct Use {
 #[derive(Debug, Clone)]
 pub struct Declared {
     pub is_fn: bool,
+    // Whether other files see it.
+    pub is_pub: bool,
     pub name: String,
     pub own: String,
 }
@@ -243,14 +259,18 @@ impl Parser {
             self.expect(Token::Semicolon, "';'")?;
             uses.push(Use { module, pos, items });
         }
+        // Without this the names from it would be reported as unknown.
+        if self.peek() == &Token::Pub && self.tokens[self.pos + 1].token == Token::Use {
+            return Err(ParseErrorKind::MisplacedPub.at(self.peek_pos()));
+        }
         Ok(uses)
     }
 
     // The functions and types that the file declares, each once.
-    pub fn declared(&self) -> Vec<(bool, String)> {
+    pub fn declared(&self) -> Vec<Declared> {
         let mut found = self.items_ahead();
         let mut seen = HashSet::new();
-        found.retain(|item| seen.insert(item.clone()));
+        found.retain(|item| seen.insert((item.is_fn, item.name.clone())));
         found
     }
 
@@ -286,19 +306,17 @@ impl Parser {
                     self.errors.push(kind.at(used.pos));
                 }
                 whole.insert(&used.module, declared);
-                for item in declared {
+                for item in declared.iter().filter(|item| item.is_pub) {
                     let name = qualified_name(&used.module, &item.name);
                     self.names.push(entry(item.is_fn, name, &item.own));
                 }
                 continue;
             };
             for (name, pos) in items {
-                let mut found = declared.iter().filter(|item| item.name == *name).peekable();
-                if found.peek().is_none() {
-                    let (name, module) = (name.clone(), used.module.clone());
-                    self.errors
-                        .push(ParseErrorKind::NotInModule { name, module }.at(*pos));
+                if let Err(kind) = check_visible(declared, name, &used.module) {
+                    self.errors.push(kind.at(*pos));
                 }
+                let found = (declared.iter()).filter(|item| item.is_pub && item.name == *name);
                 for item in found {
                     if !taken.insert((item.is_fn, name)) {
                         let kind = ParseErrorKind::AlreadyDeclared(name.clone());
@@ -355,10 +373,26 @@ impl Parser {
         let mut stmts = Vec::new();
         let mut only_declarations = top_level && self.source == Source::Module;
         loop {
+            // The statement is parsed even if `pub` is wrong here.
+            let mut misplaced = false;
+            if self.peek() == &Token::Pub {
+                let pos = self.peek_pos();
+                self.advance();
+                misplaced = !matches!(
+                    self.peek(),
+                    Token::Fn | Token::Struct | Token::Enum | Token::Trait
+                );
+                if misplaced {
+                    self.errors.push(ParseErrorKind::MisplacedPub.at(pos));
+                } else if !top_level {
+                    self.errors.push(ParseErrorKind::PubInBlock.at(pos));
+                }
+            }
             let start = self.pos;
             self.stmt_start = start;
             let pos = self.peek_pos();
             if only_declarations
+                && !misplaced
                 && !matches!(
                     self.peek(),
                     Token::Eof
@@ -464,7 +498,7 @@ impl Parser {
     // declarations of a name there, so that the checker reports them.
     // `outer` is where the names of the block start.
     fn declare_items(&mut self, outer: usize) {
-        for (is_fn, name) in self.items_ahead() {
+        for Declared { is_fn, name, .. } in self.items_ahead() {
             let declared = self.names[outer..].iter().any(|entry| match entry {
                 Name::Fn(other, _) => is_fn && *other == name,
                 Name::Type(other, _) => !is_fn && *other == name,
@@ -483,9 +517,9 @@ impl Parser {
         }
     }
 
-    // The names of the functions, marked with `true`, and of the types that
-    // the rest of the block or of the file declares.
-    fn items_ahead(&self) -> Vec<(bool, String)> {
+    // The functions and types that the rest of the block or of the file
+    // declares, not yet with names of their own.
+    fn items_ahead(&self) -> Vec<Declared> {
         let mut depth = 0;
         let mut found = Vec::new();
         for (i, located) in self.tokens.iter().enumerate().skip(self.pos) {
@@ -499,7 +533,12 @@ impl Parser {
                     token @ (Token::Fn | Token::Struct | Token::Enum | Token::Trait),
                     Some(Token::Ident(name)),
                 ) if depth == 0 => {
-                    found.push((*token == Token::Fn, name.clone()));
+                    found.push(Declared {
+                        is_fn: *token == Token::Fn,
+                        is_pub: i > 0 && self.tokens[i - 1].token == Token::Pub,
+                        name: name.clone(),
+                        own: name.clone(),
+                    });
                 }
                 _ => {}
             }
@@ -646,6 +685,17 @@ impl Parser {
                 | Token::Trait
                 | Token::Use
                     if can_stop =>
+                {
+                    return;
+                }
+                // Before a field or a parameter it does not start a statement.
+                Token::Pub
+                    if can_stop
+                        && !in_braces
+                        && matches!(
+                            next,
+                            Some(Token::Fn | Token::Struct | Token::Enum | Token::Trait)
+                        ) =>
                 {
                     return;
                 }
@@ -2501,6 +2551,19 @@ enum Name {
     Body,
 }
 
+// Whether other files can use `name` of `module`, which declares `declared`.
+fn check_visible(declared: &[Declared], name: &str, module: &str) -> Result<(), ParseErrorKind> {
+    let mut found = declared.iter().filter(|item| item.name == name).peekable();
+    let (name, module) = (name.to_string(), module.to_string());
+    if found.peek().is_none() {
+        Err(ParseErrorKind::NotInModule { name, module })
+    } else if !found.any(|item| item.is_pub) {
+        Err(ParseErrorKind::PrivateInModule { name, module })
+    } else {
+        Ok(())
+    }
+}
+
 // `tokens` with `geo::Point`, where `geo` is one of `modules`, as a single
 // name, so that it can stand wherever `Point` can. Those before `start` stay.
 fn join_paths(
@@ -2537,9 +2600,8 @@ fn join_paths(
                 unreachable!("checked above");
             };
             let path = qualified_name(module, &name);
-            if !declared.iter().any(|item| item.name == name) {
-                let module = module.clone();
-                errors.push(ParseErrorKind::NotInModule { name, module }.at(item.pos));
+            if let Err(kind) = check_visible(declared, &name, module) {
+                errors.push(kind.at(item.pos));
             }
             located.token = Token::Ident(path);
         }

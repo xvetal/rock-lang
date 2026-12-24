@@ -24,6 +24,7 @@ pub enum Token {
     Impl,
     Trait,
     Use,
+    Pub,
     Match,
     SelfValue,
     SelfType,
@@ -114,6 +115,7 @@ impl fmt::Display for Token {
             Token::Impl => write!(f, "impl"),
             Token::Trait => write!(f, "trait"),
             Token::Use => write!(f, "use"),
+            Token::Pub => write!(f, "pub"),
             Token::Match => write!(f, "match"),
             Token::SelfValue => write!(f, "self"),
             Token::SelfType => write!(f, "Self"),
@@ -353,6 +355,7 @@ fn lex(
                     "impl" => Token::Impl,
                     "trait" => Token::Trait,
                     "use" => Token::Use,
+                    "pub" => Token::Pub,
                     "match" => Token::Match,
                     "self" => Token::SelfValue,
                     "Self" => Token::SelfType,
@@ -754,10 +757,16 @@ mod tests {
     }
 
     #[test]
-    fn use_keyword() {
+    fn use_and_pub_keywords() {
         assert_eq!(
-            tokens("use user"),
-            Ok(vec![Token::Use, ident("user"), Token::Eof])
+            tokens("use user pub public"),
+            Ok(vec![
+                Token::Use,
+                ident("user"),
+                Token::Pub,
+                ident("public"),
+                Token::Eof
+            ])
         );
     }
 

@@ -1,13 +1,13 @@
 // Declarations for modules.rk.
-struct Point { x: int, y: int }
+pub struct Point { x: int, y: int }
 
 impl Point {
     fn new(x: int, y: int) -> Self { Self { x, y } }
 }
 
-trait Shape { fn area(&self) -> int; }
+pub trait Shape { fn area(&self) -> int; }
 
-fn total<T: Shape>(shapes: [T]) -> int {
+pub fn total<T: Shape>(shapes: [T]) -> int {
     let mut sum = 0;
     for s in shapes { sum += s.area(); }
     sum

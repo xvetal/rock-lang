@@ -103,16 +103,21 @@ fn link(files: Vec<File>, mut next_id: usize, names: &Files) -> Result<Program, 
     let several = files.len() > 1;
     let mut declared: Vec<Vec<Declared>> = Vec::new();
     for (i, file) in files.iter().enumerate() {
-        let mut found = Vec::new();
-        for (is_fn, name) in file.parser.declared().into_iter().filter(|_| several) {
-            let own = match i {
-                // Every file has these, so its own ones are duplicates.
-                _ if [OPTION, RESULT].contains(&&*name) => name.clone(),
-                0 => format!("{name}#{next_id}"),
-                _ => format!("{name}#{next_id}@{}", file.module),
-            };
+        let mut found = if several {
+            file.parser.declared()
+        } else {
+            Vec::new()
+        };
+        for Declared { name, own, .. } in &mut found {
+            // Every file has these, so its own ones are duplicates.
+            if [OPTION, RESULT].contains(&name.as_str()) {
+                continue;
+            }
+            *own = format!("{name}#{next_id}");
+            if i > 0 {
+                *own += &format!("@{}", file.module);
+            }
             next_id += 1;
-            found.push(Declared { is_fn, name, own });
         }
         declared.push(found);
     }
@@ -159,16 +164,16 @@ mod tests {
 
     const GEO: (&str, &str) = (
         "geo.rk",
-        "struct Point { x: int, y: int }
+        "pub struct Point { x: int, y: int }
 impl Point { fn new(x: int, y: int) -> Point { Point { x, y } } }
-trait Shape { fn area(&self) -> int; }
-enum Color { Red, Mix(int) }
-fn total<T: Shape>(shapes: [T]) -> int {
+pub trait Shape { fn area(&self) -> int; }
+pub enum Color { Red, Mix(int) }
+pub fn total<T: Shape>(shapes: [T]) -> int {
     let mut sum = 0;
     for s in shapes { sum += s.area(); }
     sum
 }
-fn half(a: int, b: int) -> int { a / b }",
+pub fn half(a: int, b: int) -> int { a / b }",
     );
 
     // What the program in `main.rk` prints, or its errors. Warnings go first.
@@ -265,9 +270,9 @@ fn half(a: int, b: int) -> int { a / b }",
         let modules = [
             (
                 "a.rk",
-                "use b;\nfn f() -> int { g() + b::f() }\nfn g() -> int { 1 }",
+                "use b;\npub fn f() -> int { g() + b::f() }\nfn g() -> int { 1 }",
             ),
-            ("b.rk", "fn f() -> int { g() }\nfn g() -> int { 10 }"),
+            ("b.rk", "pub fn f() -> int { g() }\nfn g() -> int { 10 }"),
         ];
         let main = "use a;\nfn g() -> int { 100 }\nprint(a::f() + g());";
         assert_eq!(run(main, &modules).unwrap(), "111\n");
@@ -287,11 +292,11 @@ fn half(a: int, b: int) -> int { a / b }",
             (
                 "a.rk",
                 "use b;\nuse main;
-                 fn f(n: int) -> int { if n == 0 { main::end() } else { b::f(n - 1) } }",
+                 pub fn f(n: int) -> int { if n == 0 { main::end() } else { b::f(n - 1) } }",
             ),
-            ("b.rk", "use a;\nfn f(n: int) -> int { a::f(n) + 1 }"),
+            ("b.rk", "use a;\npub fn f(n: int) -> int { a::f(n) + 1 }"),
         ];
-        let main = "use a;\nuse b;\nfn end() -> int { 5 }\nprint(a::f(3) + b::f(0));";
+        let main = "use a;\nuse b;\npub fn end() -> int { 5 }\nprint(a::f(3) + b::f(0));";
         assert_eq!(run(main, &modules).unwrap(), "14\n");
     }
 
@@ -300,7 +305,7 @@ fn half(a: int, b: int) -> int { a / b }",
         let modules = [
             (
                 "a.rk",
-                "use geo;\nfn p() -> geo::Point { geo::Point::new(3, 4) }",
+                "use geo;\npub fn p() -> geo::Point { geo::Point::new(3, 4) }",
             ),
             GEO,
             (
@@ -337,6 +342,80 @@ fn half(a: int, b: int) -> int { a / b }",
                 "4:13: no Zed in module geo"
             ]
         );
+    }
+
+    #[test]
+    fn private_names() {
+        let module = [(
+            "a.rk",
+            "struct Secret { n: int }
+impl Secret { fn get(&self) -> int { self.n } }
+fn helper() -> Secret { Secret { n: 5 } }
+pub fn make() -> Secret { helper() }
+trait Hidden {}
+struct both {}
+pub fn both() -> int { 1 }",
+        )];
+        let main = "use a;\nuse a::both;\nprint(a::make().get() + both() + a::both());";
+        assert_eq!(run(main, &module).unwrap(), "7\n");
+        assert_eq!(
+            run(
+                "use a;\nuse a::{make, helper};\na::helper();\nlet s: a::Secret = a::make();
+fn f<T: a::Hidden>(t: T) {}\nprint(\"{a::helper()}\");",
+                &module
+            )
+            .unwrap_err(),
+            [
+                "2:15: helper is private in module a",
+                "3:4: helper is private in module a",
+                "4:11: Secret is private in module a",
+                "5:12: Hidden is private in module a",
+                "6:12: helper is private in module a"
+            ]
+        );
+    }
+
+    #[test]
+    fn misplaced_pub() {
+        let error = "'pub' must come before 'fn', 'struct', 'enum' or 'trait'";
+        for code in ["pub let a = 1;", "pub impl P {}", "pub 1;", "pub use geo;"] {
+            assert_eq!(errors(code), [format!("1:1: {error}")], "{code}");
+            let module = [("a.rk", code)];
+            let expected = [format!("a.rk:1:1: {error}")];
+            assert_eq!(run("use a;", &module).unwrap_err(), expected, "{code}");
+        }
+        assert_eq!(
+            errors("fn f() {\n  pub fn g() {}\n  pub struct P {}\n}"),
+            [
+                "2:3: 'pub' cannot be used in a block",
+                "3:3: 'pub' cannot be used in a block"
+            ]
+        );
+        assert_eq!(
+            errors("fn f( {}\npub fn g() { 1 + }"),
+            [
+                "1:7: expected parameter name, found '{'",
+                "2:18: expected expression, found '}'"
+            ]
+        );
+        for (code, error) in [
+            (
+                "struct S { pub x: int, pub y: int }",
+                "1:12: expected field name, found 'pub'",
+            ),
+            (
+                "fn f(pub a: int) {}",
+                "1:6: expected parameter name, found 'pub'",
+            ),
+        ] {
+            assert_eq!(errors(code), [error], "{code}");
+        }
+    }
+
+    #[test]
+    fn pub_changes_nothing_in_one_file() {
+        let main = "pub struct P { x: int }\npub fn f() -> P { P { x: 1 } }\nprint(f());";
+        assert_eq!(output(main), "P { x: 1 }\n");
     }
 
     #[test]
@@ -466,16 +545,19 @@ let _r: geo::Point = 1;"
         );
         assert_eq!(
             errors("use geo;\ngeo::half(1, 0);"),
-            ["geo.rk:10:36: division by zero"]
+            ["geo.rk:10:40: division by zero"]
         );
         assert_eq!(errors("use geo;\n1 / 0;"), ["2:3: division by zero"]);
     }
 
     #[test]
     fn same_places_of_two_files_do_not_mix() {
-        // Both closures are at 1:18, by which the checker keeps their types.
-        let module = [("a.rk", "fn f() { let g = |x| x + \"b\"; print(g(\"a\")); }")];
-        let main = "use a; { let g = |x| x + 1;     print(g(1)); }\na::f();";
+        // Both closures are at 1:22, by which the checker keeps their types.
+        let module = [(
+            "a.rk",
+            "pub fn f() { let g = |x| x + \"b\"; print(g(\"a\")); }",
+        )];
+        let main = "use a;     { let g = |x| x + 1;     print(g(1)); }\na::f();";
         assert_eq!(run(main, &module).unwrap(), "2\nab\n");
     }
 }

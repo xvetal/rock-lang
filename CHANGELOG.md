@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+- Other files see only the functions, structs, enums and traits that a file declares with `pub`, as in `pub fn area(a: int) -> int`, so files that are used need it before these declarations
+- `pub` is now a keyword, so it can no longer be a name
+
 ## [0.33.0] - 2026-12-24
 
 ### Added
