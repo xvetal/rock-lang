@@ -1,0 +1,30 @@
+// These compare bytes, as a slice of a string cannot end inside a character.
+pub fn starts_with(s: str, t: str) -> bool {
+    s.len() >= t.len() && s.bytes()[..t.len()] == t.bytes()
+}
+
+pub fn ends_with(s: str, t: str) -> bool {
+    s.len() >= t.len() && s.bytes()[s.len() - t.len()..] == t.bytes()
+}
+
+// The index of the first `t` in `s`, in bytes, as in `s[i..]`.
+pub fn find(s: str, t: str) -> Option<int> {
+    if t == "" {
+        Option::Some(0)
+    } else if s.contains(t) {
+        Option::Some(s.split(t)[0].len())
+    } else {
+        Option::None
+    }
+}
+
+// An empty `from` replaces nothing.
+pub fn replace(s: str, from: str, to: str) -> str {
+    if from == "" { s } else { s.split(from).join(to) }
+}
+
+pub fn repeat(s: str, n: int) -> str {
+    let mut result = "";
+    for _ in 0..n { result += s; }
+    result
+}

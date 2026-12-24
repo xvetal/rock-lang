@@ -2,7 +2,7 @@ use std::io::{self, Write};
 
 use crate::checker::{self, Env};
 use crate::compiler::{self, Scope};
-use crate::lexer;
+use crate::lexer::{self, LIBRARY};
 use crate::parser::Parser;
 use crate::vm::Vm;
 
@@ -54,7 +54,7 @@ fn filter<T>(a: [T], mut keep: fn mut(T) -> bool) -> [T] {
 // Runs the prelude in `vm` and gives the environment and the scope that a
 // program then starts from.
 pub fn load<W: Write>(vm: &mut Vm<W>) -> (Env, Scope) {
-    let tokens = lexer::tokenize(SOURCE).expect("the prelude is valid");
+    let tokens = lexer::tokenize_file(SOURCE, LIBRARY).expect("the prelude is valid");
     let program = Parser::new(tokens).parse().expect("the prelude is valid");
     let checked = checker::check(&program, &Env::default());
     assert!(checked.errors.is_empty(), "the prelude is valid");

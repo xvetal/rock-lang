@@ -4,7 +4,7 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use crate::ast::Program;
-use crate::lexer::{self, Pos};
+use crate::lexer::{self, LIBRARY, Pos};
 use crate::parser::{Declared, Parser, Use, UsePath};
 use crate::prelude::{OPTION, RESULT};
 
@@ -20,7 +20,7 @@ impl Files {
     }
 
     fn in_file(&self, file: usize, message: impl ToString) -> String {
-        match self.0.get(file) {
+        match self.0.get(file.checked_sub(LIBRARY).unwrap_or(file)) {
             Some(name) if !name.is_empty() => format!("{name}:{}", message.to_string()),
             _ => message.to_string(),
         }
@@ -58,7 +58,12 @@ pub fn load(
         let index = files.len();
         let (module, source) = &sources[index];
         let module = module.clone();
-        let tokens = lexer::tokenize_file(source, index).unwrap_or_else(|e| {
+        let number = if library(&module).is_some() {
+            LIBRARY + index
+        } else {
+            index
+        };
+        let tokens = lexer::tokenize_file(source, number).unwrap_or_else(|e| {
             errors.push(names.in_file(index, e));
             lexer::tokenize_file("", index).expect("no tokens")
         });
@@ -118,6 +123,10 @@ fn find(
         pos: *pos,
         whole,
     };
+    if words[0] == "std" {
+        let (module, source, whole) = find_in_library(&words).map_err(|e| (start, e))?;
+        return Ok((used(module, whole), source.to_string()));
+    }
     let module = words.join("::");
     let source = open(&module)?;
     let outer = words[..words.len() - 1].join("::");
@@ -139,6 +148,35 @@ fn find(
             let message = format!("cannot find {} or {}", shown(&module), shown(&outer));
             Err((start, message))
         }
+    }
+}
+
+// The standard library, whose modules every program can use.
+const MODULES: [(&str, &str); 3] = [
+    ("std::list", include_str!("std/list.rk")),
+    ("std::math", include_str!("std/math.rk")),
+    ("std::text", include_str!("std/text.rk")),
+];
+
+fn library(module: &str) -> Option<&'static str> {
+    let found = MODULES.iter().find(|(name, _)| *name == module);
+    found.map(|(_, source)| *source)
+}
+
+// Which module of the library `words` lead to, and whether they are its whole
+// name.
+fn find_in_library(words: &[&str]) -> Result<(String, &'static str, bool), String> {
+    if words.len() == 1 {
+        return Err("std is not a module, but std::math is".to_string());
+    }
+    let module = words.join("::");
+    if let Some(source) = library(&module) {
+        return Ok((module, source, true));
+    }
+    let outer = words[..words.len().max(3) - 1].join("::");
+    match library(&outer) {
+        Some(source) => Ok((outer, source, false)),
+        None => Err(format!("no module {outer}")),
     }
 }
 
@@ -501,6 +539,129 @@ let _c: Circle = circle::Circle { r: 1 };",
         ] {
             assert_eq!(run(main, modules).unwrap_err(), errors, "{main}");
         }
+    }
+
+    // Whether each expression, which can use the whole library, is true.
+    fn holds(all: &[&str]) {
+        for code in all {
+            let main = format!("use std::{{list, math, text}};\nprint({code});");
+            assert_eq!(run(&main, &[]), Ok("true\n".to_string()), "{code}");
+        }
+    }
+
+    #[test]
+    fn library_has_no_warnings() {
+        for (module, source) in MODULES {
+            assert_eq!(run(&format!("use {module};"), &[]), Ok(String::new()));
+            // As a file of its own, where unused names would be seen too.
+            assert_eq!(run(source, &[]), Ok(String::new()), "{module}");
+        }
+    }
+
+    #[test]
+    fn math() {
+        holds(&[
+            "math::min(2, 1) == 1 && math::min(1, 2) == 1",
+            "math::max(1.5, 2.5) == 2.5 && math::max(\"b\", \"a\") == \"b\"",
+            "math::clamp(-5, 0, 10) == 0",
+            "math::clamp(5, 0, 10) == 5 && math::clamp(15, 0, 10) == 10",
+            "math::pow(2, 10) == 1024 && math::pow(5, 0) == 1 && math::pow(0, 0) == 1",
+            "math::pow(2, 62) == 4611686018427387904",
+            "math::pow(-2, 63) == -9223372036854775808",
+            "math::pow(3, 39) == 4052555153018976267",
+            "math::pow(2, -1) == 0 && math::pow(-7, -9223372036854775808) == 0",
+            "math::pow(1, -5) == 1 && math::pow(-1, -5) == -1 && math::pow(-1, -4) == 1",
+            "math::gcd(12, 18) == 6 && math::gcd(-12, 18) == 6 && math::gcd(12, -18) == 6",
+            "math::gcd(0, 0) == 0 && math::gcd(0, -4) == 4 && math::gcd(7, 0) == 7",
+            "math::gcd(-9223372036854775808, -1) == 1",
+        ]);
+    }
+
+    #[test]
+    fn list() {
+        holds(&[
+            "list::sum([1, 2, 3]) == 6 && list::sum([]) == 0",
+            "list::min([2, 1, 3]) == Option::Some(1)",
+            "list::max([2.0, 3.5, 1.0]) == Option::Some(3.5)",
+            "list::find([1, 5, 8], |x| x > 3) == Option::Some(5)",
+            "list::find([1], |x| x > 3) == Option::None",
+            "list::any([1, 2], |x| x == 2) && !list::any([1], |x| x == 2)",
+            "!list::any([], |x: int| x == 2) && list::all([], |x: int| x == 2)",
+            "list::all([2, 2], |x| x == 2) && !list::all([1, 2], |x| x == 2)",
+            "list::fold([1, 2, 3], \"\", |s, x| s + x.to_str()) == \"123\"",
+            "list::zip([1, 2], [\"a\", \"b\", \"c\"]) == [(1, \"a\"), (2, \"b\")]",
+            "list::zip([1, 2], [true]) == [(1, true)]",
+        ]);
+        let main = "use std::list::{min, max};
+let none: [int] = [];\nprint((min(none), max(none)));";
+        assert_eq!(run(main, &[]).unwrap(), "(None, None)\n");
+    }
+
+    #[test]
+    fn text() {
+        holds(&[
+            "text::starts_with(\"abc\", \"ab\") && text::starts_with(\"a\", \"\")",
+            "!text::starts_with(\"abc\", \"b\") && !text::starts_with(\"a\", \"ab\")",
+            "text::ends_with(\"abc\", \"bc\") && text::ends_with(\"a\", \"\")",
+            "!text::ends_with(\"abc\", \"b\") && !text::ends_with(\"a\", \"ba\")",
+            "!text::starts_with(\"\u{e9}\", \"a\") && !text::ends_with(\"\u{e9}\", \"a\")",
+            "text::find(\"abcb\", \"b\") == Option::Some(1)",
+            "text::find(\"\u{e9}b\", \"b\") == Option::Some(2)",
+            "text::find(\"abc\", \"\") == Option::Some(0)",
+            "text::find(\"abc\", \"d\") == Option::None",
+            "text::replace(\"a-b-c\", \"-\", \"+-\") == \"a+-b+-c\"",
+            "text::replace(\"aaa\", \"aa\", \"b\") == \"ba\"",
+            "text::replace(\"ab\", \"\", \"-\") == \"ab\"",
+            "text::repeat(\"ab\", 3) == \"ababab\" && text::repeat(\"a\", -1) == \"\"",
+        ]);
+    }
+
+    #[test]
+    fn library_errors() {
+        for (main, error) in [
+            ("use std;", "1:5: std is not a module, but std::math is"),
+            ("use std::mth;", "1:5: no module std::mth"),
+            ("use std::mth::max;", "1:5: no module std::mth"),
+            ("use std::math::max::x;", "1:5: no module std::math::max"),
+            ("use std::math::foo;", "1:16: no foo in module std::math"),
+            (
+                "use std::math;\nmath::pow(10, 100);",
+                "2:1: integer overflow",
+            ),
+            (
+                "use std::math::pow;\nfn f() -> int {\n  pow(0, -1) }\nf();",
+                "3:3: division by zero",
+            ),
+            (
+                "use std::list::any;\nany([0], |x| 1 / x > 0);",
+                "2:16: division by zero",
+            ),
+            (
+                "use std::list;\nfn f(x: int) -> bool { list::any([x], f) }\nf(1);",
+                "2:24: stack overflow: more than 1000 nested calls",
+            ),
+            (
+                "fn f(x: int) -> bool { filter([x], f).len() == 0 }\nf(1);",
+                "1:24: stack overflow: more than 1000 nested calls",
+            ),
+        ] {
+            assert_eq!(run(main, &[]).unwrap_err(), [error], "{main}");
+        }
+        let modules = [
+            (
+                "a.rk",
+                "use std::math;\npub fn f() -> int { math::pow(9, 99) }",
+            ),
+            ("math.rk", "pub fn pow() -> int { 1 }"),
+            ("std.rk", "pub fn f() {}"),
+        ];
+        assert_eq!(
+            run("use a;\na::f();", &modules).unwrap_err(),
+            ["a.rk:2:21: integer overflow"]
+        );
+        let main = "use math;\nuse std::math::pow;\nprint(math::pow() + pow(2, 1));";
+        assert_eq!(run(main, &modules).unwrap(), "3\n");
+        assert!(run("use std::f;", &modules).is_err());
     }
 
     #[test]

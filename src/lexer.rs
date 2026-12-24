@@ -175,7 +175,14 @@ pub struct Pos {
     pub col: usize,
 }
 
+// The files of the standard library have numbers from here on.
+pub const LIBRARY: usize = 1 << (usize::BITS - 1);
+
 impl Pos {
+    pub fn in_library(self) -> bool {
+        self.file >= LIBRARY
+    }
+
     fn advance(&mut self, c: char) {
         if c == '\n' {
             self.line += 1;

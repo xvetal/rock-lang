@@ -1,0 +1,14 @@
+use std::list::{find, fold, sum};
+use std::{math, text};
+
+print(math::max(3, 7)); // 7
+print(math::pow(2, 10)); // 1024
+print(math::gcd(12, 18)); // 6
+
+let a = [1, 5, 8];
+print(sum(a)); // 14
+print(find(a, |x| x > 3)); // Some(5)
+print(fold(a, "", |s, x| s + x.to_str())); // 158
+
+print(text::replace("a-b-c", "-", "+")); // a+b+c
+print(text::repeat("=", 5)); // =====

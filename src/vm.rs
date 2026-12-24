@@ -78,8 +78,15 @@ impl<W: Write> Vm<W> {
             }
             self.functions.push(Rc::clone(function));
         }
-        let result = self.execute(&bytecode.main);
-        if result.is_err() {
+        let mut result = self.execute(&bytecode.main);
+        if let Err(error) = &mut result {
+            // The program sees where it called the library, not what failed
+            // there.
+            if error.pos.in_library() {
+                let calls = self.frames.iter().rev();
+                let mut calls = calls.map(|f| f.function.chunk.positions[f.ip - 1]);
+                error.pos = calls.find(|pos| !pos.in_library()).unwrap_or(error.pos);
+            }
             self.stack.clear();
             self.frames.clear();
             self.locals.truncate(locals);

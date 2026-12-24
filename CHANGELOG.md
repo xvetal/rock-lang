@@ -3,12 +3,17 @@
 ## [Unreleased]
 
 ### Added
+- A standard library, whose modules every program can use, as in `use std::math;` and `use std::list::{sum, find};`: `std::math` with `min`, `max`, `clamp`, `pow` and `gcd`; `std::list` with `sum`, `min`, `max`, `find`, `any`, `all`, `fold` and `zip`; `std::text` with `starts_with`, `ends_with`, `find`, `replace` and `repeat`
 - Files in folders: `use shapes::circle;` gives the file `shapes/circle.rk` as `circle`, `use shapes::circle::{Circle, area};` names from it and `use shapes::{circle, square};` two files; paths start from the folder of the file that is run, also in files inside other folders
 
 ### Changed
+- `std` at the start of a path in `use` is the standard library, so a file `std.rk` can no longer be used
 - Other files see only the functions, structs, enums and traits that a file declares with `pub`, as in `pub fn area(a: int) -> int`, so files that are used need it before these declarations
 - Other files see only the fields of a struct and the methods and functions in `impl` that have `pub`, as in `pub struct Stack { items: [int], pub name: str }` and `pub fn len(&self) -> int`; a literal of a struct with other fields needs `..s` there, and a pattern needs `..`; the methods of traits and the fields of variants are always seen
 - `pub` is now a keyword, so it can no longer be a name
+
+### Fixed
+- An error inside `filter`, such as a stack overflow, is reported where the program calls `filter`, not at a line that the program does not have
 
 ## [0.33.0] - 2026-12-24
 

@@ -1,0 +1,62 @@
+pub fn sum(a: [int]) -> int {
+    let mut total = 0;
+    for x in a { total += x; }
+    total
+}
+
+pub fn min<T: Ord>(a: [T]) -> Option<T> {
+    if a.len() == 0 { return Option::None; }
+    let mut best = a[0];
+    for x in a {
+        if x < best { best = x; }
+    }
+    Option::Some(best)
+}
+
+pub fn max<T: Ord>(a: [T]) -> Option<T> {
+    if a.len() == 0 { return Option::None; }
+    let mut best = a[0];
+    for x in a {
+        if x > best { best = x; }
+    }
+    Option::Some(best)
+}
+
+// The first item that `test` accepts.
+pub fn find<T>(a: [T], mut test: fn mut(T) -> bool) -> Option<T> {
+    for x in a {
+        if test(x) { return Option::Some(x); }
+    }
+    Option::None
+}
+
+pub fn any<T>(a: [T], mut test: fn mut(T) -> bool) -> bool {
+    for x in a {
+        if test(x) { return true; }
+    }
+    false
+}
+
+pub fn all<T>(a: [T], mut test: fn mut(T) -> bool) -> bool {
+    for x in a {
+        if !test(x) { return false; }
+    }
+    true
+}
+
+// `join(join(join(start, a[0]), a[1]), a[2])` and so on.
+pub fn fold<T, U>(a: [T], start: U, mut join: fn mut(U, T) -> U) -> U {
+    let mut result = start;
+    for x in a { result = join(result, x); }
+    result
+}
+
+// Pairs of the items with the same index, as many as the shorter array has.
+pub fn zip<T, U>(a: [T], b: [U]) -> [(T, U)] {
+    let mut pairs: [(T, U)] = [];
+    for i in 0..a.len() {
+        if i == b.len() { break; }
+        pairs.push((a[i], b[i]));
+    }
+    pairs
+}
