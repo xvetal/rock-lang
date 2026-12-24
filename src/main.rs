@@ -97,8 +97,8 @@ fn run_file(path: &str, args: &[String]) -> Result<Value, Errors> {
 
 // The whole file is known, so top-level variables get their warnings too.
 fn check_file(path: &str, env: &Env) -> Result<(Program, Resolved, Files), Errors> {
-    let read = |path: &Path| fs::read_to_string(path).map_err(|e| e.to_string());
-    let (program, files) = modules::load(path, env.next_id(), read)?;
+    let source = fs::read_to_string(path).map_err(|e| modules::cannot_read(Path::new(path), &e))?;
+    let (program, files) = modules::load(path, source, env.next_id(), modules::read)?;
     let checked = checker::check(&program, env);
     let mut warnings = checked.warnings;
     warnings.extend(checker::finish(&checked.env));

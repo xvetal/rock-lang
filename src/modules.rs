@@ -1,9 +1,11 @@
 use std::collections::HashMap;
+use std::fs;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use crate::ast::Program;
 use crate::lexer::{self, Pos};
-use crate::parser::{Declared, Parser, Use};
+use crate::parser::{Declared, Parser, Use, UsePath};
 use crate::prelude::{OPTION, RESULT};
 
 // The names of the files of a program, by the `file` of a position. That of
@@ -31,16 +33,17 @@ struct File {
     uses: Vec<Use>,
 }
 
-// Reads the file at `path` and the modules that it uses, directly or through
-// each other, as one program. `read` gives the source of a file.
+// Reads the modules that `source` of the file at `path` uses, directly or
+// through each other, and makes one program of them. `read` gives the source
+// of a module by the folder of the program and the path from there.
 pub fn load(
     path: &str,
+    source: String,
     first_id: usize,
-    read: impl Fn(&Path) -> Result<String, String>,
+    read: impl Fn(&Path, &Path) -> io::Result<String>,
 ) -> Result<(Program, Files), Vec<String>> {
     let path = Path::new(path);
     let dir = path.parent().unwrap_or(Path::new(""));
-    let source = read(path).map_err(|e| vec![cannot_read(path, &e)])?;
     // A module that uses the main file finds it, as any other, only once.
     let main = match path.extension() {
         Some(extension) if extension == EXTENSION => path.file_stem(),
@@ -60,23 +63,24 @@ pub fn load(
             lexer::tokenize_file("", index).expect("no tokens")
         });
         let mut parser = Parser::file(tokens, index == 0);
-        let uses = parser.uses().unwrap_or_else(|e| {
+        let paths = parser.uses().unwrap_or_else(|e| {
             errors.push(names.located(e.pos, e));
             Vec::new()
         });
-        for used in &uses {
-            if sources.iter().any(|(name, _)| *name == used.module) {
-                continue;
+        let mut uses = Vec::new();
+        for path in &paths {
+            match find(path, dir, &read) {
+                Ok((used, source)) => {
+                    if !sources.iter().any(|(name, _)| *name == used.module) {
+                        names.0.push(file_of(&used.module).display().to_string());
+                        sources.push((used.module.clone(), source));
+                    }
+                    uses.push(used);
+                }
+                Err((pos, message)) => {
+                    errors.push(names.located(pos, format!("{pos}: {message}")));
+                }
             }
-            let file = PathBuf::from(&used.module).with_extension(EXTENSION);
-            let path = dir.join(&file);
-            let source = read(&path).unwrap_or_else(|e| {
-                let message = format!("{}: {}", used.pos, cannot_read(&path, &e));
-                errors.push(names.located(used.pos, message));
-                String::new()
-            });
-            sources.push((used.module.clone(), source));
-            names.0.push(file.display().to_string());
         }
         files.push(File {
             module,
@@ -92,9 +96,91 @@ pub fn load(
     Ok((program, names))
 }
 
+// What `path` in a `use` stands for, with the source of its module:
+// `shapes::circle` is the file `shapes/circle.rk` or a name in `shapes.rk`.
+fn find(
+    path: &UsePath,
+    dir: &Path,
+    read: impl Fn(&Path, &Path) -> io::Result<String>,
+) -> Result<(Use, String), (Pos, String)> {
+    let words: Vec<&str> = path.iter().map(|(_, word)| word.as_str()).collect();
+    let (start, _) = path[0];
+    let (pos, name) = path.last().expect("a path has a word");
+    let open = |module: &str| match read(dir, &file_of(module)) {
+        Ok(source) => Ok(Some(source)),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
+        Err(e) => Err((start, cannot_read(&dir.join(file_of(module)), &e))),
+    };
+    let shown = |module: &str| format!("'{}'", dir.join(file_of(module)).display());
+    let used = |module: String, whole| Use {
+        module,
+        name: name.clone(),
+        pos: *pos,
+        whole,
+    };
+    let module = words.join("::");
+    let source = open(&module)?;
+    let outer = words[..words.len() - 1].join("::");
+    if outer.is_empty() {
+        return match source {
+            Some(source) => Ok((used(module, true), source)),
+            None => Err((start, format!("cannot find {}", shown(&module)))),
+        };
+    }
+    match (source, open(&outer)?) {
+        // Otherwise a new file could change what an old `use` means.
+        (Some(_), Some(source)) if declares(&source, name) => Err((
+            *pos,
+            format!("{name} is both a file and a name in module {outer}"),
+        )),
+        (Some(source), _) => Ok((used(module, true), source)),
+        (None, Some(source)) => Ok((used(outer, false), source)),
+        (None, None) => {
+            let message = format!("cannot find {} or {}", shown(&module), shown(&outer));
+            Err((start, message))
+        }
+    }
+}
+
+// A broken file is reported if the program uses it.
+fn declares(source: &str, name: &str) -> bool {
+    lexer::tokenize(source).is_ok_and(|tokens| {
+        let declared = Parser::file(tokens, false).declared();
+        declared.iter().any(|item| item.name == name)
+    })
+}
+
+// The path of the module `shapes::circle` from the folder of the program.
+fn file_of(module: &str) -> PathBuf {
+    let path: PathBuf = module.split("::").collect();
+    path.with_extension(EXTENSION)
+}
+
+// Reads `file` in `dir`. Where the file system ignores the case of names,
+// `use shapes::Circle;` must still not find `shapes/circle.rk`.
+pub fn read(dir: &Path, file: &Path) -> io::Result<String> {
+    let mut path = dir.to_path_buf();
+    for part in file {
+        let folder = if path.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            &path
+        };
+        let mut found = false;
+        for entry in fs::read_dir(folder)? {
+            found |= entry?.file_name() == part;
+        }
+        if !found {
+            return Err(ErrorKind::NotFound.into());
+        }
+        path.push(part);
+    }
+    fs::read_to_string(path)
+}
+
 const EXTENSION: &str = "rk";
 
-fn cannot_read(path: &Path, error: &str) -> String {
+pub fn cannot_read(path: &Path, error: &io::Error) -> String {
     format!("cannot read '{}': {error}", path.display())
 }
 
@@ -115,7 +201,7 @@ fn link(files: Vec<File>, mut next_id: usize, names: &Files) -> Result<Program, 
             }
             *own = format!("{name}#{next_id}");
             if i > 0 {
-                *own += &format!("@{}", file.module);
+                *own += &format!("@{}", file.module.replace("::", "/"));
             }
             next_id += 1;
         }
@@ -181,13 +267,12 @@ pub fn half(a: int, b: int) -> int { a / b }",
         let mut out = Vec::new();
         let mut vm = Vm::new(&mut out);
         let (env, scope) = prelude::load(&mut vm);
-        let read = |path: &Path| {
-            let name = path.strip_prefix("dir").unwrap().to_str().unwrap();
+        let read = |_: &Path, path: &Path| {
             let mut files = [&[("main.rk", main)], modules].concat().into_iter();
-            let found = files.find(|(file, _)| *file == name);
-            found.map(|(_, s)| s.to_string()).ok_or("no file".into())
+            let found = files.find(|(file, _)| Path::new(file) == path);
+            (found.map(|(_, s)| s.to_string())).ok_or(ErrorKind::NotFound.into())
         };
-        let (program, files) = load("dir/main.rk", env.next_id(), read)?;
+        let (program, files) = load("dir/main.rk", main.to_string(), env.next_id(), read)?;
         let checked = checker::check(&program, &env);
         let mut messages: Vec<String> = (checked.warnings.iter())
             .map(|w| files.located(w.pos, w))
@@ -322,14 +407,116 @@ pub fn half(a: int, b: int) -> int { a / b }",
         assert_eq!(
             errors("use nope;\nuse geo;\nuse other::x;"),
             [
-                "1:5: cannot read 'dir/nope.rk': no file",
-                "3:5: cannot read 'dir/other.rk': no file"
+                "1:5: cannot find 'dir/nope.rk'",
+                "3:5: cannot find 'dir/other/x.rk' or 'dir/other.rk'"
             ]
         );
         assert_eq!(
             run("use a;", &[("a.rk", "use nope;")]).unwrap_err(),
-            ["a.rk:1:5: cannot read 'dir/nope.rk': no file"]
+            ["a.rk:1:5: cannot find 'dir/nope.rk'"]
         );
+    }
+
+    const CIRCLE: (&str, &str) = (
+        "shapes/circle.rk",
+        "pub struct Circle { pub r: int }
+pub fn area(c: Circle) -> int { 3 * c.r * c.r }
+fn secret() {}
+pub fn fail() -> int { 1 / 0 }",
+    );
+
+    #[test]
+    fn folders() {
+        let modules = [
+            CIRCLE,
+            ("shapes.rk", "pub fn count() -> int { 2 }"),
+            (
+                "shapes/square.rk",
+                "use shapes::circle;\nuse shapes::count;
+pub fn side() -> int { circle::area(circle::Circle { r: count() }) }",
+            ),
+            ("a/b/c.rk", "pub enum E { X }"),
+        ];
+        let main = "use shapes::{circle, square, count};
+use shapes::circle::Circle;
+use shapes::circle::{area, fail,};
+use a::b::c;
+use a::b::c::E;
+use shapes;
+print((circle::area(Circle { r: 1 }), area(Circle { r: 3 }), square::side()));
+print((count(), shapes::count(), c::E::X == E::X));";
+        assert_eq!(run(main, &modules).unwrap(), "(3, 27, 12)\n(2, 2, true)\n");
+    }
+
+    #[test]
+    fn folder_errors() {
+        let shapes = ("shapes.rk", "fn circle() {}\npub fn f() {}");
+        let other = ("b/circle.rk", "");
+        for (main, modules, errors) in [
+            (
+                "use shapes::circle;",
+                &[] as &[_],
+                &["1:5: cannot find 'dir/shapes/circle.rk' or 'dir/shapes.rk'"] as &[_],
+            ),
+            (
+                "use shapes::circle;",
+                &[CIRCLE, shapes],
+                &["1:13: circle is both a file and a name in module shapes"],
+            ),
+            (
+                "use shapes::circle;\nuse b::circle;",
+                &[CIRCLE, other],
+                &["2:8: circle is already declared"],
+            ),
+            (
+                "use shapes::circle;\nshapes::circle::area(1);",
+                &[CIRCLE],
+                &["2:1: unknown module: shapes"],
+            ),
+            (
+                "use shapes::circle::{area, nope, secret};\nuse shapes::nope;",
+                &[CIRCLE, ("shapes.rk", "")],
+                &[
+                    "1:28: no nope in module shapes::circle",
+                    "1:34: secret is private in module shapes::circle",
+                    "2:13: no nope in module shapes",
+                ],
+            ),
+            (
+                "use shapes::circle;\nprint(circle::fail());",
+                &[CIRCLE],
+                &["shapes/circle.rk:4:26: division by zero"],
+            ),
+            (
+                "use shapes::circle;\nstruct Circle {}
+let _c: Circle = circle::Circle { r: 1 };",
+                &[CIRCLE],
+                &["3:18: expected Circle, found shapes::circle::Circle"],
+            ),
+            (
+                "use shapes::;",
+                &[],
+                &["1:13: expected name from the module, found ';'"],
+            ),
+        ] {
+            assert_eq!(run(main, modules).unwrap_err(), errors, "{main}");
+        }
+    }
+
+    #[test]
+    fn files_are_found_by_their_exact_names() {
+        let dir = Path::new("src");
+        assert!(read(dir, Path::new("modules.rs")).is_ok());
+        assert!(read(Path::new(""), Path::new("src/modules.rs")).is_ok());
+        for file in [
+            "Modules.rs",
+            "nope.rs",
+            "nope/modules.rs",
+            "modules.rs/a.rs",
+        ] {
+            assert!(read(dir, Path::new(file)).is_err(), "{file}");
+        }
+        assert!(read(Path::new(""), Path::new("SRC/modules.rs")).is_err());
     }
 
     #[test]

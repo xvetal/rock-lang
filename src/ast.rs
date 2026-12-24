@@ -643,8 +643,8 @@ pub fn qualified_name(ty: &str, name: &str) -> String {
 
 // `text` with the names of declarations as the program writes them, without
 // what the parser adds to `helper#1` in a block and to `Point#2@geo` in the
-// module `geo`. If two types in it would look the same, one of a module
-// becomes `geo::Point`.
+// module `geo`, or `Point#2@shapes/circle` in `shapes::circle`. If two types
+// in it would look the same, one of a module becomes `geo::Point`.
 pub fn written(text: &str) -> String {
     let parts = name_parts(text);
     let mut written = String::new();
@@ -653,7 +653,7 @@ pub fn written(text: &str) -> String {
         if let Some((_, module)) = own.split_once('@')
             && parts.iter().any(alike)
         {
-            written += &qualified_name(module, "");
+            written += &qualified_name(&module.replace('/', "::"), "");
         }
         written += word;
     }
@@ -678,7 +678,8 @@ fn name_parts(text: &str) -> Vec<(&str, &str)> {
         if is_word(first) && digits > 0 {
             len = 1 + digits;
             if let Some(module) = after[len..].strip_prefix('@') {
-                len += 1 + module.find(|c| !is_word(c)).unwrap_or(module.len());
+                let end = module.find(|c| !is_word(c) && c != '/');
+                len += 1 + end.unwrap_or(module.len());
             }
         }
         let (own, after) = after.split_at(len);

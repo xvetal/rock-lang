@@ -1,0 +1,6 @@
+use geometry::{Point, Shape};
+
+pub struct Circle { pub center: Point, pub r: int }
+
+// About three times the square of the radius.
+impl Shape for Circle { fn area(&self) -> int { 3 * self.r * self.r } }

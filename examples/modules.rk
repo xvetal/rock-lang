@@ -1,5 +1,6 @@
 use geometry;
 use geometry::{Point, Shape};
+use geometry::circle;
 
 struct Rect { from: Point, to: Point }
 
@@ -13,3 +14,6 @@ let a = Rect { from: Point::new(0, 0), to: Point::new(2, 3) };
 let b = Rect { from: Point::new(1, 1), to: Point::new(4, 5) };
 print(b.to); // Point { x: 4, y: 5 }
 print(geometry::total([a, b])); // 18
+
+let c = circle::Circle { center: Point::new(1, 2), r: 2 };
+print(c.area()); // 12

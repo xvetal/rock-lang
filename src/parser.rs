@@ -140,12 +140,19 @@ const MAX_DEPTH: usize = 256;
 
 type StructFields = (Vec<(String, Pos, Expr)>, Option<Box<Expr>>);
 
-// `use geo;`, or `use geo::{Point, area};` with the names in `items`.
+// `shapes::circle` in `use shapes::circle;`, each word with its position.
+pub type UsePath = Vec<(Pos, String)>;
+
+// What a path in `use` stands for.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Use {
+    // The module, such as `shapes::circle`.
     pub module: String,
+    // The last word of the path: the name from the module, or that of the
+    // module itself if `whole`.
+    pub name: String,
     pub pos: Pos,
-    pub items: Option<Vec<(String, Pos)>>,
+    pub whole: bool,
 }
 
 // A name declared outside of blocks, with the one that it has in the whole
@@ -237,35 +244,39 @@ impl Parser {
         }
     }
 
-    // Each `use` at the start of the file.
-    pub fn uses(&mut self) -> Result<Vec<Use>, ParseError> {
-        let mut uses = Vec::new();
+    // The paths in each `use` at the start of the file. `use a::{b, c};` has
+    // the paths `a::b` and `a::c`.
+    pub fn uses(&mut self) -> Result<Vec<UsePath>, ParseError> {
+        let mut paths = Vec::new();
         while self.peek() == &Token::Use {
             self.advance();
-            let pos = self.peek_pos();
-            let module = self.ident("module name after 'use'")?;
+            let mut path = vec![(self.peek_pos(), self.ident("module name after 'use'")?)];
             let mut items = None;
-            if self.peek() == &Token::ColonColon {
+            while items.is_none() && self.peek() == &Token::ColonColon {
                 self.advance();
-                let item = |p: &mut Self| {
-                    let pos = p.peek_pos();
-                    Ok((p.ident("name from the module")?, pos))
-                };
-                items = Some(if self.peek() == &Token::LBrace {
+                let item = |p: &mut Self| Ok((p.peek_pos(), p.ident("name from the module")?));
+                if self.peek() == &Token::LBrace {
                     self.advance();
-                    self.list(Token::RBrace, item)?
+                    items = Some(self.list(Token::RBrace, item)?);
                 } else {
-                    vec![item(self)?]
-                });
+                    path.push(item(self)?);
+                }
             }
             self.expect(Token::Semicolon, "';'")?;
-            uses.push(Use { module, pos, items });
+            match items {
+                Some(items) => paths.extend(items.into_iter().map(|item| {
+                    let mut path = path.clone();
+                    path.push(item);
+                    path
+                })),
+                None => paths.push(path),
+            }
         }
         // Without this the names from it would be reported as unknown.
         if self.peek() == &Token::Pub && self.tokens[self.pos + 1].token == Token::Use {
             return Err(ParseErrorKind::MisplacedPub.at(self.peek_pos()));
         }
-        Ok(uses)
+        Ok(paths)
     }
 
     // The functions and types that the file declares, each once.
@@ -299,34 +310,33 @@ impl Parser {
         let mut whole: HashMap<&str, &[Declared]> = HashMap::new();
         for used in uses {
             let declared = &modules[&used.module];
-            let Some(items) = &used.items else {
-                let builtin = BUILTIN_TYPES.contains(&&*used.module)
-                    || [OPTION, RESULT].contains(&&*used.module);
+            let name = &used.name;
+            if used.whole {
+                let builtin =
+                    BUILTIN_TYPES.contains(&&**name) || [OPTION, RESULT].contains(&&**name);
                 // `geo::new` would also be a function of a type `geo`.
-                if !taken.insert((false, &used.module)) || builtin {
-                    let kind = ParseErrorKind::AlreadyDeclared(used.module.clone());
+                if !taken.insert((false, name)) || builtin {
+                    let kind = ParseErrorKind::AlreadyDeclared(name.clone());
                     self.errors.push(kind.at(used.pos));
                 }
-                whole.insert(&used.module, declared);
+                whole.insert(name, declared);
                 for item in declared.iter().filter(|item| item.is_pub) {
-                    let name = qualified_name(&used.module, &item.name);
+                    let name = qualified_name(name, &item.name);
                     self.names.push(entry(item.is_fn, name, &item.own));
                 }
                 continue;
-            };
-            for (name, pos) in items {
-                if let Err(kind) = check_visible(declared, name, &used.module) {
-                    self.errors.push(kind.at(*pos));
+            }
+            if let Err(kind) = check_visible(declared, name, &used.module) {
+                self.errors.push(kind.at(used.pos));
+            }
+            let found = (declared.iter()).filter(|item| item.is_pub && item.name == *name);
+            for item in found {
+                if !taken.insert((item.is_fn, name)) {
+                    let kind = ParseErrorKind::AlreadyDeclared(name.clone());
+                    self.errors.push(kind.at(used.pos));
+                    break;
                 }
-                let found = (declared.iter()).filter(|item| item.is_pub && item.name == *name);
-                for item in found {
-                    if !taken.insert((item.is_fn, name)) {
-                        let kind = ParseErrorKind::AlreadyDeclared(name.clone());
-                        self.errors.push(kind.at(*pos));
-                        break;
-                    }
-                    self.names.push(entry(item.is_fn, name.clone(), &item.own));
-                }
+                self.names.push(entry(item.is_fn, name.clone(), &item.own));
             }
         }
         let tokens = mem::take(&mut self.tokens);
