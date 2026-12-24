@@ -54,6 +54,8 @@ pub enum CheckErrorKind {
     AssignToSlice,
     NotIterable(Type),
     UnknownType(String),
+    // `geo` in `geo::area`, which may lack `use geo;`.
+    UnknownPrefix(String),
     TypeArgumentCount {
         name: String,
         expected: usize,
@@ -275,6 +277,7 @@ impl fmt::Display for CheckErrorKind {
                 write!(f, "cannot iterate over a value of type {ty}")
             }
             CheckErrorKind::UnknownType(name) => write!(f, "unknown type: {name}"),
+            CheckErrorKind::UnknownPrefix(name) => write!(f, "unknown type or module: {name}"),
             CheckErrorKind::BuiltinType(name) => write!(f, "{name} is a built-in type"),
             CheckErrorKind::UnknownTrait(name) => write!(f, "unknown trait {name}"),
             CheckErrorKind::BuiltinTrait(name) => write!(f, "{name} is a built-in trait"),
@@ -3280,7 +3283,7 @@ impl<'a> Checker<'a> {
             None if BUILTIN_TYPES.contains(&enum_name) || enum_name == ARRAY => {
                 Err(CheckErrorKind::NotAVariant(name.to_string()))
             }
-            None => Err(CheckErrorKind::UnknownType(enum_name.to_string())),
+            None => Err(CheckErrorKind::UnknownPrefix(enum_name.to_string())),
         };
         let found = variants.and_then(|variants| {
             let index = variants.iter().position(|v| v.name == variant);
@@ -3560,8 +3563,10 @@ impl<'a> Checker<'a> {
             None => (name, None),
         };
         let types = self.types;
-        let info = (types.iter().find(|s| s.name == ty))
-            .ok_or_else(|| CheckErrorKind::UnknownType(ty.to_string()))?;
+        let info = (types.iter().find(|s| s.name == ty)).ok_or_else(|| match variant {
+            Some(_) => CheckErrorKind::UnknownPrefix(ty.to_string()),
+            None => CheckErrorKind::UnknownType(ty.to_string()),
+        })?;
         match (&info.kind, variant) {
             (TypeKind::Struct(fields), None) => Ok((info, 0, fields.clone())),
             (TypeKind::Enum(_) | TypeKind::Trait(_), None) => {
@@ -4131,7 +4136,7 @@ impl<'a> Checker<'a> {
                     name
                 },
             },
-            None => CheckErrorKind::UnknownType(name),
+            None => CheckErrorKind::UnknownPrefix(name),
             Some(TypeKind::Struct(_) | TypeKind::Trait(_)) => CheckErrorKind::UnknownFunction {
                 function: item,
                 name,
@@ -6675,8 +6680,8 @@ fn g() -> Option<bool> {{ let x: str = \"1\".to_int()?; Option::None }}"
 
     #[test]
     fn qualified_name_errors() {
-        assert_eq!(error("Q::new();"), "1:1: unknown type: Q");
-        assert_eq!(error("let f = Q::new;"), "1:9: unknown type: Q");
+        assert_eq!(error("Q::new();"), "1:1: unknown type or module: Q");
+        assert_eq!(error("let f = Q::new;"), "1:9: unknown type or module: Q");
         assert_eq!(error("str::len();"), "1:1: no function len on str");
         assert_eq!(error("struct P {} P::new();"), "1:13: no function new on P");
         assert_eq!(
@@ -7042,7 +7047,7 @@ fn g() -> Option<bool> {{ let x: str = \"1\".to_int()?; Option::None }}"
         );
         assert_eq!(
             error("match 1 { Q::A => 1, _ => 2 }"),
-            "1:11: unknown type: Q"
+            "1:11: unknown type or module: Q"
         );
         assert_eq!(
             error(&format!(

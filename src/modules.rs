@@ -241,7 +241,10 @@ fn half(a: int, b: int) -> int { a / b }",
         );
         assert_eq!(
             errors("use geo::Point;\nprint(half(1, 1));\nprint(geo::half(1, 1));"),
-            ["2:7: undefined function: half", "3:7: unknown type: geo"]
+            [
+                "2:7: undefined function: half",
+                "3:7: unknown type or module: geo"
+            ]
         );
         assert_eq!(
             errors("use geo;\nprint(half(1, 1));"),
@@ -270,7 +273,7 @@ fn half(a: int, b: int) -> int { a / b }",
         assert_eq!(run(main, &modules).unwrap(), "111\n");
         assert_eq!(
             run("use a;\nprint(b::f());", &modules).unwrap_err(),
-            ["2:7: unknown type: b"]
+            ["2:7: unknown type or module: b"]
         );
         assert_eq!(
             run("use a::b;", &modules).unwrap_err(),
@@ -334,6 +337,31 @@ fn half(a: int, b: int) -> int { a / b }",
                 "4:13: no Zed in module geo"
             ]
         );
+    }
+
+    #[test]
+    fn module_without_use() {
+        for (code, error) in [
+            ("geo::half(1, 1);", "1:1: unknown type or module: geo"),
+            ("geo::Point { x: 1 };", "1:1: unknown type or module: geo"),
+            ("geo::Point::new(1, 2);", "1:1: unknown module: geo"),
+            ("let a: [geo::Point] = [];", "1:9: unknown module: geo"),
+            ("fn f<T: geo::Shape>(_t: T) {}", "1:9: unknown module: geo"),
+            (
+                "struct A {} impl geo::Shape for A {}",
+                "1:18: unknown module: geo",
+            ),
+            (
+                "match 1 { geo::Color::Red => 1 };",
+                "1:11: unknown module: geo",
+            ),
+            (
+                "match 1 { geo::Red => 1 };",
+                "1:11: unknown type or module: geo",
+            ),
+        ] {
+            assert_eq!(errors(code)[0], error, "{code}");
+        }
     }
 
     #[test]

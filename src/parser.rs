@@ -44,6 +44,8 @@ pub enum ParseErrorKind {
     CodeInModule,
     // A name that a module does not declare.
     NotInModule { name: String, module: String },
+    // `geo` in `geo::Point` without `use geo;`.
+    UnknownModule(String),
     // A name in `use` that the file already has.
     AlreadyDeclared(String),
     BreakOutsideLoop,
@@ -106,6 +108,7 @@ impl fmt::Display for ParseErrorKind {
             ParseErrorKind::NotInModule { name, module } => {
                 write!(f, "no {name} in module {module}")
             }
+            ParseErrorKind::UnknownModule(name) => write!(f, "unknown module: {name}"),
             ParseErrorKind::AlreadyDeclared(name) => write!(f, "{name} is already declared"),
             ParseErrorKind::BreakOutsideLoop => write!(f, "'break' outside of a loop"),
             ParseErrorKind::ContinueOutsideLoop => write!(f, "'continue' outside of a loop"),
@@ -1150,6 +1153,10 @@ impl Parser {
     fn ty(&mut self) -> Result<Type, ParseError> {
         let pos = self.peek_pos();
         match self.advance() {
+            Token::Ident(name) if self.peek() == &Token::ColonColon => {
+                self.check_module(&name, pos)?;
+                self.named_type(name, pos)
+            }
             Token::Ident(name) => match name.as_str() {
                 "int" => Ok(Type::Int),
                 "float" => Ok(Type::Float),
@@ -1655,7 +1662,11 @@ impl Parser {
                 }
                 self.named(name, pos)
             }
-            Token::Ident(name) => self.named(name, pos),
+            Token::Ident(name) => {
+                let named = self.named(name.clone(), pos)?;
+                self.check_module(&name, pos)?;
+                Ok(named)
+            }
             Token::LBrace => Ok(ExprKind::Block(self.block()?).at(pos)),
             Token::LBracket => self.with_struct_literals(true, |p| p.array_or_map(pos)),
             Token::If => self.if_expr(pos),
@@ -1947,7 +1958,9 @@ impl Parser {
                 self.struct_pattern(self.type_name(name))?
             }
             Token::Ident(name) if self.peek() == &Token::ColonColon => {
-                self.variant_pattern(self.type_name(name))?
+                let pattern = self.variant_pattern(self.type_name(name.clone()))?;
+                self.check_module(&name, pos)?;
+                pattern
             }
             Token::Ident(name) if !name.contains("::") => {
                 let kind = binding_kind(name);
@@ -2388,11 +2401,27 @@ impl Parser {
             let found = self.peek().clone();
             return Err(ParseErrorKind::Expected { what, found }.at(self.peek_pos()));
         }
-        self.path(what)
+        self.any_ident(what)
     }
 
     // A name that may be of a module, as `geo::Point`.
     fn path(&mut self, what: &'static str) -> Result<String, ParseError> {
+        let pos = self.peek_pos();
+        let name = self.any_ident(what)?;
+        self.check_module(&name, pos)?;
+        Ok(name)
+    }
+
+    // Reports `name` if `::` follows where only the name of a module, which
+    // `join_paths` would have joined with the next one, could stand before it.
+    fn check_module(&self, name: &str, pos: Pos) -> Result<(), ParseError> {
+        if self.peek() == &Token::ColonColon && !name.contains("::") {
+            return Err(ParseErrorKind::UnknownModule(name.to_string()).at(pos));
+        }
+        Ok(())
+    }
+
+    fn any_ident(&mut self, what: &'static str) -> Result<String, ParseError> {
         let pos = self.peek_pos();
         match self.advance() {
             Token::Ident(name) => Ok(name),
