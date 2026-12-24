@@ -114,3 +114,14 @@ pub fn flatten<T>(a: [[T]]) -> [T] {
     }
     all
 }
+
+// Arrays of `size` items each; the last one has what is left.
+pub fn chunks<T>(a: [T], size: int) -> [[T]] {
+    if size < 1 { panic("chunks needs a size of at least 1, got {size}"); }
+    let mut parts: [[T]] = [];
+    for i in 0..a.len() {
+        if i % size == 0 { parts.push([]); }
+        parts[i / size].push(a[i]);
+    }
+    parts
+}

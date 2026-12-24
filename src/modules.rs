@@ -678,10 +678,16 @@ let _c: Circle = circle::Circle { r: 1 };",
             "list::group_by([], |x: int| x).len() == 0",
             "list::unique([3, 1, 3, 2, 1]) == [3, 1, 2] && list::unique([1.5, 1.5]) == [1.5]",
             "list::flatten([[1], [], [2, 3]]) == [1, 2, 3]",
+            "list::chunks([1, 2, 3, 4, 5], 2) == [[1, 2], [3, 4], [5]]",
+            "list::chunks([1, 2], 2) == [[1, 2]] && list::chunks([\"a\"], 9) == [[\"a\"]]",
+            "list::chunks([1, 2], 9223372036854775807) == [[1, 2]]",
         ]);
         let main = "use std::list::{min, max};
 let none: [int] = [];\nprint((min(none), max(none)));";
         assert_eq!(run(main, &[]).unwrap(), "(None, None)\n");
+        let main = "use std::list;
+let none: [int] = [];\nprint(list::chunks(none, 1));";
+        assert_eq!(run(main, &[]).unwrap(), "[]\n");
     }
 
     #[test]
@@ -737,6 +743,10 @@ let none: [int] = [];\nprint((min(none), max(none)));";
             (
                 "use std::list::any;\nany([0], |x| 1 / x > 0);",
                 "2:16: division by zero",
+            ),
+            (
+                "use std::list;\nlist::chunks([1], 0);",
+                "2:1: chunks needs a size of at least 1, got 0",
             ),
             (
                 "use std::list;\nfn f(x: int) -> bool { list::any([x], f) }\nf(1);",
