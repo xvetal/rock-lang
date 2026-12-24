@@ -527,6 +527,7 @@ pub enum WarningKind {
     // A pattern of `if let` or `while let`, named here, that matches every
     // value, so the `else` never runs or the loop never ends by it.
     IrrefutablePattern(&'static str),
+    UnusedResult,
 }
 
 impl WarningKind {
@@ -545,6 +546,9 @@ impl fmt::Display for WarningKind {
             WarningKind::UnreachablePattern => write!(f, "unreachable pattern"),
             WarningKind::IrrefutablePattern(what) => {
                 write!(f, "the pattern of {what} matches every value")
+            }
+            WarningKind::UnusedResult => {
+                write!(f, "unused Result: an error in it is lost")
             }
         }
     }
@@ -2386,7 +2390,11 @@ impl<'a> Checker<'a> {
                     self.reassign(i, value, *pos, true);
                 }
                 Stmt::Expr(expr) => {
-                    self.expr(expr);
+                    let found = self.expr(expr);
+                    if matches!(found, Type::Named(name, _) if name == RESULT) {
+                        let warning = WarningKind::UnusedResult.at(value_pos(expr));
+                        self.warnings.push(warning);
+                    }
                 }
                 Stmt::Fn(_) | Stmt::Struct(_) | Stmt::Enum(_) | Stmt::Impl(_) | Stmt::Trait(_) => {}
             }
@@ -5035,7 +5043,7 @@ mod tests {
             fn h(r: &Option<int>) -> Option<str> { let n: int = (*r)?; Option::Some(\"{n}\") }
             let c = |s: str| Option::Some(s.to_int()?);
             let d: Option<int> = c(\"1\");
-            f(\"1\"); g(\"1\"); h(&d);";
+            f(\"1\"); let _ = g(\"1\"); h(&d);";
         assert_eq!(warnings(ok), Vec::<String>::new());
         let p = "fn p() -> Result<int, int> { Result::Ok(1) }\n";
         assert_eq!(
@@ -6017,6 +6025,53 @@ fn g() -> Option<bool> {{ let x: str = \"1\".to_int()?; Option::None }}"
         ] {
             assert_eq!(errors(input), [error], "{input}");
         }
+    }
+
+    #[test]
+    fn unused_results() {
+        let program = |code: &str| {
+            format!(
+                "fn f() -> Result<int, str> {{ Result::Ok(1) }}
+struct S {{}}
+impl S {{ fn m(&self) -> Result<int, str> {{ f() }} }}
+{code}"
+            )
+        };
+        for (code, pos) in [
+            ("f();", "4:1"),
+            ("write_file(\"a\", \"b\");", "4:1"),
+            ("let s = S {}; s.m();", "4:17"),
+            ("f().map_err(|e| e.len());", "4:5"),
+            ("fn g() { f(); }", "4:10"),
+            ("(|| { f(); })();", "4:7"),
+            ("let g = |x| { f(); x + 1 }; g(1);", "4:15"),
+            ("let g = f; g();", "4:12"),
+            ("match 1 { 1 => f(), _ => f() } print(1);", "4:1"),
+            ("if true { f() } else { f() } print(1);", "4:1"),
+            ("{ f() } print(1);", "4:3"),
+            ("while false { f(); }", "4:15"),
+            ("fn g<T>(x: T) -> T { x } g(f());", "4:26"),
+        ] {
+            let warning = format!("{pos}: unused Result: an error in it is lost");
+            assert_eq!(warnings(&program(code)), [warning], "{code}");
+        }
+        for code in [
+            "f().unwrap();",
+            "f().is_ok();",
+            "f().ok();",
+            "let _ = f();",
+            "match f() { Result::Ok(_) => print(1), Result::Err(_) => print(2) }",
+            "fn g() -> Result<int, str> { f()?; f() }",
+            "fn g() -> Result<int, str> { return f(); }",
+            "(|| f())().unwrap();",
+            "let mut r = f(); r = f(); print(r);",
+            "let mut a = [1]; a.pop();",
+            "f()",
+        ] {
+            assert_eq!(warnings(&program(code)), [""; 0], "{code}");
+        }
+        let own = "fn f() { enum Result { A } let g = || Result::A; g(); }";
+        assert_eq!(warnings(own), [""; 0]);
     }
 
     #[test]
