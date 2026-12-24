@@ -1016,9 +1016,10 @@ fn declare_types(program: &Program, env: &Env) -> (Vec<TypeInfo>, Vec<CheckError
             _ => continue,
         };
         let name = name.clone();
-        if BUILTIN_TYPES.contains(&name.as_str()) {
+        let shown = written(&name);
+        if BUILTIN_TYPES.contains(&shown.as_str()) {
             errors.push(CheckErrorKind::BuiltinType(name).at(pos));
-        } else if matches!(kind, TypeKind::Trait(_)) && is_builtin_trait(&name) {
+        } else if matches!(kind, TypeKind::Trait(_)) && is_builtin_trait(&shown) {
             errors.push(CheckErrorKind::BuiltinTrait(name).at(pos));
         } else if types.iter().any(|s| s.name == name) {
             errors.push(CheckErrorKind::DuplicateType(name).at(pos));

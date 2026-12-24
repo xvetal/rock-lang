@@ -4,6 +4,7 @@ mod chunk;
 mod compiler;
 mod coverage;
 mod lexer;
+mod modules;
 mod parser;
 mod prelude;
 mod runtime;
@@ -14,12 +15,14 @@ use std::env;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::panic;
+use std::path::Path;
 use std::process::ExitCode;
 use std::thread;
 
 use ast::Program;
 use checker::{CheckError, Checked, Env, Resolved, Warning};
 use compiler::Scope;
+use modules::Files;
 use value::Value;
 use vm::Vm;
 
@@ -81,29 +84,26 @@ fn repl() {
     }
 }
 
-fn read(path: &str) -> Result<String, String> {
-    fs::read_to_string(path).map_err(|e| format!("cannot read '{path}': {e}"))
-}
-
 fn run_file(path: &str, args: &[String]) -> Result<Value, Errors> {
     let mut vm = Vm::new(io::stdout())
         .input(|line| io::stdin().read_line(line))
         .args(args);
     let (env, scope) = prelude::load(&mut vm);
-    let (program, resolved) = check_file(path, &env)?;
+    let (program, resolved, files) = check_file(path, &env)?;
     let bytecode = compiler::compile(&program, &resolved, &scope);
-    let value = vm.run(&bytecode).map_err(|e| e.to_string())?;
+    let value = (vm.run(&bytecode)).map_err(|e| files.located(e.pos, e))?;
     Ok(value)
 }
 
 // The whole file is known, so top-level variables get their warnings too.
-fn check_file(path: &str, env: &Env) -> Result<(Program, Resolved), Errors> {
-    let source = read(path)?;
-    let (program, checked) = check(&source, env)?;
+fn check_file(path: &str, env: &Env) -> Result<(Program, Resolved, Files), Errors> {
+    let read = |path: &Path| fs::read_to_string(path).map_err(|e| e.to_string());
+    let (program, files) = modules::load(path, env.next_id(), read)?;
+    let checked = checker::check(&program, env);
     let mut warnings = checked.warnings;
     warnings.extend(checker::finish(&checked.env));
-    diagnose(checked.errors, warnings)?;
-    Ok((program, checked.resolved))
+    diagnose(checked.errors, warnings, &files)?;
+    Ok((program, checked.resolved, files))
 }
 
 struct Errors(Vec<String>);
@@ -136,19 +136,20 @@ fn report(result: Result<Value, Errors>) -> ExitCode {
     }
 }
 
-fn diagnose(errors: Vec<CheckError>, warnings: Vec<Warning>) -> Result<(), Errors> {
-    warn(warnings);
+fn diagnose(errors: Vec<CheckError>, warnings: Vec<Warning>, files: &Files) -> Result<(), Errors> {
+    warn(warnings, files);
     if errors.is_empty() {
         Ok(())
     } else {
-        Err(errors.into())
+        let located = errors.iter().map(|e| files.located(e.pos, e));
+        Err(Errors(located.collect()))
     }
 }
 
-fn warn(mut warnings: Vec<Warning>) {
+fn warn(mut warnings: Vec<Warning>, files: &Files) {
     warnings.sort_by_key(|w| w.pos);
     for warning in warnings {
-        eprintln!("warning: {warning}");
+        eprintln!("warning: {}", files.located(warning.pos, warning));
     }
 }
 
@@ -159,7 +160,7 @@ fn run(
     source: &str,
 ) -> Result<Value, Errors> {
     let (program, checked) = check(source, env)?;
-    diagnose(checked.errors, checked.warnings)?;
+    diagnose(checked.errors, checked.warnings, &Files::default())?;
     let bytecode = compiler::compile(&program, &checked.resolved, scope);
     let value = vm.run(&bytecode).map_err(|e| e.to_string())?;
     *env = checked.env;

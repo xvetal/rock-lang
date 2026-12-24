@@ -637,19 +637,51 @@ pub fn qualified_name(ty: &str, name: &str) -> String {
     format!("{ty}::{name}")
 }
 
-// `text` with the names of declarations in blocks as the program writes
-// them, without the `#1` that the parser adds to `helper#1`.
+// `text` with the names of declarations as the program writes them, without
+// what the parser adds to `helper#1` in a block and to `Point#2@geo` in the
+// module `geo`. If two types in it would look the same, one of a module
+// becomes `geo::Point`.
 pub fn written(text: &str) -> String {
+    let parts = name_parts(text);
     let mut written = String::new();
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '#' && chars.peek().is_some_and(char::is_ascii_digit) {
-            while chars.next_if(char::is_ascii_digit).is_some() {}
-        } else {
-            written.push(c);
+    for (word, own) in &parts {
+        let alike = |(other, id): &(&str, &str)| other == word && !id.is_empty() && id != own;
+        if let Some((_, module)) = own.split_once('@')
+            && parts.iter().any(alike)
+        {
+            written += &qualified_name(module, "");
         }
+        written += word;
     }
     written
+}
+
+// Splits `text` into words and what is between them, each word with what
+// the parser added to it, as `#1`.
+fn name_parts(text: &str) -> Vec<(&str, &str)> {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut parts = Vec::new();
+    let mut rest = text;
+    while let Some(first) = rest.chars().next() {
+        let end = rest
+            .find(|c| is_word(c) != is_word(first))
+            .unwrap_or(rest.len());
+        let (word, after) = rest.split_at(end);
+        let digits = after.strip_prefix('#').map_or(0, |id| {
+            id.find(|c: char| !c.is_ascii_digit()).unwrap_or(id.len())
+        });
+        let mut len = 0;
+        if is_word(first) && digits > 0 {
+            len = 1 + digits;
+            if let Some(module) = after[len..].strip_prefix('@') {
+                len += 1 + module.find(|c| !is_word(c)).unwrap_or(module.len());
+            }
+        }
+        let (own, after) = after.split_at(len);
+        parts.push((word, own));
+        rest = after;
+    }
+    parts
 }
 
 // The number in a name such as `helper#1` or `P#2::new`.
@@ -695,7 +727,7 @@ impl Stmt {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Program {
     pub stmts: Vec<Stmt>,
     pub expr: Option<Expr>,

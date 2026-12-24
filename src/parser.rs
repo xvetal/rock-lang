@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::{fmt, mem};
 
 use crate::ast::{
@@ -6,6 +7,7 @@ use crate::ast::{
     TraitDecl, Type, UnaryOp, Variant, has_method, is_call, qualified_name, written,
 };
 use crate::lexer::{Located, Piece, Pos, Token};
+use crate::prelude::{OPTION, RESULT};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParseError {
@@ -37,6 +39,13 @@ pub enum ParseErrorKind {
     // A type that no trait can be implemented for, such as a tuple.
     ImplFor(Type),
     MisplacedRef,
+    UseInRepl,
+    LateUse,
+    CodeInModule,
+    // A name that a module does not declare.
+    NotInModule { name: String, module: String },
+    // A name in `use` that the file already has.
+    AlreadyDeclared(String),
     BreakOutsideLoop,
     ContinueOutsideLoop,
     TooDeep,
@@ -89,6 +98,15 @@ impl fmt::Display for ParseErrorKind {
                     "a reference can only be the type of a parameter, a variable, a struct field or what a function returns"
                 )
             }
+            ParseErrorKind::UseInRepl => write!(f, "'use' only works in a file"),
+            ParseErrorKind::LateUse => write!(f, "'use' must come before other code"),
+            ParseErrorKind::CodeInModule => {
+                write!(f, "a module can only have declarations")
+            }
+            ParseErrorKind::NotInModule { name, module } => {
+                write!(f, "no {name} in module {module}")
+            }
+            ParseErrorKind::AlreadyDeclared(name) => write!(f, "{name} is already declared"),
             ParseErrorKind::BreakOutsideLoop => write!(f, "'break' outside of a loop"),
             ParseErrorKind::ContinueOutsideLoop => write!(f, "'continue' outside of a loop"),
             ParseErrorKind::TooDeep => {
@@ -103,9 +121,35 @@ const MAX_DEPTH: usize = 256;
 
 type StructFields = (Vec<(String, Pos, Expr)>, Option<Box<Expr>>);
 
+// `use geo;`, or `use geo::{Point, area};` with the names in `items`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Use {
+    pub module: String,
+    pub pos: Pos,
+    pub items: Option<Vec<(String, Pos)>>,
+}
+
+// A name declared outside of blocks, with the one that it has in the whole
+// program, such as `area#1@geo`. Functions and types do not share names.
+#[derive(Debug, Clone)]
+pub struct Declared {
+    pub is_fn: bool,
+    pub name: String,
+    pub own: String,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Source {
+    Repl,
+    // The file that is run.
+    Main,
+    Module,
+}
+
 pub struct Parser {
     tokens: Vec<Located>,
     pos: usize,
+    source: Source,
     in_fn: bool,
     in_method: bool,
     in_loop: bool,
@@ -134,6 +178,7 @@ impl Parser {
         Self {
             tokens,
             pos: 0,
+            source: Source::Repl,
             in_fn: false,
             in_method: false,
             in_loop: false,
@@ -158,12 +203,125 @@ impl Parser {
         self
     }
 
+    // A file of a program. Only the first one can have code outside of
+    // functions.
+    pub fn file(tokens: Vec<Located>, is_main: bool) -> Self {
+        Self {
+            source: if is_main {
+                Source::Main
+            } else {
+                Source::Module
+            },
+            ..Self::new(tokens)
+        }
+    }
+
+    // Each `use` at the start of the file.
+    pub fn uses(&mut self) -> Result<Vec<Use>, ParseError> {
+        let mut uses = Vec::new();
+        while self.peek() == &Token::Use {
+            self.advance();
+            let pos = self.peek_pos();
+            let module = self.ident("module name after 'use'")?;
+            let mut items = None;
+            if self.peek() == &Token::ColonColon {
+                self.advance();
+                let item = |p: &mut Self| {
+                    let pos = p.peek_pos();
+                    Ok((p.ident("name from the module")?, pos))
+                };
+                items = Some(if self.peek() == &Token::LBrace {
+                    self.advance();
+                    self.list(Token::RBrace, item)?
+                } else {
+                    vec![item(self)?]
+                });
+            }
+            self.expect(Token::Semicolon, "';'")?;
+            uses.push(Use { module, pos, items });
+        }
+        Ok(uses)
+    }
+
+    // The functions and types that the file declares, each once.
+    pub fn declared(&self) -> Vec<(bool, String)> {
+        let mut found = self.items_ahead();
+        let mut seen = HashSet::new();
+        found.retain(|item| seen.insert(item.clone()));
+        found
+    }
+
+    // Makes the names in `own`, which the file declares, and those that its
+    // `uses` give known in it. `modules` has the names of each module.
+    pub fn link(
+        &mut self,
+        own: &[Declared],
+        uses: &[Use],
+        modules: &HashMap<String, Vec<Declared>>,
+    ) {
+        let entry = |is_fn, name: String, own: &str| {
+            if is_fn {
+                Name::Fn(name, own.to_string())
+            } else {
+                Name::Type(name, own.to_string())
+            }
+        };
+        let mut taken: HashSet<(bool, &str)> = HashSet::new();
+        for item in own {
+            taken.insert((item.is_fn, &item.name));
+            (self.names).push(entry(item.is_fn, item.name.clone(), &item.own));
+        }
+        let mut whole: HashMap<&str, &[Declared]> = HashMap::new();
+        for used in uses {
+            let declared = &modules[&used.module];
+            let Some(items) = &used.items else {
+                let builtin = BUILTIN_TYPES.contains(&&*used.module)
+                    || [OPTION, RESULT].contains(&&*used.module);
+                // `geo::new` would also be a function of a type `geo`.
+                if !taken.insert((false, &used.module)) || builtin {
+                    let kind = ParseErrorKind::AlreadyDeclared(used.module.clone());
+                    self.errors.push(kind.at(used.pos));
+                }
+                whole.insert(&used.module, declared);
+                for item in declared {
+                    let name = qualified_name(&used.module, &item.name);
+                    self.names.push(entry(item.is_fn, name, &item.own));
+                }
+                continue;
+            };
+            for (name, pos) in items {
+                let mut found = declared.iter().filter(|item| item.name == *name).peekable();
+                if found.peek().is_none() {
+                    let (name, module) = (name.clone(), used.module.clone());
+                    self.errors
+                        .push(ParseErrorKind::NotInModule { name, module }.at(*pos));
+                }
+                for item in found {
+                    if !taken.insert((item.is_fn, name)) {
+                        let kind = ParseErrorKind::AlreadyDeclared(name.clone());
+                        self.errors.push(kind.at(*pos));
+                        break;
+                    }
+                    self.names.push(entry(item.is_fn, name.clone(), &item.own));
+                }
+            }
+        }
+        let tokens = mem::take(&mut self.tokens);
+        let start = self.pos;
+        self.tokens = join_paths(tokens, start, &whole, &mut self.errors);
+    }
+
     // Parses the whole program. On a syntax error the parser skips to the next
     // statement and goes on, so it returns all errors, not only the first.
-    pub fn parse(mut self) -> Result<Program, Vec<ParseError>> {
+    pub fn parse(self) -> Result<Program, Vec<ParseError>> {
+        self.parse_file().0
+    }
+
+    // Also gives the number after those in the names of the declarations.
+    pub fn parse_file(mut self) -> (Result<Program, Vec<ParseError>>, usize) {
         let (mut stmts, expr) = self.sequence(true);
         stmts.append(&mut self.items);
-        if self.errors.is_empty() {
+        let result = if self.errors.is_empty() {
             Ok(Program {
                 stmts,
                 expr,
@@ -172,7 +330,8 @@ impl Parser {
             })
         } else {
             Err(self.errors)
-        }
+        };
+        (result, self.next_id)
     }
 
     fn block(&mut self) -> Result<Block, ParseError> {
@@ -191,10 +350,27 @@ impl Parser {
     // statements are recorded, so a block always fails only at the end of input.
     fn sequence(&mut self, top_level: bool) -> (Vec<Stmt>, Option<Expr>) {
         let mut stmts = Vec::new();
+        let mut only_declarations = top_level && self.source == Source::Module;
         loop {
             let start = self.pos;
             self.stmt_start = start;
             let pos = self.peek_pos();
+            if only_declarations
+                && !matches!(
+                    self.peek(),
+                    Token::Eof
+                        | Token::RBrace
+                        | Token::Use
+                        | Token::Fn
+                        | Token::Struct
+                        | Token::Enum
+                        | Token::Impl
+                        | Token::Trait
+                )
+            {
+                self.errors.push(ParseErrorKind::CodeInModule.at(pos));
+                only_declarations = false;
+            }
             let stmt = match self.peek() {
                 Token::Eof => return (stmts, None),
                 Token::RBrace if !top_level => return (stmts, None),
@@ -205,6 +381,8 @@ impl Parser {
                 Token::Enum => self.declaration(top_level, Self::enum_decl),
                 Token::Impl => self.declaration(top_level, Self::impl_decl),
                 Token::Trait => self.declaration(top_level, Self::trait_decl),
+                Token::Use if self.source == Source::Repl => Err(ParseErrorKind::UseInRepl.at(pos)),
+                Token::Use => Err(ParseErrorKind::LateUse.at(pos)),
                 _ => match self.expr() {
                     Ok(value) => {
                         let pos = self.peek_pos();
@@ -283,6 +461,28 @@ impl Parser {
     // declarations of a name there, so that the checker reports them.
     // `outer` is where the names of the block start.
     fn declare_items(&mut self, outer: usize) {
+        for (is_fn, name) in self.items_ahead() {
+            let declared = self.names[outer..].iter().any(|entry| match entry {
+                Name::Fn(other, _) => is_fn && *other == name,
+                Name::Type(other, _) => !is_fn && *other == name,
+                _ => false,
+            });
+            if declared {
+                continue;
+            }
+            let own = format!("{name}#{}", self.next_id);
+            self.next_id += 1;
+            self.names.push(if is_fn {
+                Name::Fn(name, own)
+            } else {
+                Name::Type(name, own)
+            });
+        }
+    }
+
+    // The names of the functions, marked with `true`, and of the types that
+    // the rest of the block or of the file declares.
+    fn items_ahead(&self) -> Vec<(bool, String)> {
         let mut depth = 0;
         let mut found = Vec::new();
         for (i, located) in self.tokens.iter().enumerate().skip(self.pos) {
@@ -301,23 +501,7 @@ impl Parser {
                 _ => {}
             }
         }
-        for (is_fn, name) in found {
-            let declared = self.names[outer..].iter().any(|entry| match entry {
-                Name::Fn(other, _) => is_fn && *other == name,
-                Name::Type(other, _) => !is_fn && *other == name,
-                _ => false,
-            });
-            if declared {
-                continue;
-            }
-            let own = format!("{name}#{}", self.next_id);
-            self.next_id += 1;
-            self.names.push(if is_fn {
-                Name::Fn(name, own)
-            } else {
-                Name::Type(name, own)
-            });
-        }
+        found
     }
 
     // The variables that `pattern` binds, which are in scope from now on.
@@ -358,6 +542,21 @@ impl Parser {
                 _ => {}
             }
         }
+        self.other_name(name)
+    }
+
+    // `geo::Point` where a function goes, or `geo::area` where a type goes,
+    // with the name of its own, so that the checker does not find it.
+    fn other_name(&self, name: String) -> String {
+        if name.contains("::") {
+            for entry in &self.names {
+                if let Name::Fn(other, own) | Name::Type(other, own) = entry
+                    && *other == name
+                {
+                    return own.clone();
+                }
+            }
+        }
         name
     }
 
@@ -382,7 +581,7 @@ impl Parser {
                 return own.clone();
             }
         }
-        name
+        self.other_name(name)
     }
 
     // Records the error and skips the rest of the broken statement: up to and
@@ -437,7 +636,12 @@ impl Parser {
                     self.advance();
                     return;
                 }
-                Token::Let | Token::Struct | Token::Enum | Token::Impl | Token::Trait
+                Token::Let
+                | Token::Struct
+                | Token::Enum
+                | Token::Impl
+                | Token::Trait
+                | Token::Use
                     if can_stop =>
                 {
                     return;
@@ -627,7 +831,7 @@ impl Parser {
     fn impl_body(&mut self) -> Result<Stmt, ParseError> {
         let mut of = None;
         let mut pos = self.peek_pos();
-        let name = self.ident("type or trait name after 'impl'")?;
+        let name = self.path("type or trait name after 'impl'")?;
         let ty = if self.peek() == &Token::For {
             self.advance();
             of = Some(self.trait_name(name, pos));
@@ -834,7 +1038,7 @@ impl Parser {
         while more {
             self.advance();
             let pos = self.peek_pos();
-            let name = self.ident("bound")?;
+            let name = self.path("bound")?;
             bounds.push(match name.as_str() {
                 "Eq" => Bound::Eq,
                 "Ord" => Bound::Ord,
@@ -1745,7 +1949,7 @@ impl Parser {
             Token::Ident(name) if self.peek() == &Token::ColonColon => {
                 self.variant_pattern(self.type_name(name))?
             }
-            Token::Ident(name) => {
+            Token::Ident(name) if !name.contains("::") => {
                 let kind = binding_kind(name);
                 self.subpattern(kind)?
             }
@@ -2176,7 +2380,19 @@ impl Parser {
         }
     }
 
+    // A name that the program declares or uses here, so not `geo::Point`.
     fn ident(&mut self, what: &'static str) -> Result<String, ParseError> {
+        if let Token::Ident(name) = self.peek()
+            && name.contains("::")
+        {
+            let found = self.peek().clone();
+            return Err(ParseErrorKind::Expected { what, found }.at(self.peek_pos()));
+        }
+        self.path(what)
+    }
+
+    // A name that may be of a module, as `geo::Point`.
+    fn path(&mut self, what: &'static str) -> Result<String, ParseError> {
         let pos = self.peek_pos();
         match self.advance() {
             Token::Ident(name) => Ok(name),
@@ -2245,12 +2461,62 @@ fn with_path(target: Expr, path: Vec<(Pos, Access)>) -> Expr {
 // what follows the `#` is left out wherever the name is shown. A variable
 // hides a function of its name, but not in a function declared in its
 // scope, which cannot see variables around it.
+//
+// In a program of several files, each declaration outside of blocks also has
+// such a name, as `helper#1@geo` in the module `geo`.
 enum Name {
     Var(String),
     Fn(String, String),
     Type(String, String),
     // The start of the body of a function.
     Body,
+}
+
+// `tokens` with `geo::Point`, where `geo` is one of `modules`, as a single
+// name, so that it can stand wherever `Point` can. Those before `start` stay.
+fn join_paths(
+    tokens: Vec<Located>,
+    start: usize,
+    modules: &HashMap<&str, &[Declared]>,
+    errors: &mut Vec<ParseError>,
+) -> Vec<Located> {
+    let mut joined: Vec<Located> = Vec::with_capacity(tokens.len());
+    let mut tokens = tokens.into_iter().enumerate().peekable();
+    while let Some((i, mut located)) = tokens.next() {
+        if let Token::Interp(pieces) = &mut located.token {
+            for piece in pieces {
+                if let Piece::Code(code) = piece {
+                    *code = join_paths(mem::take(code), 0, modules, errors);
+                }
+            }
+        }
+        // `p.geo::x` and `E::geo::x` are not names of a module.
+        let inside =
+            (joined.last()).is_some_and(|t| matches!(t.token, Token::Dot | Token::ColonColon));
+        if i >= start
+            && !inside
+            && let Token::Ident(module) = &located.token
+            && let Some(declared) = modules.get(module.as_str())
+            && let Some((_, colons)) = tokens.next_if(|(_, t)| t.token == Token::ColonColon)
+        {
+            let Some((_, item)) = tokens.next_if(|(_, t)| matches!(t.token, Token::Ident(_)))
+            else {
+                joined.extend([located, colons]);
+                continue;
+            };
+            let Token::Ident(name) = item.token else {
+                unreachable!("checked above");
+            };
+            let path = qualified_name(module, &name);
+            if !declared.iter().any(|item| item.name == name) {
+                let module = module.clone();
+                errors.push(ParseErrorKind::NotInModule { name, module }.at(item.pos));
+            }
+            located.token = Token::Ident(path);
+        }
+        joined.push(located);
+    }
+    joined
 }
 
 // The name of the item in `for (i, x) in a`, which no program can write.
@@ -2315,7 +2581,11 @@ mod tests {
     use BinaryOp::{Add, Div, Eq, Ge, Gt, Le, Lt, Mul, Ne, Rem, Sub};
     use LogicalOp::{And, Or};
 
-    const NO_POS: Pos = Pos { line: 0, col: 0 };
+    const NO_POS: Pos = Pos {
+        file: 0,
+        line: 0,
+        col: 0,
+    };
 
     // Requires exactly one error if parsing fails: the old error tests also
     // check that recovery does not report extra errors.
@@ -2580,7 +2850,7 @@ mod tests {
     }
 
     fn at(kind: ParseErrorKind, line: usize, col: usize) -> ParseError {
-        kind.at(Pos { line, col })
+        kind.at(Pos { file: 0, line, col })
     }
 
     fn int(n: i64) -> Expr {
@@ -2987,7 +3257,14 @@ mod tests {
         let ExprKind::Interp(parts) = parse_located("\"a\n{ x }\"").kind else {
             panic!("expected an interpolated string");
         };
-        assert_eq!(parts[1].pos, Pos { line: 2, col: 3 });
+        assert_eq!(
+            parts[1].pos,
+            Pos {
+                file: 0,
+                line: 2,
+                col: 3
+            }
+        );
     }
 
     #[test]
@@ -3331,7 +3608,14 @@ mod tests {
             ))
         );
         // A call is located at the name of the function, or else at `(`.
-        assert_eq!(parse_located("f(1)(2)").pos, Pos { line: 1, col: 5 });
+        assert_eq!(
+            parse_located("f(1)(2)").pos,
+            Pos {
+                file: 0,
+                line: 1,
+                col: 5
+            }
+        );
     }
 
     #[test]
@@ -5030,67 +5314,156 @@ mod tests {
     #[test]
     fn infix_expressions_are_located_at_their_operator() {
         let expr = parse_located("a * (b +\n  c)");
-        assert_eq!(expr.pos, Pos { line: 1, col: 3 });
+        assert_eq!(
+            expr.pos,
+            Pos {
+                file: 0,
+                line: 1,
+                col: 3
+            }
+        );
         let ExprKind::Binary { left, rest } = expr.kind else {
             panic!("expected a binary expression");
         };
-        assert_eq!(left.pos, Pos { line: 1, col: 1 });
+        assert_eq!(
+            left.pos,
+            Pos {
+                file: 0,
+                line: 1,
+                col: 1
+            }
+        );
         let [(_, _, right)] = &rest[..] else {
             panic!("expected one operator");
         };
-        assert_eq!(right.pos, Pos { line: 1, col: 8 });
+        assert_eq!(
+            right.pos,
+            Pos {
+                file: 0,
+                line: 1,
+                col: 8
+            }
+        );
         let ExprKind::Binary { rest, .. } = &right.kind else {
             panic!("expected a binary expression");
         };
-        assert_eq!(rest[0].2.pos, Pos { line: 2, col: 3 });
+        assert_eq!(
+            rest[0].2.pos,
+            Pos {
+                file: 0,
+                line: 2,
+                col: 3
+            }
+        );
     }
 
     #[test]
     fn index_is_located_at_its_bracket() {
         let expr = parse_located("a[0]\n  [1]");
-        assert_eq!(expr.pos, Pos { line: 2, col: 3 });
+        assert_eq!(
+            expr.pos,
+            Pos {
+                file: 0,
+                line: 2,
+                col: 3
+            }
+        );
         let ExprKind::Access { path, .. } = expr.kind else {
             panic!("expected an index expression");
         };
         let positions: Vec<Pos> = path.iter().map(|(pos, _)| *pos).collect();
         assert_eq!(
             positions,
-            [Pos { line: 1, col: 2 }, Pos { line: 2, col: 3 }]
+            [
+                Pos {
+                    file: 0,
+                    line: 1,
+                    col: 2
+                },
+                Pos {
+                    file: 0,
+                    line: 2,
+                    col: 3
+                }
+            ]
         );
     }
 
     #[test]
     fn field_is_located_at_its_name() {
         let expr = parse_located("a[0].\n  x");
-        assert_eq!(expr.pos, Pos { line: 2, col: 3 });
+        assert_eq!(
+            expr.pos,
+            Pos {
+                file: 0,
+                line: 2,
+                col: 3
+            }
+        );
         let ExprKind::Access { path, .. } = expr.kind else {
             panic!("expected an access expression");
         };
         let positions: Vec<Pos> = path.iter().map(|(pos, _)| *pos).collect();
         assert_eq!(
             positions,
-            [Pos { line: 1, col: 2 }, Pos { line: 2, col: 3 }]
+            [
+                Pos {
+                    file: 0,
+                    line: 1,
+                    col: 2
+                },
+                Pos {
+                    file: 0,
+                    line: 2,
+                    col: 3
+                }
+            ]
         );
     }
 
     #[test]
     fn chain_is_located_at_its_last_operator() {
         let expr = parse_located("a - b\n  + c");
-        assert_eq!(expr.pos, Pos { line: 2, col: 3 });
+        assert_eq!(
+            expr.pos,
+            Pos {
+                file: 0,
+                line: 2,
+                col: 3
+            }
+        );
         let ExprKind::Binary { rest, .. } = expr.kind else {
             panic!("expected a binary expression");
         };
         let positions: Vec<Pos> = rest.iter().map(|(_, pos, _)| *pos).collect();
         assert_eq!(
             positions,
-            [Pos { line: 1, col: 3 }, Pos { line: 2, col: 3 }]
+            [
+                Pos {
+                    file: 0,
+                    line: 1,
+                    col: 3
+                },
+                Pos {
+                    file: 0,
+                    line: 2,
+                    col: 3
+                }
+            ]
         );
     }
 
     #[test]
     fn other_expressions_are_located_at_their_first_token() {
         let expr = parse_located("if x {\n  -f(y)\n} else {}");
-        assert_eq!(expr.pos, Pos { line: 1, col: 1 });
+        assert_eq!(
+            expr.pos,
+            Pos {
+                file: 0,
+                line: 1,
+                col: 1
+            }
+        );
         let ExprKind::If {
             cond,
             then_branch,
@@ -5099,26 +5472,77 @@ mod tests {
         else {
             panic!("expected an if expression with else");
         };
-        assert_eq!(cond.pos, Pos { line: 1, col: 4 });
-        assert_eq!(else_branch.pos, Pos { line: 3, col: 8 });
+        assert_eq!(
+            cond.pos,
+            Pos {
+                file: 0,
+                line: 1,
+                col: 4
+            }
+        );
+        assert_eq!(
+            else_branch.pos,
+            Pos {
+                file: 0,
+                line: 3,
+                col: 8
+            }
+        );
         let neg = then_branch
             .expr
             .expect("then branch should end with an expression");
-        assert_eq!(neg.pos, Pos { line: 2, col: 3 });
+        assert_eq!(
+            neg.pos,
+            Pos {
+                file: 0,
+                line: 2,
+                col: 3
+            }
+        );
         let ExprKind::Unary { operand: call, .. } = neg.kind else {
             panic!("expected a unary expression");
         };
-        assert_eq!(call.pos, Pos { line: 2, col: 4 });
+        assert_eq!(
+            call.pos,
+            Pos {
+                file: 0,
+                line: 2,
+                col: 4
+            }
+        );
+    }
+
+    #[test]
+    fn use_only_works_in_a_file() {
+        let errors = Parser::new(tokenize("use geo;").unwrap()).parse();
+        assert_eq!(
+            errors.unwrap_err()[0].to_string(),
+            "1:1: 'use' only works in a file"
+        );
     }
 
     #[test]
     fn for_is_located_at_its_keyword() {
         let expr = parse_located("for\n  i in 0..3 {}");
-        assert_eq!(expr.pos, Pos { line: 1, col: 1 });
+        assert_eq!(
+            expr.pos,
+            Pos {
+                file: 0,
+                line: 1,
+                col: 1
+            }
+        );
         let ExprKind::For { var_pos, .. } = expr.kind else {
             panic!("expected a for loop");
         };
-        assert_eq!(var_pos, Pos { line: 2, col: 3 });
+        assert_eq!(
+            var_pos,
+            Pos {
+                file: 0,
+                line: 2,
+                col: 3
+            }
+        );
     }
 
     #[test]
@@ -5135,8 +5559,25 @@ mod tests {
         else {
             panic!("expected one assignment");
         };
-        assert_eq!(*pos, Pos { line: 1, col: 1 });
-        assert_eq!(*op, Some((Mul, Pos { line: 2, col: 3 })));
+        assert_eq!(
+            *pos,
+            Pos {
+                file: 0,
+                line: 1,
+                col: 1
+            }
+        );
+        assert_eq!(
+            *op,
+            Some((
+                Mul,
+                Pos {
+                    file: 0,
+                    line: 2,
+                    col: 3
+                }
+            ))
+        );
     }
 
     #[test]
@@ -5146,20 +5587,62 @@ mod tests {
         assert_eq!(
             program.type_names,
             [
-                (named("Q"), Pos { line: 2, col: 7 }),
-                (named("R"), Pos { line: 3, col: 11 })
+                (
+                    named("Q"),
+                    Pos {
+                        file: 0,
+                        line: 2,
+                        col: 7
+                    }
+                ),
+                (
+                    named("R"),
+                    Pos {
+                        file: 0,
+                        line: 3,
+                        col: 11
+                    }
+                )
             ]
         );
         let [Stmt::Struct(decl), Stmt::Let { value, .. }] = &program.stmts[..] else {
             panic!("expected a struct and a let");
         };
-        assert_eq!(decl.pos, Pos { line: 1, col: 8 });
-        assert_eq!(decl.fields[0].pos, Pos { line: 2, col: 3 });
-        assert_eq!(value.pos, Pos { line: 3, col: 16 });
+        assert_eq!(
+            decl.pos,
+            Pos {
+                file: 0,
+                line: 1,
+                col: 8
+            }
+        );
+        assert_eq!(
+            decl.fields[0].pos,
+            Pos {
+                file: 0,
+                line: 2,
+                col: 3
+            }
+        );
+        assert_eq!(
+            value.pos,
+            Pos {
+                file: 0,
+                line: 3,
+                col: 16
+            }
+        );
         let ExprKind::Struct { fields, .. } = &value.kind else {
             panic!("expected a struct literal");
         };
-        assert_eq!(fields[0].1, Pos { line: 4, col: 3 });
+        assert_eq!(
+            fields[0].1,
+            Pos {
+                file: 0,
+                line: 4,
+                col: 3
+            }
+        );
     }
 
     #[test]
@@ -5673,7 +6156,14 @@ mod tests {
         let ExprKind::Block(block) = body.kind else {
             panic!("expected a block");
         };
-        assert_eq!(block.expr.map(|e| e.pos), Some(Pos { line: 2, col: 4 }));
+        assert_eq!(
+            block.expr.map(|e| e.pos),
+            Some(Pos {
+                file: 0,
+                line: 2,
+                col: 4
+            })
+        );
     }
 
     #[test]

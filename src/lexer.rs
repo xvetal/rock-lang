@@ -23,6 +23,7 @@ pub enum Token {
     Enum,
     Impl,
     Trait,
+    Use,
     Match,
     SelfValue,
     SelfType,
@@ -112,6 +113,7 @@ impl fmt::Display for Token {
             Token::Enum => write!(f, "enum"),
             Token::Impl => write!(f, "impl"),
             Token::Trait => write!(f, "trait"),
+            Token::Use => write!(f, "use"),
             Token::Match => write!(f, "match"),
             Token::SelfValue => write!(f, "self"),
             Token::SelfType => write!(f, "Self"),
@@ -164,6 +166,9 @@ impl fmt::Display for Token {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Pos {
+    // The place of the file among those of the program. Messages show a
+    // position without it.
+    pub file: usize,
     pub line: usize,
     pub col: usize,
 }
@@ -201,8 +206,16 @@ pub struct Located {
 }
 
 pub fn tokenize(input: &str) -> Result<Vec<Located>, String> {
+    tokenize_file(input, 0)
+}
+
+pub fn tokenize_file(input: &str, file: usize) -> Result<Vec<Located>, String> {
     let mut chars = input.chars().peekable();
-    let mut pos = Pos { line: 1, col: 1 };
+    let mut pos = Pos {
+        file,
+        line: 1,
+        col: 1,
+    };
     lex(&mut chars, &mut pos, None)
 }
 
@@ -339,6 +352,7 @@ fn lex(
                     "enum" => Token::Enum,
                     "impl" => Token::Impl,
                     "trait" => Token::Trait,
+                    "use" => Token::Use,
                     "match" => Token::Match,
                     "self" => Token::SelfValue,
                     "Self" => Token::SelfType,
@@ -736,6 +750,14 @@ mod tests {
                 Token::Colon,
                 Token::Eof
             ])
+        );
+    }
+
+    #[test]
+    fn use_keyword() {
+        assert_eq!(
+            tokens("use user"),
+            Ok(vec![Token::Use, ident("user"), Token::Eof])
         );
     }
 
