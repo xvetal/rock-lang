@@ -613,6 +613,9 @@ pub struct ImplDecl {
 pub struct TraitDecl {
     pub name: String,
     pub pos: Pos,
+    // What a type must satisfy to implement the trait, as `Ord` in
+    // `trait Shape: Ord`.
+    pub needs: Vec<Bound>,
     pub methods: Vec<Signature>,
 }
 

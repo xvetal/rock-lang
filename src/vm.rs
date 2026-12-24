@@ -3490,6 +3490,22 @@ mod tests {
     }
 
     #[test]
+    fn bounds_of_traits() {
+        let input = "trait Show { fn show(&self) -> str { \"?\" } }
+            trait Shape: Ord + Show {
+                fn best(self, o: Self) -> Self { if self > o { self } else { o } }
+                fn twice(&self) -> str { self.show() + self.show() }
+            }
+            struct P { x: int }
+            impl Shape for P {} impl Show for P {}
+            impl Shape for int {} impl Show for int { fn show(&self) -> str { self.to_str() } }
+            fn f<T: Shape>(x: T, y: T) { print(x.best(y).twice() + y.show()); }
+            f(P { x: 1 }, P { x: 2 }); f(4, 3);
+            print(P { x: 1 }.best(P { x: 2 }));";
+        assert_eq!(output(input), "???\n443\nP { x: 2 }\n");
+    }
+
+    #[test]
     fn default_methods() {
         let input = "trait Shape {
                 fn area(&self) -> int;

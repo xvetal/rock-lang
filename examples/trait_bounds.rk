@@ -1,0 +1,28 @@
+trait Show { fn show(&self) -> str; }
+
+// Every shape can be compared and shown.
+trait Shape: Ord + Show {
+    fn area(&self) -> int;
+    fn best(self, other: Self) -> Self { if self > other { self } else { other } }
+    fn describe(&self) -> str { self.show() + " of area " + self.area().to_str() }
+}
+
+struct Square { a: int }
+impl Show for Square { fn show(&self) -> str { "square" } }
+impl Shape for Square { fn area(&self) -> int { self.a * self.a } }
+
+fn top<T: Shape>(shapes: [T]) -> T {
+    let mut best = shapes[0];
+    for s in shapes { best = best.best(s); }
+    best
+}
+
+fn show_all<T: Shape>(shapes: [T]) {
+    let mut sorted = shapes;
+    sorted.sort();
+    for s in sorted { print(s.describe()); }
+}
+
+let squares = [Square { a: 3 }, Square { a: 5 }, Square { a: 2 }];
+print(top(squares));
+show_all(squares);

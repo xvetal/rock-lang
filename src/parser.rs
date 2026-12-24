@@ -666,6 +666,7 @@ impl Parser {
         let pos = self.peek_pos();
         let name = self.ident("trait name after 'trait'")?;
         let name = self.type_name(name);
+        let needs = self.bounds()?;
         let ty = Type::Param {
             name: "Self".to_string(),
             bounds: vec![Bound::Trait(name.clone())],
@@ -676,6 +677,7 @@ impl Parser {
         Ok(Stmt::Trait(TraitDecl {
             name,
             pos,
+            needs,
             methods: methods?,
         }))
     }
@@ -818,23 +820,29 @@ impl Parser {
             if p.type_params.iter().any(|(n, _)| *n == name) {
                 return Err(ParseErrorKind::DuplicateTypeParam(name).at(pos));
             }
-            let mut bounds = Vec::new();
-            let mut more = p.peek() == &Token::Colon;
-            while more {
-                p.advance();
-                let pos = p.peek_pos();
-                let name = p.ident("bound")?;
-                bounds.push(match name.as_str() {
-                    "Eq" => Bound::Eq,
-                    "Ord" => Bound::Ord,
-                    _ => Bound::Trait(p.trait_name(name, pos)),
-                });
-                more = p.peek() == &Token::Plus;
-            }
+            let bounds = p.bounds()?;
             p.type_params.push((name.clone(), bounds.clone()));
             Ok((name, bounds))
         })?;
         Ok(params)
+    }
+
+    // `: Shape + Ord`, or nothing.
+    fn bounds(&mut self) -> Result<Vec<Bound>, ParseError> {
+        let mut bounds = Vec::new();
+        let mut more = self.peek() == &Token::Colon;
+        while more {
+            self.advance();
+            let pos = self.peek_pos();
+            let name = self.ident("bound")?;
+            bounds.push(match name.as_str() {
+                "Eq" => Bound::Eq,
+                "Ord" => Bound::Ord,
+                _ => Bound::Trait(self.trait_name(name, pos)),
+            });
+            more = self.peek() == &Token::Plus;
+        }
+        Ok(bounds)
     }
 
     fn variant(&mut self) -> Result<Variant, ParseError> {
@@ -6506,6 +6514,27 @@ mod tests {
             .map(|(name, pos)| (name.as_str(), pos.line, pos.col))
             .collect();
         assert_eq!(names, [("Shape", 2, 22), ("Shape", 2, 35)]);
+    }
+
+    #[test]
+    fn bounds_of_traits() {
+        let program = parse_program("trait A {} trait B: Ord + A + Eq {}").unwrap();
+        let needs: Vec<_> = (program.stmts.iter())
+            .map(|stmt| match stmt {
+                Stmt::Trait(decl) => decl.needs.clone(),
+                _ => panic!("expected a trait"),
+            })
+            .collect();
+        let a = Bound::Trait("A".to_string());
+        assert_eq!(needs, [vec![], vec![Bound::Ord, a, Bound::Eq]]);
+        assert_eq!(program.trait_names.len(), 1);
+        assert_eq!(
+            errors("trait A: {} trait B: Ord + {}"),
+            [
+                "1:10: expected bound, found '{'",
+                "1:28: expected bound, found '{'"
+            ]
+        );
     }
 
     #[test]

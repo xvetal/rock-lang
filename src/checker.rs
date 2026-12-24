@@ -62,6 +62,9 @@ pub enum CheckErrorKind {
     BuiltinType(String),
     UnknownTrait(String),
     BuiltinTrait(String),
+    // A trait that needs itself, as `A` and `B` in `trait A: B` and
+    // `trait B: A`.
+    RecursiveTrait(String),
     // A trait written where a type goes.
     TraitAsType(String),
     AlreadyImplemented {
@@ -275,6 +278,7 @@ impl fmt::Display for CheckErrorKind {
             CheckErrorKind::BuiltinType(name) => write!(f, "{name} is a built-in type"),
             CheckErrorKind::UnknownTrait(name) => write!(f, "unknown trait {name}"),
             CheckErrorKind::BuiltinTrait(name) => write!(f, "{name} is a built-in trait"),
+            CheckErrorKind::RecursiveTrait(name) => write!(f, "recursive trait: {name}"),
             CheckErrorKind::TraitAsType(name) => write!(f, "{name} is a trait, not a type"),
             CheckErrorKind::AlreadyImplemented { of, name } => {
                 write!(f, "{of} is already implemented for {name}")
@@ -547,6 +551,8 @@ struct TypeInfo {
     // `impl Shape for Pair<int, T>`, with no two of the same `impl_name`, as
     // a call finds the method by it when the program runs.
     impls: Vec<Type>,
+    // What a type must satisfy for that, as `Ord` in `trait Shape: Ord`.
+    needs: Vec<Bound>,
 }
 
 #[derive(Debug, Clone)]
@@ -1023,6 +1029,10 @@ fn declare_types(program: &Program, env: &Env) -> (Vec<TypeInfo>, Vec<CheckError
                 kind,
                 pos,
                 impls: Vec::new(),
+                needs: match stmt {
+                    Stmt::Trait(decl) => decl.needs.clone(),
+                    _ => Vec::new(),
+                },
             });
         }
     }
@@ -1114,6 +1124,9 @@ fn declare_types(program: &Program, env: &Env) -> (Vec<TypeInfo>, Vec<CheckError
         if recursive {
             errors.push(CheckErrorKind::RecursiveType(info.name.clone()).at(info.pos));
         }
+        if implied(&info.needs, &types).contains(&Bound::Trait(info.name.clone())) {
+            errors.push(CheckErrorKind::RecursiveTrait(info.name.clone()).at(info.pos));
+        }
     }
     // A field can hold a reference, but not a struct that holds one, nor a
     // reference to such a struct.
@@ -1156,6 +1169,25 @@ fn trait_methods<'a>(name: &str, types: &'a [TypeInfo]) -> Option<&'a [TraitMeth
         TypeKind::Trait(methods) => Some(methods),
         _ => None,
     }
+}
+
+// `bounds` with those that their traits need, each trait once, though
+// several others may need it.
+fn implied(bounds: &[Bound], types: &[TypeInfo]) -> Vec<Bound> {
+    let mut all: Vec<Bound> = Vec::new();
+    let mut left: Vec<&Bound> = bounds.iter().rev().collect();
+    while let Some(bound) = left.pop() {
+        if all.contains(bound) {
+            continue;
+        }
+        all.push(bound.clone());
+        if let Bound::Trait(name) = bound
+            && let Some(info) = types.iter().find(|info| info.name == *name)
+        {
+            left.extend(info.needs.iter().rev());
+        }
+    }
+    all
 }
 
 // The methods that `impl` blocks leave to the traits, each with the place of
@@ -1217,7 +1249,15 @@ fn check_impl(decl: &ImplDecl, types: &[TypeInfo], errors: &mut Vec<CheckError>)
         };
         errors.push(kind.at(decl.pos));
     }
-    let itself = [("Self".to_string(), resolve(&decl.ty, types))];
+    let ty = resolve(&decl.ty, types);
+    let info = types.iter().find(|info| info.name == *of);
+    for bound in info.map_or(&[][..], |info| &info.needs) {
+        if !satisfies(&ty, bound, types, &mut Vec::new()) {
+            let (param, bound, ty) = ("Self".to_string(), bound.clone(), ty.clone());
+            errors.push(CheckErrorKind::Unsatisfied { param, bound, ty }.at(decl.pos));
+        }
+    }
+    let itself = [("Self".to_string(), ty)];
     for found in &decl.methods {
         let (method, of) = (found.name.clone(), of.clone());
         let Some(expected) = methods.iter().find(|m| m.name == method) else {
@@ -1838,9 +1878,9 @@ fn implements(ty: &Type, of: &str, types: &[TypeInfo]) -> bool {
         return true;
     }
     match ty {
-        Type::Param { bounds, .. } => bounds
-            .iter()
-            .any(|b| matches!(b, Bound::Trait(t) if t == of)),
+        Type::Param { bounds, .. } => {
+            (implied(bounds, types).iter()).any(|b| matches!(b, Bound::Trait(t) if t == of))
+        }
         Type::Never | Type::Error => true,
         _ => {
             let Some(name) = ty.impl_name() else {
@@ -1874,7 +1914,10 @@ fn satisfies(ty: &Type, bound: &Bound, types: &[TypeInfo], seen: &mut Vec<String
     match ty {
         Type::Fn { .. } => false,
         // `Ord` values can also be compared with `==`.
-        Type::Param { bounds, .. } => bounds.contains(bound) || bounds.contains(&Bound::Ord),
+        Type::Param { bounds, .. } => {
+            let bounds = implied(bounds, types);
+            bounds.contains(bound) || bounds.contains(&Bound::Ord)
+        }
         Type::Ref { .. } | Type::Range => *bound == Bound::Eq,
         Type::Array(element) => satisfies(element, bound, types, seen),
         Type::Map(key, value) => {
@@ -4148,7 +4191,7 @@ impl<'a> Checker<'a> {
     }
 
     // A method on a value of the type parameter `name`, which one of its
-    // `bounds` has to give.
+    // `bounds`, or of those that they need, has to give.
     fn trait_method(
         &mut self,
         name: String,
@@ -4160,7 +4203,8 @@ impl<'a> Checker<'a> {
     ) -> Type {
         let mut found: Vec<(&String, &Type)> = Vec::new();
         let mut unknown = false;
-        for bound in &bounds {
+        let all = implied(&bounds, self.types);
+        for bound in &all {
             let Bound::Trait(of) = bound else {
                 continue;
             };
@@ -7899,6 +7943,59 @@ fn f<T: Shape + Flat>(a: T) -> int { a.area() }",
         ] {
             let input = format!("{}\n{code}", shape.trim_end());
             assert_eq!(error(&input), message, "{code}");
+        }
+    }
+
+    #[test]
+    fn bounds_of_traits() {
+        for code in [
+            // `T: B` gives what `B` and `A` need.
+            "trait B: A {} trait A: Ord { fn a(&self) -> int; }
+             fn g<U: A>(x: U) -> int { x.a() }
+             fn f<T: B>(x: T, y: T) -> bool { x < y && x == y && x.a() == g(y) }
+             impl B for int {} impl A for int { fn a(&self) -> int { *self } } f(1, 2)",
+            "trait A: Ord { fn max(self, o: Self) -> Self { if self > o { self } else { o } } }
+             impl<T: A> A for [T] {} impl A for int {} [1].max([2])",
+            // Two ways to the same trait.
+            "trait A { fn a(self) {} } trait B: A {} trait C: A {} trait D: B + C {}
+             fn f<T: D + A>(x: T) { x.a() }",
+        ] {
+            assert_eq!(warnings(code), Vec::<String>::new(), "{code}");
+        }
+        for (code, expected) in [
+            (
+                "trait A {} trait B: A + Ord {} struct F { f: fn() } impl B for F {}",
+                vec![
+                    "1:64: Self: A is not satisfied, F does not implement A",
+                    "1:64: Self: Ord is not satisfied, cannot order values of type F",
+                ],
+            ),
+            (
+                "trait A: Eq {} impl<T> A for [T] {} impl<T: Eq> A for Map<int, T> {}",
+                vec!["1:30: Self: Eq is not satisfied, cannot compare values of type [T]"],
+            ),
+            (
+                "trait A: B {} trait B: A {} trait C: C {} trait D: A {}",
+                vec![
+                    "1:7: recursive trait: A",
+                    "1:21: recursive trait: B",
+                    "1:35: recursive trait: C",
+                ],
+            ),
+            (
+                "trait A: Foo {} fn f<T: A>(x: T) { x.n() }",
+                vec!["1:10: unknown trait Foo"],
+            ),
+            (
+                "trait A: B { fn n(self); } trait B { fn n(self); } fn f<T: A>(x: T) { x.n() }",
+                vec!["1:73: n is in both A and B"],
+            ),
+            (
+                "trait A: Eq { fn a(self) -> bool { self < self } }",
+                vec!["1:41: cannot order values of type Self"],
+            ),
+        ] {
+            assert_eq!(errors(code), expected, "{code}");
         }
     }
 
