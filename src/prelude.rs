@@ -21,9 +21,58 @@ pub const PANIC: &str = "panic";
 // the REPL had made them. `None` comes first so that it is less than any
 // `Some`, and `pop` and `to_char` rely on `None` and `Some` being the first
 // and the second variant.
-const SOURCE: &str = "
+const SOURCE: &str = r#"
 enum Option<T> { None, Some(T) }
 enum Result<T, E> { Ok(T), Err(E) }
+
+impl<T> Option<T> {
+    pub fn is_some(&self) -> bool {
+        match self { Option::Some(_) => true, Option::None => false }
+    }
+    pub fn is_none(&self) -> bool { !self.is_some() }
+    pub fn unwrap(self) -> T { self.expect("unwrap of None") }
+    pub fn expect(self, message: str) -> T {
+        match self { Option::Some(x) => x, Option::None => panic(message) }
+    }
+    pub fn unwrap_or(self, other: T) -> T {
+        match self { Option::Some(x) => x, Option::None => other }
+    }
+    pub fn map<U>(self, mut f: fn mut(T) -> U) -> Option<U> {
+        match self { Option::Some(x) => Option::Some(f(x)), Option::None => Option::None }
+    }
+    pub fn and_then<U>(self, mut f: fn mut(T) -> Option<U>) -> Option<U> {
+        match self { Option::Some(x) => f(x), Option::None => Option::None }
+    }
+    pub fn ok_or<E>(self, error: E) -> Result<T, E> {
+        match self { Option::Some(x) => Result::Ok(x), Option::None => Result::Err(error) }
+    }
+}
+
+impl<T, E> Result<T, E> {
+    pub fn is_ok(&self) -> bool {
+        match self { Result::Ok(_) => true, Result::Err(_) => false }
+    }
+    pub fn is_err(&self) -> bool { !self.is_ok() }
+    pub fn unwrap(self) -> T { self.expect("unwrap of Err") }
+    pub fn expect(self, message: str) -> T {
+        match self { Result::Ok(x) => x, Result::Err(e) => panic("{message}: {e}") }
+    }
+    pub fn unwrap_or(self, other: T) -> T {
+        match self { Result::Ok(x) => x, Result::Err(_) => other }
+    }
+    pub fn map<U>(self, mut f: fn mut(T) -> U) -> Result<U, E> {
+        match self { Result::Ok(x) => Result::Ok(f(x)), Result::Err(e) => Result::Err(e) }
+    }
+    pub fn and_then<U>(self, mut f: fn mut(T) -> Result<U, E>) -> Result<U, E> {
+        match self { Result::Ok(x) => f(x), Result::Err(e) => Result::Err(e) }
+    }
+    pub fn map_err<F>(self, mut f: fn mut(E) -> F) -> Result<T, F> {
+        match self { Result::Ok(x) => Result::Ok(x), Result::Err(e) => Result::Err(f(e)) }
+    }
+    pub fn ok(self) -> Option<T> {
+        match self { Result::Ok(x) => Option::Some(x), Result::Err(_) => Option::None }
+    }
+}
 
 fn enumerate<T>(a: [T]) -> [(int, T)] {
     let mut pairs: [(int, T)] = [];
@@ -50,7 +99,7 @@ fn filter<T>(a: [T], mut keep: fn mut(T) -> bool) -> [T] {
     }
     out
 }
-";
+"#;
 
 // Runs the prelude in `vm` and gives the environment and the scope that a
 // program then starts from.

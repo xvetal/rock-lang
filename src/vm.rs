@@ -2948,6 +2948,57 @@ mod tests {
     }
 
     #[test]
+    fn option_and_result_methods() {
+        let vars = "let some = Option::Some(4); let none: Option<int> = Option::None;
+            let ok: Result<int, str> = Result::Ok(4);
+            let err: Result<int, str> = Result::Err(\"bad\");";
+        for code in [
+            "some.is_some() && !none.is_some() && none.is_none() && !some.is_none()",
+            "some.unwrap() == 4 && some.expect(\"a\") == 4",
+            "some.unwrap_or(1) == 4 && none.unwrap_or(1) == 1",
+            "some.map(|x| \"{x}\") == Option::Some(\"4\")",
+            "none.map(|x| x + 1) == Option::None",
+            "some.and_then(|x| Option::Some(x > 3)) == Option::Some(true)",
+            "some.and_then(|_| none) == none && none.and_then(|_| some) == none",
+            "some.ok_or(\"bad\") == ok && none.ok_or(\"bad\") == err",
+            "ok.is_ok() && !err.is_ok() && err.is_err() && !ok.is_err()",
+            "ok.unwrap() == 4 && ok.expect(\"a\") == 4",
+            "ok.unwrap_or(1) == 4 && err.unwrap_or(1) == 1",
+            "ok.map(|x| x > 3) == Result::Ok(true) && err.map(|x| x + 1) == err",
+            "ok.and_then(|x| Result::Ok(x + 1)) == Result::Ok(5)",
+            "ok.and_then(|_| err) == err && err.and_then(|_| ok) == err",
+            "ok.map_err(|e| e.len()) == Result::Ok(4)",
+            "err.map_err(|e| e.len()) == Result::Err(3)",
+            "ok.ok() == some && err.ok() == none",
+        ] {
+            assert_eq!(
+                output(&format!("{vars} print({code});")),
+                "true\n",
+                "{code}"
+            );
+        }
+        for (code, message) in [
+            ("none.unwrap();", "4:6: unwrap of None"),
+            ("none.expect(\"no {some}\");", "4:6: no Some(4)"),
+            ("err.unwrap();", "4:5: unwrap of Err: bad"),
+            ("err.expect(\"config\");", "4:5: config: bad"),
+            ("some.map(|x| x / 0);", "4:16: division by zero"),
+            (
+                "fn f(o: Option<int>) -> int { 1 + o.unwrap() } f(none);",
+                "4:37: unwrap of None",
+            ),
+        ] {
+            assert_eq!(error(&format!("{vars}\n{code}")), message, "{code}");
+        }
+        let twice = "fn twice(s: str) -> Result<int, str> {
+                 let n = s.to_int().ok_or(\"bad number: {s}\")?;
+                 Result::Ok(n * 2)
+             }
+             print((twice(\"4\"), twice(\"x\")));";
+        assert_eq!(output(twice), "(Ok(8), Err(\"bad number: x\"))\n");
+    }
+
+    #[test]
     fn panic_stops_the_program() {
         for (input, message) in [
             ("let x = 5; panic(\"bad {x}\"); print(1);", "1:12: bad 5"),

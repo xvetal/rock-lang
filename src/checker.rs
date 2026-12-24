@@ -5984,6 +5984,26 @@ fn g() -> Option<bool> {{ let x: str = \"1\".to_int()?; Option::None }}"
     }
 
     #[test]
+    fn option_and_result_method_errors() {
+        for (input, error) in [
+            (
+                "Option::Some(1).unwrap_or(\"a\");",
+                "1:27: expected int, found str",
+            ),
+            (
+                "impl<T> Option<T> { fn unwrap(self) {} }",
+                "1:24: duplicate function: Option::unwrap",
+            ),
+            (
+                "trait A { fn ok(&self); } impl A for Result<int, str> { fn ok(&self) {} }",
+                "1:60: duplicate function: Result::ok",
+            ),
+        ] {
+            assert_eq!(errors(input), [error], "{input}");
+        }
+    }
+
+    #[test]
     fn panic_fits_any_type() {
         for input in [
             "fn f() -> int { panic(\"a\") }",

@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Added
+- Methods of `Option` and `Result`, as in `s.to_int().unwrap_or(0)` and `s.to_int().ok_or("bad number")?`: `unwrap`, `expect`, `unwrap_or`, `map` and `and_then` of both, `is_some`, `is_none` and `ok_or` of `Option`, `is_ok`, `is_err`, `map_err` and `ok` of `Result`
 - The built-in function `panic`, which stops the program with a message of its own as the error, as in `panic("{n} is odd")`, and fits where any type is expected, as in `Option::None => panic("no value")`
 - Other names in `use`, as in `use std::math as m;` and `use geo::{Point as P, area};`, so that a program can use its own `math` and `std::math` together; `as` is still a name elsewhere
 - `use` in the REPL, as in `use std::math;`, whose names also serve the next lines; files are found from the folder where `rock` was started, and each is read only once
@@ -10,6 +11,7 @@
 - Files in folders: `use shapes::circle;` gives the file `shapes/circle.rk` as `circle`, `use shapes::circle::{Circle, area};` names from it and `use shapes::{circle, square};` two files; paths start from the folder of the file that is run, also in files inside other folders
 
 ### Changed
+- `Option` and `Result` have methods, so programs can no longer declare ones with the same names, such as `unwrap` and `map`, for them, nor implement for them a trait with such a method
 - `std` at the start of a path in `use` is the standard library, so a file `std.rk` can no longer be used
 - Other files see only the functions, structs, enums and traits that a file declares with `pub`, as in `pub fn area(a: int) -> int`, so files that are used need it before these declarations
 - Other files see only the fields of a struct and the methods and functions in `impl` that have `pub`, as in `pub struct Stack { items: [int], pub name: str }` and `pub fn len(&self) -> int`; a literal of a struct with other fields needs `..s` there, and a pattern needs `..`; the methods of traits and the fields of variants are always seen
