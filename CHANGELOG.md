@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.32.0] - 2026-12-24
+
 ### Added
 - Methods of `float`: `floor`, `ceil` and `round`, which rounds a half away from zero, return a whole number as a float, and `sqrt` returns the square root and stops the program if the number is negative
 - `abs` of an int or a float, which returns the absolute value
