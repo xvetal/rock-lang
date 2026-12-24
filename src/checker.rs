@@ -8,7 +8,7 @@ use crate::ast::{
 };
 use crate::coverage::{Case, Cases, Pat, Search, Witness};
 use crate::lexer::Pos;
-use crate::prelude::{ARGS, OPTION, PANIC, PRINT, READ_LINE, RESULT};
+use crate::prelude::{ARGS, OPTION, PANIC, PRINT, READ_FILE, READ_LINE, RESULT, WRITE_FILE};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckError {
@@ -2905,6 +2905,14 @@ impl<'a> Checker<'a> {
                     None if name == READ_LINE => return self.read_line(args, pos),
                     None if name == ARGS => return self.program_args(args, pos),
                     None if name == PANIC => return self.panic(args, pos),
+                    None if name == READ_FILE => {
+                        self.str_args(READ_FILE, 1, args, pos);
+                        return Type::Named(RESULT.to_string(), vec![Type::Str, Type::Str]);
+                    }
+                    None if name == WRITE_FILE => {
+                        self.str_args(WRITE_FILE, 2, args, pos);
+                        return Type::Named(RESULT.to_string(), vec![Type::Unit, Type::Str]);
+                    }
                     None => {
                         let kind = CheckErrorKind::UndefinedFunction(name.clone());
                         (self.undefined(name, kind, pos), false)
@@ -4953,14 +4961,22 @@ impl<'a> Checker<'a> {
 
     // Nothing runs after it, as after `return`, so it fits any type.
     fn panic(&mut self, args: &[Expr], pos: Pos) -> Type {
-        if let [message] = args {
-            let found = self.expr(message);
-            self.expect(&Type::Str, &found, value_pos(message));
-        } else {
-            self.builtin_args(PANIC, 1, args, pos);
-        }
+        self.str_args(PANIC, 1, args, pos);
         self.diverges = true;
         Type::Never
+    }
+
+    // The arguments of a call of a built-in function that takes `expected`
+    // strings.
+    fn str_args(&mut self, name: &str, expected: usize, args: &[Expr], pos: Pos) {
+        if args.len() != expected {
+            self.builtin_args(name, expected, args, pos);
+            return;
+        }
+        for arg in args {
+            let found = self.expr(arg);
+            self.expect(&Type::Str, &found, value_pos(arg));
+        }
     }
 
     // The arguments of a call of a built-in function that takes `expected`
@@ -5997,6 +6013,29 @@ fn g() -> Option<bool> {{ let x: str = \"1\".to_int()?; Option::None }}"
             (
                 "trait A { fn ok(&self); } impl A for Result<int, str> { fn ok(&self) {} }",
                 "1:60: duplicate function: Result::ok",
+            ),
+        ] {
+            assert_eq!(errors(input), [error], "{input}");
+        }
+    }
+
+    #[test]
+    fn file_function_errors() {
+        for (input, error) in [
+            ("read_file(5);", "1:11: expected str, found int"),
+            ("write_file(\"a\", 5);", "1:17: expected str, found int"),
+            (
+                "write_file(\"a\");",
+                "1:1: write_file expects 2 arguments, got 1",
+            ),
+            ("read_file();", "1:1: read_file expects 1 argument, got 0"),
+            (
+                "let _s: str = read_file(\"a\");",
+                "1:15: expected str, found Result<str, str>",
+            ),
+            (
+                "let _n: Result<int, str> = write_file(\"a\", \"b\");",
+                "1:28: expected Result<int, str>, found Result<(), str>",
             ),
         ] {
             assert_eq!(errors(input), [error], "{input}");

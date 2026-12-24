@@ -16,11 +16,13 @@ pub const PRINT: &str = "print";
 pub const READ_LINE: &str = "read_line";
 pub const ARGS: &str = "args";
 pub const PANIC: &str = "panic";
+pub const READ_FILE: &str = "read_file";
+pub const WRITE_FILE: &str = "write_file";
 
 // The declarations that every program starts with, as if an earlier line of
 // the REPL had made them. `None` comes first so that it is less than any
 // `Some`, and `pop` and `to_char` rely on `None` and `Some` being the first
-// and the second variant.
+// and the second variant, as `read_file` does on `Ok` and `Err`.
 const SOURCE: &str = r#"
 enum Option<T> { None, Some(T) }
 enum Result<T, E> { Ok(T), Err(E) }

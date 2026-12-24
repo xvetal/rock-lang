@@ -8,7 +8,7 @@ use crate::ast::{
 use crate::checker::{Iteration, Method, Resolved};
 use crate::chunk::{Bytecode, Chunk, Function, Op, Step, indexes};
 use crate::lexer::Pos;
-use crate::prelude::{ARGS, OPTION, PANIC, PRINT, READ_LINE};
+use crate::prelude::{ARGS, OPTION, PANIC, PRINT, READ_FILE, READ_LINE, RESULT, WRITE_FILE};
 use crate::value::{EnumDef, StructDef};
 
 #[derive(Debug, Clone, Default)]
@@ -1063,6 +1063,17 @@ impl<'a> Compiler<'a> {
                 self.expr(message);
                 self.chunk.emit(Op::Panic, pos);
             }
+            (READ_FILE, [path]) => {
+                self.expr(path);
+                self.chunk
+                    .emit(Op::ReadFile(self.builtin_enum(RESULT)), pos);
+            }
+            (WRITE_FILE, [path, text]) => {
+                self.expr(path);
+                self.expr(text);
+                self.chunk
+                    .emit(Op::WriteFile(self.builtin_enum(RESULT)), pos);
+            }
             _ => panic!("the checker only lets built-in functions be called with their arguments"),
         }
     }
@@ -1294,8 +1305,12 @@ impl<'a> Compiler<'a> {
     }
 
     fn option(&self) -> Rc<EnumDef> {
-        let option = self.enums.iter().find(|def| def.name == OPTION);
-        Rc::clone(option.expect("the prelude declares Option"))
+        self.builtin_enum(OPTION)
+    }
+
+    fn builtin_enum(&self, name: &str) -> Rc<EnumDef> {
+        let found = self.enums.iter().find(|def| def.name == name);
+        Rc::clone(found.expect("the prelude declares it"))
     }
 
     fn field(&self, pos: Pos) -> usize {

@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- The built-in functions `read_file` and `write_file`, as in `let text = read_file("a.txt")?;` and `write_file("b.txt", text)?;`, which return a `Result` with a message such as `cannot read 'a.txt': ...` in `Err`
+
 ## [0.34.0] - 2026-12-25
 
 ### Added

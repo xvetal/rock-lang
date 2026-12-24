@@ -52,6 +52,11 @@ pub enum Op {
     ReadLine(Rc<EnumDef>),
     // Gives the arguments of the program as an array of strings.
     Args,
+    // Replaces a path with the `Result` of reading that file.
+    ReadFile(Rc<EnumDef>),
+    // Replaces a path and a string with the `Result` of writing the string
+    // to that file.
+    WriteFile(Rc<EnumDef>),
     // Stops the program with the string on the stack as the error.
     Panic,
     Len,

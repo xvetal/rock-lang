@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fs;
 use std::io::{self, Write};
 use std::mem;
 use std::rc::Rc;
@@ -257,6 +258,21 @@ impl<W: Write> Vm<W> {
                 Op::Panic => {
                     let message = self.pop().to_string();
                     return Err(at(RuntimeErrorKind::Panic(message)));
+                }
+                Op::ReadFile(result) => {
+                    let path = self.pop().to_string();
+                    let text = fs::read_to_string(&path)
+                        .map(|text| Value::Str(text.into()))
+                        .map_err(|e| format!("cannot read '{path}': {e}"));
+                    self.stack.push(result_value(result, text));
+                }
+                Op::WriteFile(result) => {
+                    let text = self.pop().to_string();
+                    let path = self.pop().to_string();
+                    let written = fs::write(&path, text)
+                        .map(|()| Value::Unit)
+                        .map_err(|e| format!("cannot write '{path}': {e}"));
+                    self.stack.push(result_value(result, written));
                 }
                 Op::Args => self.stack.push(Value::Array(Rc::clone(&self.args))),
                 Op::Len => {
@@ -731,6 +747,20 @@ fn option_value(def: Rc<EnumDef>, value: Option<Value>) -> Value {
         def,
         variant,
         fields,
+    };
+    Value::Enum(Rc::new(value))
+}
+
+// `Ok` of the value, or `Err` of the message, of the `Result` that `def` is.
+fn result_value(def: Rc<EnumDef>, result: Result<Value, String>) -> Value {
+    let (variant, field) = match result {
+        Ok(value) => (0, value),
+        Err(message) => (1, Value::Str(message.into())),
+    };
+    let value = Enum {
+        def,
+        variant,
+        fields: vec![field],
     };
     Value::Enum(Rc::new(value))
 }
@@ -3048,6 +3078,59 @@ mod tests {
             Err("1:11: cannot read input: invalid data".to_string())
         );
         assert_eq!(out, "1\n");
+    }
+
+    #[test]
+    fn files() {
+        let dir = std::env::temp_dir().join(format!("rock-files-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("bad"), b"\xff").unwrap();
+        let shown = dir.display();
+        let program = |code: &str| format!("let dir = \"{shown}\";\n{code}");
+        fs::write(dir.join("a"), "x\r\n\u{e9}\n").unwrap();
+        let input = r#"let a = "{dir}/a";
+            print(read_file(a).unwrap().bytes());
+            print(write_file(a, "y\n"));
+            print(read_file(a));
+            fn copy(from: str, to: str) -> Result<(), str> { write_file(to, read_file(from)?) }
+            print(copy(a, "{dir}/b"));
+            print(copy("{dir}/no", a).is_err());
+            write_file(a, "").unwrap();
+            print(read_file(a));
+            print(read_file("{dir}/b"));"#;
+        assert_eq!(
+            output(&program(input)),
+            r#"[120, 13, 10, 195, 169, 10]
+Ok(())
+Ok("y\n")
+Ok(())
+true
+Ok("")
+Ok("y\n")
+"#
+        );
+        // What follows the path comes from the system.
+        for (code, start) in [
+            ("read_file(\"{dir}/no\")", "cannot read '{dir}/no': "),
+            ("read_file(dir)", "cannot read '{dir}': "),
+            ("read_file(\"{dir}/bad\")", "cannot read '{dir}/bad': "),
+            (
+                "write_file(\"{dir}/no/a\", \"\")",
+                "cannot write '{dir}/no/a': ",
+            ),
+            ("write_file(dir, \"\")", "cannot write '{dir}': "),
+        ] {
+            let start = start.replace("{dir}", &shown.to_string());
+            let check = format!("match {code} {{ Result::Ok(_) => \"\", Result::Err(e) => e }}");
+            let message = output(&program(&format!("print({check});")));
+            assert!(message.starts_with(&start), "{code}: {message}");
+            let error = error(&program(&format!("{code}.unwrap();")));
+            let at = format!("2:{}: unwrap of Err: {start}", code.len() + 2);
+            assert!(error.starts_with(&at), "{code}: {error}");
+        }
+        let hidden = "fn read_file(n: int) -> int { n } print(read_file(3));";
+        assert_eq!(output(hidden), "3\n");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

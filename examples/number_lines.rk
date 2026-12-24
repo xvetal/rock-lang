@@ -1,0 +1,21 @@
+// Writes the lines of a file with their numbers to another one, as in
+// `rock run examples/number_lines.rk in.txt out.txt`.
+use std::text;
+
+fn number_lines(from: str, to: str) -> Result<(), str> {
+    let mut out = "";
+    for (i, line) in enumerate(text::lines(read_file(from)?)) {
+        out += "{i + 1}: {line}\n";
+    }
+    write_file(to, out)
+}
+
+let paths = args();
+if paths.len() == 2 {
+    match number_lines(paths[0], paths[1]) {
+        Result::Ok(_) => print("wrote {paths[1]}"),
+        Result::Err(e) => print(e),
+    }
+} else {
+    print("needs two files");
+}
