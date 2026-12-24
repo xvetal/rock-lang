@@ -1,4 +1,4 @@
-use std::list::{find, fold, sum};
+use std::list::{find, fold, max as largest, sum};
 use std::{math, text};
 
 print(math::max(3, 7)); // 7
@@ -7,6 +7,7 @@ print(math::gcd(12, 18)); // 6
 
 let a = [1, 5, 8];
 print(sum(a)); // 14
+print(largest(a)); // Some(8)
 print(find(a, |x| x > 3)); // Some(5)
 print(fold(a, "", |s, x| s + x.to_str())); // 158
 

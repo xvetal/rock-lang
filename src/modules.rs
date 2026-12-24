@@ -145,9 +145,11 @@ fn find(
     dir: &Path,
     read: impl Fn(&Path, &Path) -> io::Result<String>,
 ) -> Result<(Use, String), (Pos, String)> {
-    let words: Vec<&str> = path.iter().map(|(_, word)| word.as_str()).collect();
-    let (start, _) = path[0];
-    let (pos, name) = path.last().expect("a path has a word");
+    let words: Vec<&str> = (path.words.iter()).map(|(_, word)| word.as_str()).collect();
+    let (start, _) = path.words[0];
+    let last = path.words.last().expect("a path has a word");
+    let (pos, name) = last;
+    let (local_pos, local) = path.new_name.as_ref().unwrap_or(last);
     let open = |module: &str| match read(dir, &file_of(module)) {
         Ok(source) => Ok(Some(source)),
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
@@ -158,6 +160,8 @@ fn find(
         module,
         name: name.clone(),
         pos: *pos,
+        local: local.clone(),
+        local_pos: *local_pos,
         whole,
     };
     if words[0] == "std" {
@@ -735,6 +739,95 @@ let none: [int] = [];\nprint((min(none), max(none)));";
         let main = "use math;\nuse std::math::pow;\nprint(math::pow() + pow(2, 1));";
         assert_eq!(run(main, &modules).unwrap(), "3\n");
         assert!(run("use std::f;", &modules).is_err());
+    }
+
+    #[test]
+    fn new_names() {
+        let math = ("math.rk", "pub fn pow() -> int { 7 }");
+        let main = "use math;
+use std::math as m;
+use geo::Point;
+use geo::Point as P;
+use geo::{Color as C, Shape as S, total as sum,};
+use std::list::{max as largest, sum as add};
+impl S for P { fn area(&self) -> int { self.x * self.y } }
+let as = m::max(3, 7);
+print(as + math::pow());
+let p: P = Point::new(2, 3);
+let q: Point = P { x: 1, ..p };
+print(q);
+print(match C::Mix(1) { C::Red => 0, C::Mix(n) => n });
+print(\"{sum([p, q])} {largest([1, 5])} {add([1, 2])}\");";
+        assert_eq!(
+            run(main, &[GEO, math]).unwrap(),
+            "14\nPoint { x: 1, y: 3 }\n1\n9 Some(5) 3\n"
+        );
+        let modules = [
+            ("a.rk", "use geo as g; pub fn f() -> int { g::half(4, 2) }"),
+            ("as.rk", "pub fn as() -> int { 5 }"),
+            GEO,
+        ];
+        let main = "use a as g; use as as as; use as::as as five;
+print(g::f() + as::as() + five());";
+        assert_eq!(run(main, &modules).unwrap(), "12\n");
+    }
+
+    #[test]
+    fn new_name_errors() {
+        let a = ("a.rk", "use geo as g; pub fn f() {}");
+        for (main, error) in [
+            (
+                "use geo as;",
+                "1:11: expected new name after 'as', found ';'",
+            ),
+            ("use geo as g::h;", "1:13: expected ';', found '::'"),
+            (
+                "use geo::{Point, half} as g;",
+                "1:24: expected ';', found 'as'",
+            ),
+            ("use geo as int;", "1:12: int is already declared"),
+            (
+                "use geo::Point as Option;",
+                "1:19: Option is already declared",
+            ),
+            ("use geo::Shape as Ord;", "1:19: Ord is already declared"),
+            ("use geo as g; use a as g;", "1:24: g is already declared"),
+            (
+                "use geo::{Point as P, Color as P};",
+                "1:32: P is already declared",
+            ),
+            (
+                "use geo::half as f;\nfn f() {}",
+                "1:18: f is already declared",
+            ),
+            ("use geo::nope as n;", "1:10: no nope in module geo"),
+            ("use nope as n;", "1:5: cannot find 'dir/nope.rk'"),
+            ("use geo as g;\ng::nope();", "2:4: no nope in module g"),
+            (
+                "use std::math as m;\nmath::max(1, 2);",
+                "2:1: unknown type or module: math",
+            ),
+            (
+                "use geo::half as f;\nhalf(1, 2);",
+                "2:1: undefined function: half",
+            ),
+            (
+                "use geo::Point as P;\nlet p: P = 1;",
+                "2:12: expected Point, found int",
+            ),
+            ("use a;\ng::half(1, 2);", "2:1: unknown type or module: g"),
+        ] {
+            assert_eq!(run(main, &[GEO, a]).unwrap_err(), [error], "{main}");
+        }
+        repl(&[
+            ("use std::math as m; m::max(1, 2)", &[], Ok("2")),
+            ("use std::math as m; use std::math;", &[], Ok("()")),
+            ("m::min(1, 2) + math::min(1, 2)", &[], Ok("2")),
+            ("use geo as m;", &[GEO], Err("1:12: m is already declared")),
+            ("use geo::Point as P; use geo::Point;", &[GEO], Ok("()")),
+            ("use geo::Point as P;", &[], Ok("()")),
+            ("struct P {}", &[], Err("1:8: duplicate type: Point")),
+        ]);
     }
 
     #[test]

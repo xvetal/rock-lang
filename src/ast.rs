@@ -360,6 +360,12 @@ pub const MAP: &str = "Map";
 // The built-in types with names, which no declaration can take.
 pub const BUILTIN_TYPES: [&str; 7] = ["int", "float", "bool", "str", "char", "Range", MAP];
 
+// The traits that no declaration gives, which work for the types that can be
+// compared.
+pub fn is_builtin_trait(name: &str) -> bool {
+    name == "Eq" || name == "Ord"
+}
+
 // Stands for the name of a type in the names of the methods of arrays, as in
 // `[]::show`. A program cannot write it.
 pub const ARRAY: &str = "[]";

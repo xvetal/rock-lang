@@ -4,7 +4,8 @@ use std::{fmt, mem};
 use crate::ast::{
     Access, Arm, BUILTIN_TYPES, BinaryOp, Block, Bound, EnumDecl, Expr, ExprKind, Field, FnDecl,
     ImplDecl, LogicalOp, MAP, Param, Pattern, PatternKind, Program, Signature, Stmt, StructDecl,
-    TraitDecl, Type, UnaryOp, Variant, has_method, is_call, qualified_name, written,
+    TraitDecl, Type, UnaryOp, Variant, has_method, is_builtin_trait, is_call, qualified_name,
+    written,
 };
 use crate::lexer::{Located, Piece, Pos, Token};
 use crate::prelude::{OPTION, RESULT};
@@ -138,8 +139,13 @@ const MAX_DEPTH: usize = 256;
 
 type StructFields = (Vec<(String, Pos, Expr)>, Option<Box<Expr>>);
 
-// `shapes::circle` in `use shapes::circle;`, each word with its position.
-pub type UsePath = Vec<(Pos, String)>;
+// `shapes::circle as c` in `use shapes::circle as c;`, each word with its
+// position.
+#[derive(Clone)]
+pub struct UsePath {
+    pub words: Vec<(Pos, String)>,
+    pub new_name: Option<(Pos, String)>,
+}
 
 // What a path in `use` stands for.
 #[derive(Debug, Clone, PartialEq)]
@@ -150,6 +156,9 @@ pub struct Use {
     // module itself if `whole`.
     pub name: String,
     pub pos: Pos,
+    // What the file calls it: the name after `as`, or else `name`.
+    pub local: String,
+    pub local_pos: Pos,
     pub whole: bool,
 }
 
@@ -252,8 +261,8 @@ impl Parser {
         }
     }
 
-    // The paths in each `use` at the start of the file. `use a::{b, c};` has
-    // the paths `a::b` and `a::c`.
+    // The paths in each `use` at the start of the file. `use a::{b, c as d};`
+    // has the paths `a::b` and `a::c as d`.
     pub fn uses(&mut self) -> Result<Vec<UsePath>, ParseError> {
         let mut paths = Vec::new();
         while self.peek() == &Token::Use {
@@ -262,29 +271,44 @@ impl Parser {
             let mut items = None;
             while items.is_none() && self.peek() == &Token::ColonColon {
                 self.advance();
-                let item = |p: &mut Self| Ok((p.peek_pos(), p.ident("name from the module")?));
+                let word = |p: &mut Self| Ok((p.peek_pos(), p.ident("name from the module")?));
                 if self.peek() == &Token::LBrace {
                     self.advance();
-                    items = Some(self.list(Token::RBrace, item)?);
+                    items = Some(self.list(Token::RBrace, |p| {
+                        let mut words = path.clone();
+                        words.push(word(p)?);
+                        let new_name = p.new_name()?;
+                        Ok(UsePath { words, new_name })
+                    })?);
                 } else {
-                    path.push(item(self)?);
+                    path.push(word(self)?);
                 }
             }
+            let items = match items {
+                Some(items) => items,
+                None => vec![UsePath {
+                    words: path,
+                    new_name: self.new_name()?,
+                }],
+            };
             self.expect(Token::Semicolon, "';'")?;
-            match items {
-                Some(items) => paths.extend(items.into_iter().map(|item| {
-                    let mut path = path.clone();
-                    path.push(item);
-                    path
-                })),
-                None => paths.push(path),
-            }
+            paths.extend(items);
         }
         // Without this the names from it would be reported as unknown.
         if self.peek() == &Token::Pub && self.tokens[self.pos + 1].token == Token::Use {
             return Err(ParseErrorKind::MisplacedPub.at(self.peek_pos()));
         }
         Ok(paths)
+    }
+
+    // `as` is a word only here, so that programs can use it as a name.
+    fn new_name(&mut self) -> Result<Option<(Pos, String)>, ParseError> {
+        if !matches!(self.peek(), Token::Ident(word) if word == "as") {
+            return Ok(None);
+        }
+        self.advance();
+        let pos = self.peek_pos();
+        Ok(Some((pos, self.ident("new name after 'as'")?)))
     }
 
     // The functions and types that the file declares, each once.
@@ -330,26 +354,26 @@ impl Parser {
             }
             (self.names).push(entry(item.is_fn, item.name.clone(), &item.own));
         }
+        let is_builtin =
+            |name: &str| BUILTIN_TYPES.contains(&name) || [OPTION, RESULT].contains(&name);
         for used in uses {
             let declared = &modules[&used.module];
-            let name = &used.name;
+            let Use { name, local, .. } = used;
+            let already = ParseErrorKind::AlreadyDeclared(local.clone()).at(used.local_pos);
             if used.whole {
-                let builtin =
-                    BUILTIN_TYPES.contains(&&**name) || [OPTION, RESULT].contains(&&**name);
                 let other =
-                    (earlier.modules.get(name)).is_some_and(|module| *module != used.module);
+                    (earlier.modules.get(local)).is_some_and(|module| *module != used.module);
                 // `geo::new` would also be a function of a type `geo`.
-                if !taken.insert((false, name))
-                    || builtin
+                if !taken.insert((false, local))
+                    || is_builtin(local)
                     || other
-                    || earlier.type_own(name).is_some()
+                    || earlier.type_own(local).is_some()
                 {
-                    let kind = ParseErrorKind::AlreadyDeclared(name.clone());
-                    self.errors.push(kind.at(used.pos));
+                    self.errors.push(already);
                 }
-                self.modules.insert(name.clone(), used.module.clone());
+                self.modules.insert(local.clone(), used.module.clone());
                 for item in declared.iter().filter(|item| item.is_pub) {
-                    let name = qualified_name(name, &item.name);
+                    let name = qualified_name(local, &item.name);
                     self.names.push(entry(item.is_fn, name, &item.own));
                 }
                 continue;
@@ -357,17 +381,19 @@ impl Parser {
             if let Err(kind) = check_visible(declared, name, &used.module) {
                 self.errors.push(kind.at(used.pos));
             }
+            // The checker reports a declaration with a name of these.
+            let builtin = local != name && (is_builtin(local) || is_builtin_trait(local));
             let found = (declared.iter()).filter(|item| item.is_pub && item.name == *name);
             for item in found {
                 let other = !item.is_fn
-                    && (earlier.modules.contains_key(name)
-                        || earlier.type_own(name).is_some_and(|own| own != item.own));
-                if !taken.insert((item.is_fn, name)) || other {
-                    let kind = ParseErrorKind::AlreadyDeclared(name.clone());
-                    self.errors.push(kind.at(used.pos));
+                    && (builtin
+                        || earlier.modules.contains_key(local)
+                        || earlier.type_own(local).is_some_and(|own| own != item.own));
+                if !taken.insert((item.is_fn, local)) || other {
+                    self.errors.push(already);
                     break;
                 }
-                self.names.push(entry(item.is_fn, name.clone(), &item.own));
+                self.names.push(entry(item.is_fn, local.clone(), &item.own));
             }
         }
         let whole = (self.modules.iter())

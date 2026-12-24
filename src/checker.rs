@@ -3,8 +3,8 @@ use std::fmt;
 
 use crate::ast::{
     ARRAY, Access, Arm, BUILTIN_TYPES, BinaryOp, Block, Bound, Expr, ExprKind, FnDecl, ImplDecl,
-    MAP, Param, Pattern, PatternKind, Program, Stmt, Type, UnaryOp, is_call, name_id,
-    qualified_name, written,
+    MAP, Param, Pattern, PatternKind, Program, Stmt, Type, UnaryOp, is_builtin_trait, is_call,
+    name_id, qualified_name, written,
 };
 use crate::coverage::{Case, Cases, Pat, Search, Witness};
 use crate::lexer::Pos;
@@ -1229,12 +1229,6 @@ fn declare_types(program: &Program, env: &Env) -> (Vec<TypeInfo>, Vec<CheckError
         }
     }
     (types, errors)
-}
-
-// The traits that no declaration gives, which work for the types that can be
-// compared.
-fn is_builtin_trait(name: &str) -> bool {
-    name == "Eq" || name == "Ord"
 }
 
 fn trait_methods<'a>(name: &str, types: &'a [TypeInfo]) -> Option<&'a [TraitMethod]> {
