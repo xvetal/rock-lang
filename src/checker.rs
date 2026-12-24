@@ -558,6 +558,7 @@ pub struct Env {
     // The functions in `functions` that take `self`.
     methods: Vec<String>,
     types: Vec<TypeInfo>,
+    private: Private,
 }
 
 impl Env {
@@ -877,17 +878,16 @@ pub struct Checked {
 }
 
 // The fields and methods without `pub`, as `Stack::items`, with the numbers of
-// the files that see them. An earlier line of the REPL is in the same file as
-// the next one, so `Env` does not need them.
-#[derive(Default)]
+// the files that see them.
+#[derive(Debug, Clone, Default)]
 struct Private {
     fields: HashMap<String, usize>,
     methods: HashMap<String, usize>,
 }
 
 impl Private {
-    fn new(program: &Program) -> Self {
-        let mut private = Private::default();
+    fn new(program: &Program, env: &Env) -> Self {
+        let mut private = env.private.clone();
         for stmt in &program.stmts {
             match stmt {
                 Stmt::Struct(decl) => {
@@ -934,7 +934,7 @@ pub fn check(program: &Program, env: &Env) -> Checked {
         methods.push(name.clone());
     }
 
-    let private = Private::new(program);
+    let private = Private::new(program, env);
     let mut checker = Checker::new(
         &functions,
         &methods,
@@ -1005,6 +1005,7 @@ pub fn check(program: &Program, env: &Env) -> Checked {
             functions,
             methods,
             types,
+            private,
         },
         errors,
         warnings,

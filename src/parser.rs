@@ -39,7 +39,6 @@ pub enum ParseErrorKind {
     // A type that no trait can be implemented for, such as a tuple.
     ImplFor(Type),
     MisplacedRef,
-    UseInRepl,
     LateUse,
     CodeInModule,
     // A name that a module does not declare.
@@ -105,7 +104,6 @@ impl fmt::Display for ParseErrorKind {
                     "a reference can only be the type of a parameter, a variable, a struct field or what a function returns"
                 )
             }
-            ParseErrorKind::UseInRepl => write!(f, "'use' only works in a file"),
             ParseErrorKind::LateUse => write!(f, "'use' must come before other code"),
             ParseErrorKind::CodeInModule => {
                 write!(f, "a module can only have declarations")
@@ -164,20 +162,34 @@ pub struct Declared {
     pub is_pub: bool,
     pub name: String,
     pub own: String,
+    pub pos: Pos,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Source {
-    Repl,
-    // The file that is run.
-    Main,
-    Module,
+// The names that are known outside of blocks. A line of the REPL starts with
+// those of the earlier ones.
+#[derive(Debug, Clone, Default)]
+pub struct Names {
+    // A later one hides an earlier one.
+    entries: Vec<Name>,
+    // The modules that `use` gives whole, by the names that they have here.
+    modules: HashMap<String, String>,
+}
+
+impl Names {
+    // What the type `name` stands for.
+    fn type_own(&self, name: &str) -> Option<&str> {
+        self.entries.iter().find_map(|entry| match entry {
+            Name::Type(other, own) if other == name => Some(own.as_str()),
+            _ => None,
+        })
+    }
 }
 
 pub struct Parser {
     tokens: Vec<Located>,
     pos: usize,
-    source: Source,
+    // Whether it is a file that another one uses, with only declarations.
+    is_module: bool,
     in_fn: bool,
     in_method: bool,
     in_loop: bool,
@@ -193,6 +205,7 @@ pub struct Parser {
     // The type of the `impl` block being parsed, which `Self` stands for.
     self_type: Option<Type>,
     names: Vec<Name>,
+    modules: HashMap<String, String>,
     // The number in the next name of a declaration in a block.
     next_id: usize,
     // The declarations in blocks, which go to the top level.
@@ -206,7 +219,7 @@ impl Parser {
         Self {
             tokens,
             pos: 0,
-            source: Source::Repl,
+            is_module: false,
             in_fn: false,
             in_method: false,
             in_loop: false,
@@ -217,6 +230,7 @@ impl Parser {
             type_params: Vec::new(),
             self_type: None,
             names: Vec::new(),
+            modules: HashMap::new(),
             next_id: 1,
             items: Vec::new(),
             errors: Vec::new(),
@@ -231,15 +245,9 @@ impl Parser {
         self
     }
 
-    // A file of a program. Only the first one can have code outside of
-    // functions.
-    pub fn file(tokens: Vec<Located>, is_main: bool) -> Self {
+    pub fn module(tokens: Vec<Located>) -> Self {
         Self {
-            source: if is_main {
-                Source::Main
-            } else {
-                Source::Module
-            },
+            is_module: true,
             ..Self::new(tokens)
         }
     }
@@ -288,9 +296,11 @@ impl Parser {
     }
 
     // Makes the names in `own`, which the file declares, and those that its
-    // `uses` give known in it. `modules` has the names of each module.
+    // `uses` give known in it, after those in `earlier`. `modules` has the
+    // names of each module.
     pub fn link(
         &mut self,
+        earlier: &Names,
         own: &[Declared],
         uses: &[Use],
         modules: &HashMap<String, Vec<Declared>>,
@@ -302,24 +312,42 @@ impl Parser {
                 Name::Type(name, own.to_string())
             }
         };
+        self.names = earlier.entries.clone();
+        self.modules = earlier.modules.clone();
         let mut taken: HashSet<(bool, &str)> = HashSet::new();
         for item in own {
             taken.insert((item.is_fn, &item.name));
+            if !item.is_fn {
+                if earlier.modules.contains_key(&item.name) {
+                    let kind = ParseErrorKind::AlreadyDeclared(item.name.clone());
+                    self.errors.push(kind.at(item.pos));
+                }
+                // It keeps standing for the earlier type, so that the checker
+                // finds the duplicate.
+                if earlier.type_own(&item.name).is_some() {
+                    continue;
+                }
+            }
             (self.names).push(entry(item.is_fn, item.name.clone(), &item.own));
         }
-        let mut whole: HashMap<&str, &[Declared]> = HashMap::new();
         for used in uses {
             let declared = &modules[&used.module];
             let name = &used.name;
             if used.whole {
                 let builtin =
                     BUILTIN_TYPES.contains(&&**name) || [OPTION, RESULT].contains(&&**name);
+                let other =
+                    (earlier.modules.get(name)).is_some_and(|module| *module != used.module);
                 // `geo::new` would also be a function of a type `geo`.
-                if !taken.insert((false, name)) || builtin {
+                if !taken.insert((false, name))
+                    || builtin
+                    || other
+                    || earlier.type_own(name).is_some()
+                {
                     let kind = ParseErrorKind::AlreadyDeclared(name.clone());
                     self.errors.push(kind.at(used.pos));
                 }
-                whole.insert(name, declared);
+                self.modules.insert(name.clone(), used.module.clone());
                 for item in declared.iter().filter(|item| item.is_pub) {
                     let name = qualified_name(name, &item.name);
                     self.names.push(entry(item.is_fn, name, &item.own));
@@ -331,7 +359,10 @@ impl Parser {
             }
             let found = (declared.iter()).filter(|item| item.is_pub && item.name == *name);
             for item in found {
-                if !taken.insert((item.is_fn, name)) {
+                let other = !item.is_fn
+                    && (earlier.modules.contains_key(name)
+                        || earlier.type_own(name).is_some_and(|own| own != item.own));
+                if !taken.insert((item.is_fn, name)) || other {
                     let kind = ParseErrorKind::AlreadyDeclared(name.clone());
                     self.errors.push(kind.at(used.pos));
                     break;
@@ -339,6 +370,9 @@ impl Parser {
                 self.names.push(entry(item.is_fn, name.clone(), &item.own));
             }
         }
+        let whole = (self.modules.iter())
+            .map(|(name, module)| (name.as_str(), modules[module].as_slice()))
+            .collect();
         let tokens = mem::take(&mut self.tokens);
         let start = self.pos;
         self.tokens = join_paths(tokens, start, &whole, &mut self.errors);
@@ -350,8 +384,9 @@ impl Parser {
         self.parse_file().0
     }
 
-    // Also gives the number after those in the names of the declarations.
-    pub fn parse_file(mut self) -> (Result<Program, Vec<ParseError>>, usize) {
+    // Also gives the number after those in the names of the declarations, and
+    // the names that are known at the end.
+    pub fn parse_file(mut self) -> (Result<Program, Vec<ParseError>>, usize, Names) {
         let (mut stmts, expr) = self.sequence(true);
         stmts.append(&mut self.items);
         let result = if self.errors.is_empty() {
@@ -364,7 +399,11 @@ impl Parser {
         } else {
             Err(self.errors)
         };
-        (result, self.next_id)
+        let names = Names {
+            entries: self.names,
+            modules: self.modules,
+        };
+        (result, self.next_id, names)
     }
 
     fn block(&mut self) -> Result<Block, ParseError> {
@@ -383,7 +422,7 @@ impl Parser {
     // statements are recorded, so a block always fails only at the end of input.
     fn sequence(&mut self, top_level: bool) -> (Vec<Stmt>, Option<Expr>) {
         let mut stmts = Vec::new();
-        let mut only_declarations = top_level && self.source == Source::Module;
+        let mut only_declarations = top_level && self.is_module;
         loop {
             // The statement is parsed even if `pub` is wrong here.
             let mut misplaced = false;
@@ -430,7 +469,6 @@ impl Parser {
                 Token::Enum => self.declaration(top_level, Self::enum_decl),
                 Token::Impl => self.declaration(top_level, Self::impl_decl),
                 Token::Trait => self.declaration(top_level, Self::trait_decl),
-                Token::Use if self.source == Source::Repl => Err(ParseErrorKind::UseInRepl.at(pos)),
                 Token::Use => Err(ParseErrorKind::LateUse.at(pos)),
                 _ => match self.expr() {
                     Ok(value) => {
@@ -550,6 +588,7 @@ impl Parser {
                         is_pub: i > 0 && self.tokens[i - 1].token == Token::Pub,
                         name: name.clone(),
                         own: name.clone(),
+                        pos: self.tokens[i + 1].pos,
                     });
                 }
                 _ => {}
@@ -2590,8 +2629,9 @@ fn with_path(target: Expr, path: Vec<(Pos, Access)>) -> Expr {
 // hides a function of its name, but not in a function declared in its
 // scope, which cannot see variables around it.
 //
-// In a program of several files, each declaration outside of blocks also has
-// such a name, as `helper#1@geo` in the module `geo`.
+// Each declaration outside of blocks also has such a name, as `helper#1@geo`
+// in the module `geo`, so that no file finds it without `use`.
+#[derive(Debug, Clone)]
 enum Name {
     Var(String),
     Fn(String, String),
@@ -5652,15 +5692,6 @@ mod tests {
                 line: 2,
                 col: 4
             }
-        );
-    }
-
-    #[test]
-    fn use_only_works_in_a_file() {
-        let errors = Parser::new(tokenize("use geo;").unwrap()).parse();
-        assert_eq!(
-            errors.unwrap_err()[0].to_string(),
-            "1:1: 'use' only works in a file"
         );
     }
 

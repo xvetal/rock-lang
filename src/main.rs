@@ -20,9 +20,9 @@ use std::process::ExitCode;
 use std::thread;
 
 use ast::Program;
-use checker::{CheckError, Checked, Env, Resolved, Warning};
+use checker::{CheckError, Env, Resolved, Warning};
 use compiler::Scope;
-use modules::Files;
+use modules::{Files, Session};
 use value::Value;
 use vm::Vm;
 
@@ -62,6 +62,7 @@ fn repl() {
     let mut line = String::new();
     let mut vm = Vm::new(io::stdout()).input(|line| io::stdin().read_line(line));
     let (mut env, mut scope) = prelude::load(&mut vm);
+    let mut session = Session::default();
     loop {
         print!("> ");
         io::stdout().flush().expect("stdout should be writable");
@@ -80,7 +81,7 @@ fn repl() {
             continue;
         }
 
-        let _ = report(run(&mut vm, &mut env, &mut scope, &line));
+        let _ = report(run(&mut vm, &mut env, &mut scope, &mut session, &line));
     }
 }
 
@@ -98,7 +99,9 @@ fn run_file(path: &str, args: &[String]) -> Result<Value, Errors> {
 // The whole file is known, so top-level variables get their warnings too.
 fn check_file(path: &str, env: &Env) -> Result<(Program, Resolved, Files), Errors> {
     let source = fs::read_to_string(path).map_err(|e| modules::cannot_read(Path::new(path), &e))?;
-    let (program, files) = modules::load(path, source, env.next_id(), modules::read)?;
+    let earlier = Session::default();
+    let (program, Session { files, .. }) =
+        modules::load(path, source, env.next_id(), &earlier, modules::read)?;
     let checked = checker::check(&program, env);
     let mut warnings = checked.warnings;
     warnings.extend(checker::finish(&checked.env));
@@ -157,22 +160,17 @@ fn run(
     vm: &mut Vm<io::Stdout>,
     env: &mut Env,
     scope: &mut Scope,
-    source: &str,
+    session: &mut Session,
+    line: &str,
 ) -> Result<Value, Errors> {
-    let (program, checked) = check(source, env)?;
-    diagnose(checked.errors, checked.warnings, &Files::default())?;
+    let (program, next) =
+        modules::load("", line.to_string(), env.next_id(), session, modules::read)?;
+    let checked = checker::check(&program, env);
+    diagnose(checked.errors, checked.warnings, &next.files)?;
     let bytecode = compiler::compile(&program, &checked.resolved, scope);
-    let value = vm.run(&bytecode).map_err(|e| e.to_string())?;
+    let value = (vm.run(&bytecode)).map_err(|e| next.files.located(e.pos, e))?;
     *env = checked.env;
     *scope = bytecode.scope;
+    *session = next;
     Ok(value)
-}
-
-fn check(source: &str, env: &Env) -> Result<(Program, Checked), Errors> {
-    let tokens = lexer::tokenize(source)?;
-    let program = parser::Parser::new(tokens)
-        .first_id(env.next_id())
-        .parse()?;
-    let checked = checker::check(&program, env);
-    Ok((program, checked))
 }

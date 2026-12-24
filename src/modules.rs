@@ -5,12 +5,12 @@ use std::path::{Path, PathBuf};
 
 use crate::ast::Program;
 use crate::lexer::{self, LIBRARY, Pos};
-use crate::parser::{Declared, Parser, Use, UsePath};
+use crate::parser::{Declared, Names, Parser, Use, UsePath};
 use crate::prelude::{OPTION, RESULT};
 
 // The names of the files of a program, by the `file` of a position. That of
 // the first one, which is run, is empty.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Files(Vec<String>);
 
 impl Files {
@@ -33,15 +33,29 @@ struct File {
     uses: Vec<Use>,
 }
 
+// What a line of the REPL needs to know about the earlier ones. A program
+// starts from an empty one.
+#[derive(Debug, Clone, Default)]
+pub struct Session {
+    pub files: Files,
+    // The name and the source of each file in `files`.
+    sources: Vec<(String, String)>,
+    // The names that each module declares.
+    modules: HashMap<String, Vec<Declared>>,
+    names: Names,
+}
+
 // Reads the modules that `source` of the file at `path` uses, directly or
-// through each other, and makes one program of them. `read` gives the source
-// of a module by the folder of the program and the path from there.
+// through each other, and makes one program of it and those that `earlier`
+// does not have. `read` gives the source of a module by the folder of the
+// program and the path from there.
 pub fn load(
     path: &str,
     source: String,
     first_id: usize,
+    earlier: &Session,
     read: impl Fn(&Path, &Path) -> io::Result<String>,
-) -> Result<(Program, Files), Vec<String>> {
+) -> Result<(Program, Session), Vec<String>> {
     let path = Path::new(path);
     let dir = path.parent().unwrap_or(Path::new(""));
     // A module that uses the main file finds it, as any other, only once.
@@ -50,12 +64,24 @@ pub fn load(
         _ => None,
     };
     let main = main.map_or(String::new(), |name| name.to_string_lossy().into_owned());
+    // The first file is always the one that is run.
     let mut sources = vec![(main, source)];
+    sources.extend(earlier.sources.iter().skip(1).cloned());
     let mut names = Files(vec![String::new()]);
+    names.0.extend(earlier.files.0.iter().skip(1).cloned());
+    let loaded = sources.len();
+    // A file may have changed since an earlier line used it.
+    let read = |dir: &Path, file: &Path| {
+        let mut known = earlier.sources.iter().skip(1);
+        match known.find(|(module, _)| file_of(module) == file) {
+            Some((_, source)) => Ok(source.clone()),
+            None => read(dir, file),
+        }
+    };
     let mut files: Vec<File> = Vec::new();
     let mut errors = Vec::new();
-    while files.len() < sources.len() {
-        let index = files.len();
+    let mut index = 0;
+    while index < sources.len() {
         let (module, source) = &sources[index];
         let module = module.clone();
         let number = if library(&module).is_some() {
@@ -67,14 +93,18 @@ pub fn load(
             errors.push(names.in_file(index, e));
             lexer::tokenize_file("", index).expect("no tokens")
         });
-        let mut parser = Parser::file(tokens, index == 0);
+        let mut parser = if index == 0 {
+            Parser::new(tokens)
+        } else {
+            Parser::module(tokens)
+        };
         let paths = parser.uses().unwrap_or_else(|e| {
             errors.push(names.located(e.pos, e));
             Vec::new()
         });
         let mut uses = Vec::new();
         for path in &paths {
-            match find(path, dir, &read) {
+            match find(path, dir, read) {
                 Ok((used, source)) => {
                     if !sources.iter().any(|(name, _)| *name == used.module) {
                         names.0.push(file_of(&used.module).display().to_string());
@@ -92,13 +122,20 @@ pub fn load(
             parser,
             uses,
         });
+        index = loaded.max(index + 1);
     }
     // The names that a broken file declares are not known.
     if !errors.is_empty() {
         return Err(errors);
     }
-    let program = link(files, first_id, &names)?;
-    Ok((program, names))
+    let mut session = Session {
+        files: names,
+        sources,
+        modules: earlier.modules.clone(),
+        names: earlier.names.clone(),
+    };
+    let program = link(files, first_id, &mut session)?;
+    Ok((program, session))
 }
 
 // What `path` in a `use` stands for, with the source of its module:
@@ -183,7 +220,7 @@ fn find_in_library(words: &[&str]) -> Result<(String, &'static str, bool), Strin
 // A broken file is reported if the program uses it.
 fn declares(source: &str, name: &str) -> bool {
     lexer::tokenize(source).is_ok_and(|tokens| {
-        let declared = Parser::file(tokens, false).declared();
+        let declared = Parser::module(tokens).declared();
         declared.iter().any(|item| item.name == name)
     })
 }
@@ -222,16 +259,16 @@ pub fn cannot_read(path: &Path, error: &io::Error) -> String {
     format!("cannot read '{}': {error}", path.display())
 }
 
-fn link(files: Vec<File>, mut next_id: usize, names: &Files) -> Result<Program, Vec<String>> {
-    // A program of one file keeps its names, as the REPL does.
-    let several = files.len() > 1;
+// The first of `files` starts with the names in `session`, which then gets its
+// own ones.
+fn link(
+    files: Vec<File>,
+    mut next_id: usize,
+    session: &mut Session,
+) -> Result<Program, Vec<String>> {
     let mut declared: Vec<Vec<Declared>> = Vec::new();
     for (i, file) in files.iter().enumerate() {
-        let mut found = if several {
-            file.parser.declared()
-        } else {
-            Vec::new()
-        };
+        let mut found = file.parser.declared();
         for Declared { name, own, .. } in &mut found {
             // Every file has these, so its own ones are duplicates.
             if [OPTION, RESULT].contains(&name.as_str()) {
@@ -245,19 +282,22 @@ fn link(files: Vec<File>, mut next_id: usize, names: &Files) -> Result<Program, 
         }
         declared.push(found);
     }
-    let modules: HashMap<String, Vec<Declared>> = (files.iter())
-        .map(|file| file.module.clone())
-        .zip(declared.iter().cloned())
-        .collect();
+    let names = files.iter().map(|file| file.module.clone());
+    session.modules.extend(names.zip(declared.iter().cloned()));
     let mut errors = Vec::new();
     let mut whole = Program::default();
     // From the last file, so that of two methods with one name the checker
     // reports the one in the file that uses the other.
-    for (file, own) in files.into_iter().zip(&declared).rev() {
+    for (i, (file, own)) in files.into_iter().zip(&declared).enumerate().rev() {
         let mut parser = file.parser.first_id(next_id);
-        parser.link(own, &file.uses, &modules);
-        let (program, id) = parser.parse_file();
+        let none = Names::default();
+        let earlier = if i == 0 { &session.names } else { &none };
+        parser.link(earlier, own, &file.uses, &session.modules);
+        let (program, id, names) = parser.parse_file();
         next_id = id;
+        if i == 0 {
+            session.names = names;
+        }
         match program {
             Ok(program) => {
                 whole.stmts.extend(program.stmts);
@@ -272,7 +312,7 @@ fn link(files: Vec<File>, mut next_id: usize, names: &Files) -> Result<Program, 
         Ok(whole)
     } else {
         errors.sort_by_key(|e| e.pos);
-        let located = errors.iter().map(|e| names.located(e.pos, e));
+        let located = errors.iter().map(|e| session.files.located(e.pos, e));
         Err(located.collect())
     }
 }
@@ -310,7 +350,10 @@ pub fn half(a: int, b: int) -> int { a / b }",
             let found = files.find(|(file, _)| Path::new(file) == path);
             (found.map(|(_, s)| s.to_string())).ok_or(ErrorKind::NotFound.into())
         };
-        let (program, files) = load("dir/main.rk", main.to_string(), env.next_id(), read)?;
+        let source = main.to_string();
+        let earlier = Session::default();
+        let (program, Session { files, .. }) =
+            load("dir/main.rk", source, env.next_id(), &earlier, read)?;
         let checked = checker::check(&program, &env);
         let mut messages: Vec<String> = (checked.warnings.iter())
             .map(|w| files.located(w.pos, w))
@@ -323,6 +366,36 @@ pub fn half(a: int, b: int) -> int { a / b }",
         vm.run(&bytecode)
             .map_err(|e| vec![files.located(e.pos, e)])?;
         Ok(String::from_utf8(out).unwrap())
+    }
+
+    type Line<'a> = (&'a str, &'a [(&'a str, &'a str)], Result<&'a str, &'a str>);
+
+    // Runs each line in one REPL and compares what it prints, or its errors.
+    // Each has its own files, as they can change between lines.
+    fn repl(lines: &[Line]) {
+        let mut vm = Vm::new(Vec::new());
+        let (mut env, mut scope) = prelude::load(&mut vm);
+        let mut session = Session::default();
+        for (line, modules, expected) in lines {
+            let read = |_: &Path, path: &Path| {
+                let found = modules.iter().find(|(file, _)| Path::new(file) == path);
+                (found.map(|(_, s)| s.to_string())).ok_or(ErrorKind::NotFound.into())
+            };
+            let result = load("", line.to_string(), env.next_id(), &session, read)
+                .map_err(|errors| errors.join("\n"))
+                .and_then(|(program, next)| {
+                    let checked = checker::check(&program, &env);
+                    if let Some(e) = checked.errors.first() {
+                        return Err(next.files.located(e.pos, e));
+                    }
+                    let bytecode = compile(&program, &checked.resolved, &scope);
+                    let value = (vm.run(&bytecode)).map_err(|e| next.files.located(e.pos, e))?;
+                    (env, scope, session) = (checked.env, bytecode.scope, next);
+                    Ok(value.to_string())
+                });
+            let expected = expected.map(str::to_string).map_err(str::to_string);
+            assert_eq!(result, expected, "{line}");
+        }
     }
 
     fn output(main: &str) -> String {
@@ -662,6 +735,105 @@ let none: [int] = [];\nprint((min(none), max(none)));";
         let main = "use math;\nuse std::math::pow;\nprint(math::pow() + pow(2, 1));";
         assert_eq!(run(main, &modules).unwrap(), "3\n");
         assert!(run("use std::f;", &modules).is_err());
+    }
+
+    #[test]
+    fn repl_keeps_modules() {
+        let circle = (
+            "shapes/circle.rk",
+            "use geo; use a; pub fn half(p: geo::Point) -> int { p.x / a::two() }",
+        );
+        let a = (
+            "a.rk",
+            "use shapes::circle; pub fn two() -> int { 2 } pub fn f() { circle::half; }",
+        );
+        repl(&[
+            ("use geo;", &[GEO], Ok("()")),
+            // The files are not read again.
+            ("let p = geo::Point::new(4, 2);", &[], Ok("()")),
+            ("use geo::Point; p.x", &[], Ok("4")),
+            ("let q: Point = p; \"{geo::half(q.x, 2)}\"", &[], Ok("2")),
+            ("use shapes::circle; circle::half(p)", &[circle, a], Ok("2")),
+            ("use a::two; two()", &[], Ok("2")),
+            ("use geo; use geo::Point;", &[("geo.rk", "")], Ok("()")),
+            (
+                "geo::half(1, 0)",
+                &[],
+                Err("geo.rk:10:40: division by zero"),
+            ),
+            ("use std::math; math::max(3, 7)", &[], Ok("7")),
+            ("math::pow(10, 100)", &[], Err("1:1: integer overflow")),
+        ]);
+    }
+
+    #[test]
+    fn last_function_or_variable_wins_in_repl() {
+        repl(&[
+            ("fn max(a: int, b: int) -> int { 0 }", &[], Ok("()")),
+            ("fn old() -> int { max(1, 2) }", &[], Ok("()")),
+            ("use std::math::max; max(1, 2)", &[], Ok("2")),
+            ("fn new() -> int { max(1, 2) }", &[], Ok("()")),
+            ("let max = 5; max", &[], Ok("5")),
+            ("max", &[], Ok("5")),
+            ("fn max() -> int { 6 }", &[], Ok("()")),
+            ("(max(), old(), new())", &[], Ok("(6, 0, 2)")),
+        ]);
+    }
+
+    #[test]
+    fn repl_errors() {
+        let odd = ("odd.rk", "pub struct geo {} pub struct Point {}");
+        let math = ("math.rk", "pub fn pow() -> int { 7 }");
+        let bad = ("bad.rk", "pub fn f() -> int { helper() }");
+        let private = (
+            "s.rk",
+            "pub struct S { a: int }
+impl S { pub fn new() -> S { S { a: 1 } } fn b(&self) {} }
+fn c() {}",
+        );
+        repl(&[
+            ("use nope;", &[], Err("1:5: cannot find 'nope.rk'")),
+            (
+                "let a = 1; use geo;",
+                &[GEO],
+                Err("1:12: 'use' must come before other code"),
+            ),
+            ("use geo; 1 / 0", &[GEO], Err("1:12: division by zero")),
+            (
+                "geo::half(4, 2)",
+                &[],
+                Err("1:1: unknown type or module: geo"),
+            ),
+            ("struct Color { a: int }", &[], Ok("()")),
+            (
+                "use geo::Color;",
+                &[GEO],
+                Err("1:10: Color is already declared"),
+            ),
+            ("struct Color {}", &[], Err("1:8: duplicate type: Color")),
+            ("use geo::Point; use geo;", &[GEO], Ok("()")),
+            ("struct Point {}", &[], Err("1:8: duplicate type: Point")),
+            ("struct geo {}", &[], Err("1:8: geo is already declared")),
+            (
+                "use odd::{geo, Point};",
+                &[odd],
+                Err("1:11: geo is already declared\n1:16: Point is already declared"),
+            ),
+            ("use std::math;", &[], Ok("()")),
+            ("use math;", &[math], Err("1:5: math is already declared")),
+            ("use math::pow; pow()", &[math], Ok("7")),
+            // A module does not see what the lines declare.
+            ("fn helper() -> int { 1 }", &[], Ok("()")),
+            (
+                "use bad;",
+                &[bad],
+                Err("bad.rk:1:21: undefined function: helper"),
+            ),
+            ("use s; let v = s::S::new();", &[private], Ok("()")),
+            ("v.a", &[], Err("1:3: field a of S is private")),
+            ("v.b()", &[], Err("1:3: method b of S is private")),
+            ("s::c()", &[], Err("1:4: c is private in module s")),
+        ]);
     }
 
     #[test]

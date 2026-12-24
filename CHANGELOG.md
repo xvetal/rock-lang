@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Added
+- `use` in the REPL, as in `use std::math;`, whose names also serve the next lines; files are found from the folder where `rock` was started, and each is read only once
 - A standard library, whose modules every program can use, as in `use std::math;` and `use std::list::{sum, find};`: `std::math` with `min`, `max`, `clamp`, `pow` and `gcd`; `std::list` with `sum`, `min`, `max`, `find`, `any`, `all`, `fold` and `zip`; `std::text` with `starts_with`, `ends_with`, `find`, `replace` and `repeat`
 - Files in folders: `use shapes::circle;` gives the file `shapes/circle.rk` as `circle`, `use shapes::circle::{Circle, area};` names from it and `use shapes::{circle, square};` two files; paths start from the folder of the file that is run, also in files inside other folders
 
@@ -13,6 +14,7 @@
 - `pub` is now a keyword, so it can no longer be a name
 
 ### Fixed
+- In the REPL a function declared after a variable of the same name, as `fn f() {}` on a line after `let f = 3;`, can be called
 - An error inside `filter`, such as a stack overflow, is reported where the program calls `filter`, not at a line that the program does not have
 
 ## [0.33.0] - 2026-12-24
