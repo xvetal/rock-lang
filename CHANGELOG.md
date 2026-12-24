@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.34.0] - 2026-12-25
+
 ### Added
 - Methods of `Option` and `Result`, as in `s.to_int().unwrap_or(0)` and `s.to_int().ok_or("bad number")?`: `unwrap`, `expect`, `unwrap_or`, `map` and `and_then` of both, `is_some`, `is_none` and `ok_or` of `Option`, `is_ok`, `is_err`, `map_err` and `ok` of `Result`
 - The built-in function `panic`, which stops the program with a message of its own as the error, as in `panic("{n} is odd")`, and fits where any type is expected, as in `Option::None => panic("no value")`
