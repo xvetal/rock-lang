@@ -4004,7 +4004,9 @@ impl<'a> Checker<'a> {
     // `pos` locates the value of type `ty`, so an error can point at the
     // part of `a[i][j]` that is not an array. `target` is the expression
     // that starts the path, if it is the receiver of a method: a variable,
-    // which `push` and `&mut self` methods can change, or a call.
+    // which `push` and `&mut self` methods can change, or a call. A variant
+    // without fields, as in `E::A.get()`, is not a variable, though its name
+    // reads as one.
     fn access(
         &mut self,
         mut ty: Type,
@@ -4013,7 +4015,7 @@ impl<'a> Checker<'a> {
         target: Option<&Expr>,
     ) -> Type {
         let receiver = target.and_then(|target| match &target.kind {
-            ExprKind::Var(name) => Some((name.as_str(), target.pos)),
+            ExprKind::Var(name) if self.local(name).is_some() => Some((name.as_str(), target.pos)),
             _ => None,
         });
         // Whether the steps so far lead to a place in the variable, which a
@@ -5361,6 +5363,14 @@ fn g() -> Option<bool> {{ let x: str = \"1\".to_int()?; Option::None }}"
         assert_eq!(
             warnings("fn f(x: &int) -> int { *x } let mut a = 1; f(&a);"),
             ["1:37: variable does not need to be mutable: a"]
+        );
+    }
+
+    #[test]
+    fn changing_a_variant_without_fields() {
+        assert_eq!(
+            errors("enum E { A } impl E { fn f(&mut self) {} } E::A.f();"),
+            ["1:49: can only borrow a variable or an element of one"]
         );
     }
 

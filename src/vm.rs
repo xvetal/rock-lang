@@ -3343,6 +3343,24 @@ Ok("y\n")
     }
 
     #[test]
+    fn methods_of_variants_without_fields() {
+        assert_eq!(
+            output(
+                "trait T { fn t(&self) -> int; }
+                 enum E { A, B }
+                 impl E { fn n(&self) -> int { match self { Self::A => 1, Self::B => 2 } } }
+                 impl T for E { fn t(&self) -> int { self.n() * 10 } }
+                 fn f() -> int { let x = 5; x + E::B.n() }
+                 let g = || E::A.n();
+                 print([E::A.n(), E::B.t(), f(), g(), E::A.n() + E::B.n()]);
+                 let none: bool = Option::None.is_none();
+                 print(none);"
+            ),
+            "[1, 20, 7, 1, 3]\ntrue\n"
+        );
+    }
+
+    #[test]
     fn copying_and_repointing_references() {
         assert_eq!(
             output(
