@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Added
+- A warning for each name from `use` that its file does not need, as in `unused 'use': math`, in every file of the program but not in the REPL; names starting with `_` are exempt, and so are modules that give methods to types of other files or to built-in ones, as `impl Show for int` does
 - A warning for a `Result` that nothing uses, as in `write_file("a.txt", s);`, where an error would be lost; `let _ = write_file("a.txt", s);` ignores it on purpose
 - The built-in functions `read_file` and `write_file`, as in `let text = read_file("a.txt")?;` and `write_file("b.txt", text)?;`, which return a `Result` with a message such as `cannot read 'a.txt': ...` in `Err`
 

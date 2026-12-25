@@ -100,10 +100,10 @@ fn run_file(path: &str, args: &[String]) -> Result<Value, Errors> {
 fn check_file(path: &str, env: &Env) -> Result<(Program, Resolved, Files), Errors> {
     let source = fs::read_to_string(path).map_err(|e| modules::cannot_read(Path::new(path), &e))?;
     let earlier = Session::default();
-    let (program, Session { files, .. }) =
+    let (program, Session { files, .. }, mut warnings) =
         modules::load(path, source, env.next_id(), &earlier, modules::read)?;
     let checked = checker::check(&program, env);
-    let mut warnings = checked.warnings;
+    warnings.extend(checked.warnings);
     warnings.extend(checker::finish(&checked.env));
     diagnose(checked.errors, warnings, &files)?;
     Ok((program, checked.resolved, files))
@@ -163,7 +163,7 @@ fn run(
     session: &mut Session,
     line: &str,
 ) -> Result<Value, Errors> {
-    let (program, next) =
+    let (program, next, _) =
         modules::load("", line.to_string(), env.next_id(), session, modules::read)?;
     let checked = checker::check(&program, env);
     diagnose(checked.errors, checked.warnings, &next.files)?;

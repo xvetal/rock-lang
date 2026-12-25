@@ -528,10 +528,11 @@ pub enum WarningKind {
     // value, so the `else` never runs or the loop never ends by it.
     IrrefutablePattern(&'static str),
     UnusedResult,
+    UnusedUse(String),
 }
 
 impl WarningKind {
-    fn at(self, pos: Pos) -> Warning {
+    pub fn at(self, pos: Pos) -> Warning {
         Warning { kind: self, pos }
     }
 }
@@ -550,6 +551,7 @@ impl fmt::Display for WarningKind {
             WarningKind::UnusedResult => {
                 write!(f, "unused Result: an error in it is lost")
             }
+            WarningKind::UnusedUse(name) => write!(f, "unused 'use': {name}"),
         }
     }
 }

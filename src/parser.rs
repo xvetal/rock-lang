@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::{fmt, mem};
 
 use crate::ast::{
@@ -194,6 +195,17 @@ impl Names {
     }
 }
 
+// What parsing a file gives.
+pub struct Parsed {
+    pub program: Result<Program, Vec<ParseError>>,
+    // The number after those in the names of the declarations.
+    pub next_id: usize,
+    // The names that are known at the end.
+    pub names: Names,
+    // The `uses` whose names the file does not mention.
+    pub unused: Vec<Use>,
+}
+
 pub struct Parser {
     tokens: Vec<Located>,
     pos: usize,
@@ -215,6 +227,11 @@ pub struct Parser {
     self_type: Option<Type>,
     names: Vec<Name>,
     modules: HashMap<String, String>,
+    // Each `use` with the places in `names` of what it gives. They come before
+    // the names of any block, so they stay the same.
+    uses: Vec<(Use, Range<usize>)>,
+    // The places in `names` of those that the program mentions.
+    mentioned: HashSet<usize>,
     // The number in the next name of a declaration in a block.
     next_id: usize,
     // The declarations in blocks, which go to the top level.
@@ -240,6 +257,8 @@ impl Parser {
             self_type: None,
             names: Vec::new(),
             modules: HashMap::new(),
+            uses: Vec::new(),
+            mentioned: HashSet::new(),
             next_id: 1,
             items: Vec::new(),
             errors: Vec::new(),
@@ -360,6 +379,7 @@ impl Parser {
             let declared = &modules[&used.module];
             let Use { name, local, .. } = used;
             let already = ParseErrorKind::AlreadyDeclared(local.clone()).at(used.local_pos);
+            let start = self.names.len();
             if used.whole {
                 let other =
                     (earlier.modules.get(local)).is_some_and(|module| *module != used.module);
@@ -376,6 +396,7 @@ impl Parser {
                     let name = qualified_name(local, &item.name);
                     self.names.push(entry(item.is_fn, name, &item.own));
                 }
+                self.uses.push((used.clone(), start..self.names.len()));
                 continue;
             }
             if let Err(kind) = check_visible(declared, name, &used.module) {
@@ -395,6 +416,7 @@ impl Parser {
                 }
                 self.names.push(entry(item.is_fn, local.clone(), &item.own));
             }
+            self.uses.push((used.clone(), start..self.names.len()));
         }
         let whole = (self.modules.iter())
             .map(|(name, module)| (name.as_str(), modules[module].as_slice()))
@@ -407,15 +429,13 @@ impl Parser {
     // Parses the whole program. On a syntax error the parser skips to the next
     // statement and goes on, so it returns all errors, not only the first.
     pub fn parse(self) -> Result<Program, Vec<ParseError>> {
-        self.parse_file().0
+        self.parse_file().program
     }
 
-    // Also gives the number after those in the names of the declarations, and
-    // the names that are known at the end.
-    pub fn parse_file(mut self) -> (Result<Program, Vec<ParseError>>, usize, Names) {
+    pub fn parse_file(mut self) -> Parsed {
         let (mut stmts, expr) = self.sequence(true);
         stmts.append(&mut self.items);
-        let result = if self.errors.is_empty() {
+        let program = if self.errors.is_empty() {
             Ok(Program {
                 stmts,
                 expr,
@@ -429,7 +449,18 @@ impl Parser {
             entries: self.names,
             modules: self.modules,
         };
-        (result, self.next_id, names)
+        let mut unused = Vec::new();
+        for (used, mut places) in self.uses {
+            if !places.any(|i| self.mentioned.contains(&i)) {
+                unused.push(used);
+            }
+        }
+        Parsed {
+            program,
+            next_id: self.next_id,
+            names,
+            unused,
+        }
     }
 
     fn block(&mut self) -> Result<Block, ParseError> {
@@ -651,12 +682,15 @@ impl Parser {
     }
 
     // What a variable or function name in an expression stands for.
-    fn value_name(&self, name: String) -> String {
+    fn value_name(&mut self, name: String) -> String {
         let mut in_body = false;
-        for entry in self.names.iter().rev() {
+        for (i, entry) in self.names.iter().enumerate().rev() {
             match entry {
                 Name::Var(var) if *var == name && !in_body => break,
-                Name::Fn(f, own) if *f == name => return own.clone(),
+                Name::Fn(f, own) if *f == name => {
+                    self.mentioned.insert(i);
+                    return own.clone();
+                }
                 Name::Body => in_body = true,
                 _ => {}
             }
@@ -666,12 +700,13 @@ impl Parser {
 
     // `geo::Point` where a function goes, or `geo::area` where a type goes,
     // with the name of its own, so that the checker does not find it.
-    fn other_name(&self, name: String) -> String {
+    fn other_name(&mut self, name: String) -> String {
         if name.contains("::") {
-            for entry in &self.names {
+            for (i, entry) in self.names.iter().enumerate() {
                 if let Name::Fn(other, own) | Name::Type(other, own) = entry
                     && *other == name
                 {
+                    self.mentioned.insert(i);
                     return own.clone();
                 }
             }
@@ -681,22 +716,24 @@ impl Parser {
 
     // What the name of a declared function stands for, which no variable
     // hides.
-    fn fn_name(&self, name: String) -> String {
-        for entry in self.names.iter().rev() {
+    fn fn_name(&mut self, name: String) -> String {
+        for (i, entry) in self.names.iter().enumerate().rev() {
             if let Name::Fn(f, own) = entry
                 && *f == name
             {
+                self.mentioned.insert(i);
                 return own.clone();
             }
         }
         name
     }
 
-    fn type_name(&self, name: String) -> String {
-        for entry in self.names.iter().rev() {
+    fn type_name(&mut self, name: String) -> String {
+        for (i, entry) in self.names.iter().enumerate().rev() {
             if let Name::Type(ty, own) = entry
                 && *ty == name
             {
+                self.mentioned.insert(i);
                 return own.clone();
             }
         }
@@ -2119,10 +2156,12 @@ impl Parser {
                 self.struct_pattern(name)?
             }
             Token::Ident(name) if self.peek() == &Token::LBrace => {
-                self.struct_pattern(self.type_name(name))?
+                let name = self.type_name(name);
+                self.struct_pattern(name)?
             }
             Token::Ident(name) if self.peek() == &Token::ColonColon => {
-                let pattern = self.variant_pattern(self.type_name(name.clone()))?;
+                let own = self.type_name(name.clone());
+                let pattern = self.variant_pattern(own)?;
                 self.check_module(&name, pos)?;
                 pattern
             }

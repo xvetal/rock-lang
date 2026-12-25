@@ -1,9 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
-use crate::ast::Program;
+use crate::ast::{Program, Stmt};
+use crate::checker::{Warning, WarningKind};
 use crate::lexer::{self, LIBRARY, Pos};
 use crate::parser::{Declared, Names, Parser, Use, UsePath};
 use crate::prelude::{OPTION, RESULT};
@@ -48,14 +49,15 @@ pub struct Session {
 // Reads the modules that `source` of the file at `path` uses, directly or
 // through each other, and makes one program of it and those that `earlier`
 // does not have. `read` gives the source of a module by the folder of the
-// program and the path from there.
+// program and the path from there. The warnings are for each `use` that its
+// file does not need, which a line of the REPL cannot know.
 pub fn load(
     path: &str,
     source: String,
     first_id: usize,
     earlier: &Session,
     read: impl Fn(&Path, &Path) -> io::Result<String>,
-) -> Result<(Program, Session), Vec<String>> {
+) -> Result<(Program, Session, Vec<Warning>), Vec<String>> {
     let path = Path::new(path);
     let dir = path.parent().unwrap_or(Path::new(""));
     // A module that uses the main file finds it, as any other, only once.
@@ -134,8 +136,8 @@ pub fn load(
         modules: earlier.modules.clone(),
         names: earlier.names.clone(),
     };
-    let program = link(files, first_id, &mut session)?;
-    Ok((program, session))
+    let (program, warnings) = link(files, first_id, &mut session)?;
+    Ok((program, session, warnings))
 }
 
 // What `path` in a `use` stands for, with the source of its module:
@@ -269,7 +271,7 @@ fn link(
     files: Vec<File>,
     mut next_id: usize,
     session: &mut Session,
-) -> Result<Program, Vec<String>> {
+) -> Result<(Program, Vec<Warning>), Vec<String>> {
     let mut declared: Vec<Vec<Declared>> = Vec::new();
     for (i, file) in files.iter().enumerate() {
         let mut found = file.parser.declared();
@@ -290,6 +292,14 @@ fn link(
     session.modules.extend(names.zip(declared.iter().cloned()));
     let mut errors = Vec::new();
     let mut whole = Program::default();
+    let mut unused = Vec::new();
+    let mut extending = HashSet::new();
+    let uses: HashMap<String, Vec<String>> = (files.iter())
+        .map(|file| {
+            let used = file.uses.iter().map(|used| used.module.clone());
+            (file.module.clone(), used.collect())
+        })
+        .collect();
     // From the last file, so that of two methods with one name the checker
     // reports the one in the file that uses the other.
     for (i, (file, own)) in files.into_iter().zip(&declared).enumerate().rev() {
@@ -297,13 +307,17 @@ fn link(
         let none = Names::default();
         let earlier = if i == 0 { &session.names } else { &none };
         parser.link(earlier, own, &file.uses, &session.modules);
-        let (program, id, names) = parser.parse_file();
-        next_id = id;
+        let parsed = parser.parse_file();
+        next_id = parsed.next_id;
         if i == 0 {
-            session.names = names;
+            session.names = parsed.names;
         }
-        match program {
+        unused.extend(parsed.unused);
+        match parsed.program {
             Ok(program) => {
+                if extends_others(&program) {
+                    extending.insert(file.module);
+                }
                 whole.stmts.extend(program.stmts);
                 whole.expr = whole.expr.or(program.expr);
                 whole.type_names.extend(program.type_names);
@@ -313,12 +327,50 @@ fn link(
         }
     }
     if errors.is_empty() {
-        Ok(whole)
+        unused.retain(|used| {
+            !used.local.starts_with('_') && !reaches(&used.module, &uses, &extending)
+        });
+        let warnings = (unused.into_iter())
+            .map(|used| WarningKind::UnusedUse(used.local).at(used.local_pos))
+            .collect();
+        Ok((whole, warnings))
     } else {
         errors.sort_by_key(|e| e.pos);
         let located = errors.iter().map(|e| session.files.located(e.pos, e));
         Err(located.collect())
     }
+}
+
+// Whether the file gives methods to types of other files or to built-in ones.
+// Whoever uses it may need only those, without a mention of its name.
+fn extends_others(program: &Program) -> bool {
+    let own: HashSet<&str> = (program.stmts.iter())
+        .filter_map(|stmt| match stmt {
+            Stmt::Struct(decl) => Some(decl.name.as_str()),
+            Stmt::Enum(decl) => Some(decl.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    (program.stmts.iter())
+        .any(|stmt| matches!(stmt, Stmt::Impl(decl) if !own.contains(decl.name.as_str())))
+}
+
+// Whether `module` is one of `wanted` or uses one, directly or not.
+fn reaches(module: &str, uses: &HashMap<String, Vec<String>>, wanted: &HashSet<String>) -> bool {
+    let mut found = vec![module];
+    let mut index = 0;
+    while index < found.len() {
+        if wanted.contains(found[index]) {
+            return true;
+        }
+        for next in uses.get(found[index]).into_iter().flatten() {
+            if !found.contains(&next.as_str()) {
+                found.push(next);
+            }
+        }
+        index += 1;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -356,12 +408,13 @@ pub fn half(a: int, b: int) -> int { a / b }",
         };
         let source = main.to_string();
         let earlier = Session::default();
-        let (program, Session { files, .. }) =
+        let (program, Session { files, .. }, mut warnings) =
             load("dir/main.rk", source, env.next_id(), &earlier, read)?;
         let checked = checker::check(&program, &env);
-        let mut messages: Vec<String> = (checked.warnings.iter())
-            .map(|w| files.located(w.pos, w))
-            .collect();
+        warnings.extend(checked.warnings);
+        warnings.sort_by_key(|w| w.pos);
+        let mut messages: Vec<String> =
+            (warnings.iter()).map(|w| files.located(w.pos, w)).collect();
         messages.extend(checked.errors.iter().map(|e| files.located(e.pos, e)));
         if !messages.is_empty() {
             return Err(messages);
@@ -387,7 +440,7 @@ pub fn half(a: int, b: int) -> int { a / b }",
             };
             let result = load("", line.to_string(), env.next_id(), &session, read)
                 .map_err(|errors| errors.join("\n"))
-                .and_then(|(program, next)| {
+                .and_then(|(program, next, _)| {
                     let checked = checker::check(&program, &env);
                     if let Some(e) = checked.errors.first() {
                         return Err(next.files.located(e.pos, e));
@@ -447,13 +500,14 @@ pub fn half(a: int, b: int) -> int { a / b }",
         assert_eq!(
             errors("use geo::Point;\nprint(half(1, 1));\nprint(geo::half(1, 1));"),
             [
+                "1:10: unused 'use': Point",
                 "2:7: undefined function: half",
                 "3:7: unknown type or module: geo"
             ]
         );
         assert_eq!(
             errors("use geo;\nprint(half(1, 1));"),
-            ["2:7: undefined function: half"]
+            ["1:5: unused 'use': geo", "2:7: undefined function: half"]
         );
     }
 
@@ -478,7 +532,7 @@ pub fn half(a: int, b: int) -> int { a / b }",
         assert_eq!(run(main, &modules).unwrap(), "111\n");
         assert_eq!(
             run("use a;\nprint(b::f());", &modules).unwrap_err(),
-            ["2:7: unknown type or module: b"]
+            ["1:5: unused 'use': a", "2:7: unknown type or module: b"]
         );
         assert_eq!(
             run("use a::b;", &modules).unwrap_err(),
@@ -559,7 +613,8 @@ use a::b::c;
 use a::b::c::E;
 use shapes;
 print((circle::area(Circle { r: 1 }), area(Circle { r: 3 }), square::side()));
-print((count(), shapes::count(), c::E::X == E::X));";
+print((count(), shapes::count(), c::E::X == E::X));
+let _f = fail;";
         assert_eq!(run(main, &modules).unwrap(), "(3, 27, 12)\n(2, 2, true)\n");
     }
 
@@ -618,10 +673,11 @@ let _c: Circle = circle::Circle { r: 1 };",
         }
     }
 
-    // Whether each expression, which can use the whole library, is true.
+    // Whether each expression, which starts with a module of the library, is true.
     fn holds(all: &[&str]) {
         for code in all {
-            let main = format!("use std::{{list, math, text}};\nprint({code});");
+            let (module, _) = code.trim_start_matches('!').split_once("::").unwrap();
+            let main = format!("use std::{module};\nprint({code});");
             assert_eq!(run(&main, &[]), Ok("true\n".to_string()), "{code}");
         }
     }
@@ -629,7 +685,7 @@ let _c: Circle = circle::Circle { r: 1 };",
     #[test]
     fn library_has_no_warnings() {
         for (module, source) in MODULES {
-            assert_eq!(run(&format!("use {module};"), &[]), Ok(String::new()));
+            assert_eq!(run(&format!("use {module} as _m;"), &[]), Ok(String::new()));
             // As a file of its own, where unused names would be seen too.
             assert_eq!(run(source, &[]), Ok(String::new()), "{module}");
         }
@@ -811,7 +867,7 @@ print(g::f() + as::as() + five());";
 
     #[test]
     fn new_name_errors() {
-        let a = ("a.rk", "use geo as g; pub fn f() {}");
+        let a = ("a.rk", "use geo as g; pub fn f() { g::half(2, 1); }");
         for (main, error) in [
             (
                 "use geo as;",
@@ -841,18 +897,21 @@ print(g::f() + as::as() + five());";
             ("use nope as n;", "1:5: cannot find 'dir/nope.rk'"),
             ("use geo as g;\ng::nope();", "2:4: no nope in module g"),
             (
-                "use std::math as m;\nmath::max(1, 2);",
+                "use std::math as m;\nmath::max(1, 2);\nm::max(1, 2);",
                 "2:1: unknown type or module: math",
             ),
             (
-                "use geo::half as f;\nhalf(1, 2);",
+                "use geo::half as f;\nhalf(1, 2);\nf(1, 2);",
                 "2:1: undefined function: half",
             ),
             (
                 "use geo::Point as P;\nlet p: P = 1;",
                 "2:12: expected Point, found int",
             ),
-            ("use a;\ng::half(1, 2);", "2:1: unknown type or module: g"),
+            (
+                "use a as _a;\ng::half(1, 2);",
+                "2:1: unknown type or module: g",
+            ),
         ] {
             assert_eq!(run(main, &[GEO, a]).unwrap_err(), [error], "{main}");
         }
@@ -1167,10 +1226,12 @@ print(t == s);";
             "pub struct P { x: int }\npub fn p() -> P { P { x: 1 } }",
         );
         let user = ("a.rk", "use geo;\npub fn f() -> int { geo::p().sum() }");
-        let main =
-            "use a;\nuse geo::{P, p};\nimpl P { fn sum(&self) -> int { 5 } }\nprint(p().sum());";
+        let main = "use a as _a;\nuse geo::{P, p};\nimpl P { fn sum(&self) -> int { 5 } }\nprint(p().sum());";
         assert_eq!(run(main, &[geo]).unwrap_err().len(), 1);
-        assert_eq!(run(&main.replace("use a;", ""), &[geo]).unwrap(), "5\n");
+        assert_eq!(
+            run(&main.replace("use a as _a;", ""), &[geo]).unwrap(),
+            "5\n"
+        );
         assert_eq!(
             run(main, &[geo, user]).unwrap_err(),
             ["a.rk:2:30: method sum of P is private"]
@@ -1257,7 +1318,7 @@ print(t == s);";
     #[test]
     fn duplicates() {
         assert_eq!(
-            errors("use geo;\nstruct Option {}"),
+            errors("use geo as _g;\nstruct Option {}"),
             ["2:8: duplicate type: Option"]
         );
         assert_eq!(
@@ -1284,10 +1345,102 @@ let _r: geo::Point = 1;"
     }
 
     #[test]
+    fn unused_uses() {
+        // Each gives a method to a type that is not its own.
+        let show = (
+            "show.rk",
+            "pub trait Show { fn show(&self) -> int; }
+impl Show for int { fn show(&self) -> int { *self } }",
+        );
+        let more = (
+            "more.rk",
+            "use geo::Point;\nimpl Point { pub fn sum(&self) -> int { self.x } }",
+        );
+        let through = ("through.rk", "use show;\nuse through;\npub fn f() {}");
+        let tr = ("tr.rk", "pub trait T {}\npub fn T() {}");
+        let files = [GEO, show, more, through, tr];
+        for (main, unused) in [
+            ("use geo;", &["1:5: geo"] as &[_]),
+            (
+                "use geo::{half, Point as P,\nColor};\nhalf(1, 1);",
+                &["1:26: P", "2:1: Color"],
+            ),
+            ("use geo as _geo;\nuse geo::half as _;", &[]),
+            // Every way to mention a name.
+            ("use geo;\nlet _s = \"{geo::half(1, 1)}\";", &[]),
+            ("use geo::half;\nlet _f = [1].map(|x| half(x, 1));", &[]),
+            (
+                "use geo::half;\nstruct S { half: fn(int, int) -> int }\nlet _s = S { half };",
+                &[],
+            ),
+            ("use geo::Point;\nfn _f(_p: [Point]) {}", &[]),
+            ("use geo::Point;\nlet _p = Point { x: 1, y: 1 };", &[]),
+            ("use geo::Point;\nlet _p = Point::new(1, 1);", &[]),
+            ("use geo::Color;\nlet _c = Color::Red;", &[]),
+            (
+                "use geo::Shape;\nstruct S {}\nimpl Shape for S { fn area(&self) -> int { 1 } }",
+                &[],
+            ),
+            ("use geo::Shape;\nfn _f<T: Shape>(_t: T) {}", &[]),
+            ("use tr::T;\nT();", &[]),
+            // Something else has the name.
+            (
+                "use geo::half;\nlet half = 2;\nprint(half);",
+                &["1:10: half"],
+            ),
+            ("use geo;\nlet geo = 2;\nprint(geo);", &["1:5: geo"]),
+            ("use geo::half;\n{ fn half() {} half(); }", &["1:10: half"]),
+            (
+                "use geo::Point;\nfn _f<Point>(_p: Point) {}",
+                &["1:10: Point"],
+            ),
+            (
+                "use geo::Point;\nlet _p = [1].len();\nprint(\"Point\");",
+                &["1:10: Point"],
+            ),
+            // The same thing by two names.
+            (
+                "use geo;\nuse geo::half;\ngeo::half(1, 1);",
+                &["2:10: half"],
+            ),
+            ("use geo;\nuse geo as g;\ng::half(1, 1);", &["1:5: geo"]),
+            // The methods may be all that is needed.
+            ("use show;\nprint(5.show());", &[]),
+            ("use show::Show;\nprint(5.show());", &[]),
+            ("use through;\nprint(5.show());", &[]),
+            ("use more;\nuse std::text;", &["2:10: text"]),
+        ] {
+            let read = |_: &Path, path: &Path| {
+                let found = files.iter().find(|(file, _)| Path::new(file) == path);
+                (found.map(|(_, s)| s.to_string())).ok_or(ErrorKind::NotFound.into())
+            };
+            let (_, session, warnings) =
+                load("main.rk", main.to_string(), 1, &Session::default(), read).unwrap();
+            let found: Vec<_> = (warnings.iter())
+                .map(|w| {
+                    session
+                        .files
+                        .located(w.pos, w)
+                        .replace("unused 'use': ", "")
+                })
+                .collect();
+            assert_eq!(found, unused, "{main}");
+        }
+        assert_eq!(
+            run(
+                "use a;\na::f();",
+                &[("a.rk", "use geo;\npub fn f() {}"), GEO]
+            )
+            .unwrap_err(),
+            ["a.rk:1:5: unused 'use': geo"]
+        );
+    }
+
+    #[test]
     fn errors_name_the_file() {
         let module = [("a.rk", "fn f() -> int { true }\nfn g(x: int) {}")];
         assert_eq!(
-            run("use a;\nlet _b: int = \"\";", &module).unwrap_err(),
+            run("use a as _a;\nlet _b: int = \"\";", &module).unwrap_err(),
             [
                 "a.rk:2:6: unused variable: x",
                 "2:15: expected int, found str",
@@ -1306,7 +1459,7 @@ let _r: geo::Point = 1;"
             errors("use geo;\ngeo::half(1, 0);"),
             ["geo.rk:10:40: division by zero"]
         );
-        assert_eq!(errors("use geo;\n1 / 0;"), ["2:3: division by zero"]);
+        assert_eq!(errors("use geo as _g;\n1 / 0;"), ["2:3: division by zero"]);
     }
 
     #[test]
