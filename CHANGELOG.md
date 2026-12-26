@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.35.0] - 2026-12-27
+
 ### Added
 - `loop { ... }`, which repeats its body until `break`, `return` or `?` leaves it and has the value that `break` gives, as in `let n = loop { i += 1; if i * i > 50 { break i; } };`; all `break`s of one `loop` give the same type, and a function can end with a `loop` without `break` whatever it returns
 - `let` with `else`, as in `let Some(n) = s.to_int() else { return Err("bad number"); };`, which gives the variables of the pattern to the rest of the block and runs `else` if the pattern does not match; `else` must leave with `return`, `break`, `continue` or `panic`
