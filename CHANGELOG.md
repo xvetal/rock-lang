@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Added
+- `let` with `else`, as in `let Some(n) = s.to_int() else { return Err("bad number"); };`, which gives the variables of the pattern to the rest of the block and runs `else` if the pattern does not match; `else` must leave with `return`, `break`, `continue` or `panic`
 - `Some`, `None`, `Ok` and `Err` without `Option::` and `Result::`, as in `Some(n) => Ok(n)` and `map(a, Some)`; the longer names work as before
 - A warning for each name from `use` that its file does not need, as in `unused 'use': math`, in every file of the program but not in the REPL; names starting with `_` are exempt, and so are modules that give methods to types of other files or to built-in ones, as `impl Show for int` does
 - A warning for a `Result` that nothing uses, as in `write_file("a.txt", s);`, where an error would be lost; `let _ = write_file("a.txt", s);` ignores it on purpose

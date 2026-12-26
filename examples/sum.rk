@@ -4,9 +4,10 @@ let mut total = 0;
 let mut n = 0;
 while let Some(line) = read_line() {
     n += 1;
-    match line.trim().to_int() {
-        Some(x) => total += x,
-        None => print("line {n}: not a number: {line}"),
-    }
+    let Some(x) = line.trim().to_int() else {
+        print("line {n}: not a number: {line}");
+        continue;
+    };
+    total += x;
 }
 print("total {total}");

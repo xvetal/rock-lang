@@ -3343,6 +3343,54 @@ Ok("y\n")
     }
 
     #[test]
+    fn let_else() {
+        assert_eq!(
+            output(
+                "enum E { A(int), B(int), C }
+                 fn f(e: E) -> int {
+                     let k = 100;
+                     let E::A(n) | E::B(n) = e else { let z = 7; return z + k; };
+                     let m = 1;
+                     n + m + k
+                 }
+                 print([f(E::A(1)), f(E::B(2)), f(E::C)]);
+                 fn g(o: &Option<int>) -> int { let Some(n) = o else { return 0; }; n }
+                 print([g(&Some(3)), g(&None)]);
+                 fn h(c: bool) -> int {
+                     let Some(mut n) = if c { Some(1) } else { None } else {
+                         let Some(k) = \"7\".to_int() else { return 1; };
+                         return k;
+                     };
+                     n += 1;
+                     n
+                 }
+                 print([h(true), h(false)]);
+                 let d = 5;
+                 let c = |s: str| { let Some(n) = s.to_int() else { return d; }; n };
+                 print([c(\"4\"), c(\"q\")]);"
+            ),
+            "[102, 103, 107]\n[3, 0]\n[2, 7]\n[4, 5]\n"
+        );
+        // What is on the stack and in the block is dropped on the way out.
+        assert_eq!(
+            output(
+                "for s in [\"1\", \"x\", \"2\"] {
+                     print([5, { let Some(n) = s.to_int() else { let _y = 8; continue; }; n }]);
+                 }
+                 let mut a = [1, 2];
+                 while true {
+                     let x = 9;
+                     let Some(n) = a.pop() else { break; };
+                     print((n, x));
+                 }
+                 let last = 3;
+                 print(last);"
+            ),
+            "[5, 1]\n[5, 2]\n(2, 9)\n(1, 9)\n3\n"
+        );
+    }
+
+    #[test]
     fn built_in_variants_without_their_enum() {
         assert_eq!(
             output(

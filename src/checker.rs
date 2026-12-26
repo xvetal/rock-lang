@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::fmt;
+use std::{fmt, mem};
 
 use crate::ast::{
     ARRAY, Access, Arm, BUILTIN_TYPES, BinaryOp, Block, Bound, Expr, ExprKind, FnDecl, ImplDecl,
@@ -163,6 +163,8 @@ pub enum CheckErrorKind {
     // The values that the pattern of `let` or `for` leaves out, shown as
     // for `NotExhaustive`.
     Refutable(Vec<String>),
+    // An `else` of `let` that may get to the statements after it.
+    ElseStays,
     NotInEveryAlternative(String),
     MutInSomeAlternatives(String),
     NoMethods(Type),
@@ -385,6 +387,10 @@ impl fmt::Display for CheckErrorKind {
                 [] => write!(f, "match is not exhaustive: add a _ arm"),
                 _ => write!(f, "match is not exhaustive: {}", not_covered(missing)),
             },
+            CheckErrorKind::ElseStays => write!(
+                f,
+                "'else' of 'let' must leave with 'return', 'break', 'continue' or 'panic'"
+            ),
             CheckErrorKind::Refutable(missing) => match missing.as_slice() {
                 [] => write!(f, "pattern does not match every value"),
                 _ => write!(
@@ -524,8 +530,9 @@ pub enum WarningKind {
     UnusedVariable(String),
     UnusedMut(String),
     UnreachablePattern,
-    // A pattern of `if let` or `while let`, named here, that matches every
-    // value, so the `else` never runs or the loop never ends by it.
+    // A pattern of `if let`, `while let` or `let else`, named here, that
+    // matches every value, so the `else` never runs or the loop never ends by
+    // it.
     IrrefutablePattern(&'static str),
     UnusedResult,
     UnusedUse(String),
@@ -2364,11 +2371,29 @@ impl<'a> Checker<'a> {
                     }
                     self.locals.push(local);
                 }
-                Stmt::LetPattern { pattern, ty, value } => {
-                    let found = self.expr(value);
+                Stmt::LetPattern {
+                    pattern,
+                    ty,
+                    value,
+                    else_branch,
+                } => {
+                    // With `else` it reads through a reference, as `if let`
+                    // does.
+                    let found = match else_branch {
+                        Some(_) => self.scrutinee(value),
+                        None => self.expr(value),
+                    };
                     let ty = self.let_type(ty.as_ref(), found, value);
                     let start = self.locals.len();
-                    self.irrefutable(pattern, &ty);
+                    if let Some(else_branch) = else_branch {
+                        self.refutable(pattern, &ty, "let else");
+                        // The variables have no values in `else`.
+                        let bound = self.locals.split_off(start);
+                        self.leaving(else_branch);
+                        self.locals.extend(bound);
+                    } else {
+                        self.irrefutable(pattern, &ty);
+                    }
                     for local in &mut self.locals[start..] {
                         local.block = Some(outer);
                     }
@@ -3317,6 +3342,17 @@ impl<'a> Checker<'a> {
             self.error(CheckErrorKind::NotExhaustive(shown(&missing)), pos);
         }
         result
+    }
+
+    // The `else` of `let`, which must not get to the statements after it.
+    fn leaving(&mut self, else_branch: &Expr) {
+        let errors = self.errors.len();
+        let diverges = mem::replace(&mut self.diverges, false);
+        self.expr(else_branch);
+        if !self.diverges && self.errors.len() == errors {
+            self.error(CheckErrorKind::ElseStays, else_branch.pos);
+        }
+        self.diverges = diverges;
     }
 
     // The pattern of `let` or `for`, which has to match every value.
@@ -5363,6 +5399,54 @@ fn g() -> Option<bool> {{ let x: str = \"1\".to_int()?; Option::None }}"
         assert_eq!(
             warnings("fn f(x: &int) -> int { *x } let mut a = 1; f(&a);"),
             ["1:37: variable does not need to be mutable: a"]
+        );
+    }
+
+    #[test]
+    fn else_of_let_has_to_leave() {
+        let stays = "'else' of 'let' must leave with 'return', 'break', 'continue' or 'panic'";
+        for body in [
+            "print(1);",
+            "if c { return 1; }",
+            "5",
+            "while true { return 1; }",
+        ] {
+            assert_eq!(
+                errors(&format!(
+                    "fn f(c: bool) -> int {{ let Some(n) = Some(1) else {{ {body} }}; n }}"
+                )),
+                [format!("1:46: {stays}")],
+                "{body}"
+            );
+        }
+        assert_eq!(
+            warnings(
+                "fn f(c: bool) -> int {
+                     let Some(n) = Some(1) else { if c { return 1; } else { panic(\"no\"); } };
+                     n
+                 }
+                 f(true)"
+            ),
+            [] as [String; 0]
+        );
+    }
+
+    #[test]
+    fn variables_of_let_else() {
+        // Not in `else`, which is the only error there.
+        assert_eq!(
+            errors("fn f() -> int { let Some(n) = Some(1) else { print(n); }; n }"),
+            ["1:52: undefined variable: n"]
+        );
+        assert_eq!(
+            warnings(
+                "fn f() { let k = 1; let Some(n) = Some(1) else { print(k); return; }; } f();"
+            ),
+            ["1:30: unused variable: n"]
+        );
+        assert_eq!(
+            warnings("let (a, b) = (1, 2) else { panic(\"no\"); }; a + b"),
+            ["1:5: the pattern of let else matches every value"]
         );
     }
 

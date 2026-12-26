@@ -712,11 +712,14 @@ pub enum Stmt {
         pos: Pos,
     },
     // `let (a, P { x, .. }) = t;`, with a pattern that has to match any value
-    // of its type.
+    // of its type, or `let Some(n) = x else { return; };`, with a block that
+    // runs if it does not and never gets to the statements after it. The
+    // block is located at `else`.
     LetPattern {
         pattern: Pattern,
         ty: Option<Type>,
         value: Expr,
+        else_branch: Option<Expr>,
     },
     Fn(FnDecl),
     Struct(StructDecl),
@@ -731,7 +734,10 @@ impl Stmt {
     // mention them.
     pub fn mentions(&self, name: &str) -> bool {
         match self {
-            Stmt::Let { value, .. } | Stmt::LetPattern { value, .. } => value.mentions(name),
+            Stmt::Let { value, .. } => value.mentions(name),
+            Stmt::LetPattern {
+                value, else_branch, ..
+            } => value.mentions(name) || else_branch.as_ref().is_some_and(|e| e.mentions(name)),
             Stmt::Expr(expr) => expr.mentions(name),
             Stmt::Fn(_) | Stmt::Struct(_) | Stmt::Enum(_) | Stmt::Impl(_) | Stmt::Trait(_) => false,
         }

@@ -875,8 +875,21 @@ impl Parser {
         };
         self.expect(Token::Eq, "'='")?;
         let value = self.expr()?;
+        let else_pos = self.peek_pos();
+        let else_branch = if self.peek() == &Token::Else {
+            self.advance();
+            self.expect(Token::LBrace, "'{' after 'else'")?;
+            Some(ExprKind::Block(self.block()?).at(else_pos))
+        } else {
+            None
+        };
         self.expect(Token::Semicolon, "';'")?;
-        Ok(Stmt::LetPattern { pattern, ty, value })
+        Ok(Stmt::LetPattern {
+            pattern,
+            ty,
+            value,
+            else_branch,
+        })
     }
 
     // Reports a function or a variable `name` that would hide a built-in
@@ -2063,9 +2076,13 @@ impl Parser {
         let mut body = body?;
         if let Some(pattern) = pattern {
             let value = ExprKind::Var(var.clone()).at(var_pos);
-            let ty = None;
-            body.stmts
-                .insert(0, Stmt::LetPattern { pattern, ty, value });
+            let item = Stmt::LetPattern {
+                pattern,
+                ty: None,
+                value,
+                else_branch: None,
+            };
+            body.stmts.insert(0, item);
         }
         Ok(ExprKind::For {
             var,
@@ -3071,9 +3088,15 @@ mod tests {
                 *pos = NO_POS;
                 strip(value);
             }
-            Stmt::LetPattern { pattern, value, .. } => {
+            Stmt::LetPattern {
+                pattern,
+                value,
+                else_branch,
+                ..
+            } => {
                 strip_pattern(pattern);
                 strip(value);
+                else_branch.iter_mut().for_each(strip);
             }
             Stmt::Fn(decl) => strip_fn(decl),
             Stmt::Impl(decl) => {
@@ -4451,7 +4474,8 @@ mod tests {
                         Type::Int,
                         Type::Tuple(vec![Type::Int, Type::Int])
                     ])),
-                    value: var("t")
+                    value: var("t"),
+                    else_branch: None,
                 }],
                 expr: None,
                 type_names: vec![],
@@ -4462,6 +4486,7 @@ mod tests {
             pattern: pattern(a_b),
             ty: None,
             value: var(FOR_ITEM),
+            else_branch: None,
         };
         assert_eq!(
             parse("for (a, (b, _)) in x { a; }"),
@@ -4506,6 +4531,7 @@ mod tests {
             ])),
             ty: None,
             value: var(FOR_ITEM),
+            else_branch: None,
         };
         assert_eq!(
             parse("for (mut a, _) in x {}"),
@@ -4561,6 +4587,7 @@ mod tests {
                 pattern: pattern(PatternKind::Tuple(vec![pattern(at("t", false, pair))])),
                 ty: None,
                 value: var("x"),
+                else_branch: None,
             }])
         );
     }
@@ -5309,6 +5336,29 @@ mod tests {
                 trait_names: vec![]
             })
         );
+    }
+
+    #[test]
+    fn let_else_syntax() {
+        let program = parse_program("let Some(n) = x else { 1; };").unwrap();
+        let Stmt::LetPattern { else_branch, .. } = &program.stmts[0] else {
+            panic!("not a let pattern: {program:?}");
+        };
+        let one = Stmt::Expr(ExprKind::Int(1).at(NO_POS));
+        assert_eq!(else_branch, &Some(block(vec![one], None)));
+        for (code, error) in [
+            ("let n = 5 else { 1; };", "1:11: expected ';', found 'else'"),
+            (
+                "let Some(n) = x else 1;",
+                "1:22: expected '{' after 'else', found '1'",
+            ),
+            (
+                "let Some(n) = x else { 1; } n;",
+                "1:29: expected ';', found 'n'",
+            ),
+        ] {
+            assert_eq!(errors(code), [error], "{code}");
+        }
     }
 
     #[test]

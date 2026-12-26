@@ -297,13 +297,31 @@ impl<'a> Compiler<'a> {
                 }
                 // The value goes into a local without a name, as the value
                 // of `match` does.
-                Stmt::LetPattern { pattern, value, .. } => {
+                Stmt::LetPattern {
+                    pattern,
+                    value,
+                    else_branch,
+                    ..
+                } => {
                     self.expr(value);
                     self.chunk.emit(Op::DefineLocal, value.pos);
                     let slot = self.locals.len();
                     self.locals.push(String::new());
-                    let to_next = self.pattern(slot, pattern, true);
-                    assert!(to_next.is_empty(), "a let pattern matches any value");
+                    let to_else = self.pattern(slot, pattern, else_branch.is_none());
+                    let Some(else_branch) = else_branch else {
+                        assert!(to_else.is_empty(), "a let pattern matches any value");
+                        continue;
+                    };
+                    let to_end = self.chunk.emit(Op::Jump(0), else_branch.pos);
+                    for jump in to_else {
+                        self.chunk.patch_jump(jump);
+                    }
+                    // `else` starts without the variables of the pattern and
+                    // never ends, so it leaves nothing to drop.
+                    let bound = self.locals.split_off(slot + 1);
+                    self.expr(else_branch);
+                    self.locals.extend(bound);
+                    self.chunk.patch_jump(to_end);
                 }
                 // A statement drops the `()` of an assignment, so it does
                 // not make one.
