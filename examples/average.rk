@@ -2,23 +2,23 @@
 // `printf '1\n2.5\n4\n' | rock run examples/average.rk`.
 fn average(xs: [float]) -> Option<float> {
     if xs.len() == 0 {
-        return Option::None;
+        return None;
     }
     let mut sum = 0.0;
     for x in xs {
         sum += x;
     }
-    Option::Some(sum / xs.len().to_float())
+    Some(sum / xs.len().to_float())
 }
 
 let mut xs: [float] = [];
-while let Option::Some(line) = read_line() {
+while let Some(line) = read_line() {
     match line.trim().to_float() {
-        Option::Some(x) => xs.push(x),
-        Option::None => print("not a number: {line}"),
+        Some(x) => xs.push(x),
+        None => print("not a number: {line}"),
     }
 }
 match average(xs) {
-    Option::Some(x) => print("average {x}"),
-    Option::None => print("no numbers"),
+    Some(x) => print("average {x}"),
+    None => print("no numbers"),
 }

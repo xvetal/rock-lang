@@ -8,6 +8,13 @@ use crate::vm::Vm;
 
 pub const OPTION: &str = "Option";
 pub const RESULT: &str = "Result";
+// The variants that programs also write without the name of their enum.
+const SHORT: [(&str, &str); 4] = [
+    ("Some", "Option::Some"),
+    ("None", "Option::None"),
+    ("Ok", "Result::Ok"),
+    ("Err", "Result::Err"),
+];
 // The built-in functions, which a declaration of the same name hides.
 // `print` takes an argument of any type, which a function type cannot
 // express, so it is not a value and is checked on its own, as the others
@@ -29,50 +36,50 @@ enum Result<T, E> { Ok(T), Err(E) }
 
 impl<T> Option<T> {
     pub fn is_some(&self) -> bool {
-        match self { Option::Some(_) => true, Option::None => false }
+        match self { Some(_) => true, None => false }
     }
     pub fn is_none(&self) -> bool { !self.is_some() }
     pub fn unwrap(self) -> T { self.expect("unwrap of None") }
     pub fn expect(self, message: str) -> T {
-        match self { Option::Some(x) => x, Option::None => panic(message) }
+        match self { Some(x) => x, None => panic(message) }
     }
     pub fn unwrap_or(self, other: T) -> T {
-        match self { Option::Some(x) => x, Option::None => other }
+        match self { Some(x) => x, None => other }
     }
     pub fn map<U>(self, mut f: fn mut(T) -> U) -> Option<U> {
-        match self { Option::Some(x) => Option::Some(f(x)), Option::None => Option::None }
+        match self { Some(x) => Some(f(x)), None => None }
     }
     pub fn and_then<U>(self, mut f: fn mut(T) -> Option<U>) -> Option<U> {
-        match self { Option::Some(x) => f(x), Option::None => Option::None }
+        match self { Some(x) => f(x), None => None }
     }
     pub fn ok_or<E>(self, error: E) -> Result<T, E> {
-        match self { Option::Some(x) => Result::Ok(x), Option::None => Result::Err(error) }
+        match self { Some(x) => Ok(x), None => Err(error) }
     }
 }
 
 impl<T, E> Result<T, E> {
     pub fn is_ok(&self) -> bool {
-        match self { Result::Ok(_) => true, Result::Err(_) => false }
+        match self { Ok(_) => true, Err(_) => false }
     }
     pub fn is_err(&self) -> bool { !self.is_ok() }
     pub fn unwrap(self) -> T { self.expect("unwrap of Err") }
     pub fn expect(self, message: str) -> T {
-        match self { Result::Ok(x) => x, Result::Err(e) => panic("{message}: {e}") }
+        match self { Ok(x) => x, Err(e) => panic("{message}: {e}") }
     }
     pub fn unwrap_or(self, other: T) -> T {
-        match self { Result::Ok(x) => x, Result::Err(_) => other }
+        match self { Ok(x) => x, Err(_) => other }
     }
     pub fn map<U>(self, mut f: fn mut(T) -> U) -> Result<U, E> {
-        match self { Result::Ok(x) => Result::Ok(f(x)), Result::Err(e) => Result::Err(e) }
+        match self { Ok(x) => Ok(f(x)), Err(e) => Err(e) }
     }
     pub fn and_then<U>(self, mut f: fn mut(T) -> Result<U, E>) -> Result<U, E> {
-        match self { Result::Ok(x) => f(x), Result::Err(e) => Result::Err(e) }
+        match self { Ok(x) => f(x), Err(e) => Err(e) }
     }
     pub fn map_err<F>(self, mut f: fn mut(E) -> F) -> Result<T, F> {
-        match self { Result::Ok(x) => Result::Ok(x), Result::Err(e) => Result::Err(f(e)) }
+        match self { Ok(x) => Ok(x), Err(e) => Err(f(e)) }
     }
     pub fn ok(self) -> Option<T> {
-        match self { Result::Ok(x) => Option::Some(x), Result::Err(_) => Option::None }
+        match self { Ok(x) => Some(x), Err(_) => None }
     }
 }
 
@@ -102,6 +109,18 @@ fn filter<T>(a: [T], mut keep: fn mut(T) -> bool) -> [T] {
     out
 }
 "#;
+
+// `Option::Some` for `Some`, or none if `name` is not such a variant.
+pub fn long_name(name: &str) -> Option<&'static str> {
+    let found = SHORT.iter().find(|(short, _)| *short == name);
+    found.map(|(_, long)| *long)
+}
+
+// `Some` for `Option::Some`, and any other name as it is.
+pub fn short_name(name: &str) -> &str {
+    let found = SHORT.iter().find(|(_, long)| *long == name);
+    found.map_or(name, |(short, _)| short)
+}
 
 // Runs the prelude in `vm` and gives the environment and the scope that a
 // program then starts from.

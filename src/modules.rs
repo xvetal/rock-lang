@@ -905,6 +905,10 @@ print(g::f() + as::as() + five());";
                 "2:1: undefined function: half",
             ),
             (
+                "use geo::half as Some;\nSome(1);",
+                "1:18: Some is already declared",
+            ),
+            (
                 "use geo::Point as P;\nlet p: P = 1;",
                 "2:12: expected Point, found int",
             ),

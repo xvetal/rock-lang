@@ -5,29 +5,29 @@ pub fn sum(a: [int]) -> int {
 }
 
 pub fn min<T: Ord>(a: [T]) -> Option<T> {
-    if a.len() == 0 { return Option::None; }
+    if a.len() == 0 { return None; }
     let mut best = a[0];
     for x in a {
         if x < best { best = x; }
     }
-    Option::Some(best)
+    Some(best)
 }
 
 pub fn max<T: Ord>(a: [T]) -> Option<T> {
-    if a.len() == 0 { return Option::None; }
+    if a.len() == 0 { return None; }
     let mut best = a[0];
     for x in a {
         if x > best { best = x; }
     }
-    Option::Some(best)
+    Some(best)
 }
 
 // The first item that `test` accepts.
 pub fn find<T>(a: [T], mut test: fn mut(T) -> bool) -> Option<T> {
     for x in a {
-        if test(x) { return Option::Some(x); }
+        if test(x) { return Some(x); }
     }
-    Option::None
+    None
 }
 
 pub fn any<T>(a: [T], mut test: fn mut(T) -> bool) -> bool {
@@ -64,9 +64,9 @@ pub fn zip<T, U>(a: [T], b: [U]) -> [(T, U)] {
 // The index of the first item that `test` accepts.
 pub fn position<T>(a: [T], mut test: fn mut(T) -> bool) -> Option<int> {
     for i in 0..a.len() {
-        if test(a[i]) { return Option::Some(i); }
+        if test(a[i]) { return Some(i); }
     }
-    Option::None
+    None
 }
 
 pub fn count<T>(a: [T], mut test: fn mut(T) -> bool) -> int {

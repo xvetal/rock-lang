@@ -3343,6 +3343,40 @@ Ok("y\n")
     }
 
     #[test]
+    fn built_in_variants_without_their_enum() {
+        assert_eq!(
+            output(
+                "fn parse(s: str) -> Result<int, str> {
+                     match s.to_int() {
+                         Some(n) if n > 0 => Ok(n),
+                         Some(_) => Err(\"negative\"),
+                         None => Err(\"not a number\"),
+                     }
+                 }
+                 print([parse(\"5\"), parse(\"-1\"), parse(\"x\")]);
+                 let mut a = [1, 2];
+                 while let Some(x) = a.pop() { print(\"{Some(x)} {None == Some(x)}\"); }
+                 print((Option::Some(1) == Some(1), map([1], Some), None.unwrap_or(4)));
+                 match Some(Ok(1)) { Some(Ok(n) | Err(n)) => print(n), None => {} }"
+            ),
+            "[Ok(5), Err(\"negative\"), Err(\"not a number\")]
+Some(2) false\nSome(1) false\n(true, [Some(1)], 4)\n1\n"
+        );
+        // Types, their variants, fields and methods can have these names.
+        assert_eq!(
+            output(
+                "enum Mine { Some(int), None }
+                 struct Ok { None: int }
+                 impl Ok { fn Some(&self) -> int { self.None } }
+                 let Ok { None: x } = Ok { None: 5 };
+                 print((Mine::Some(1), Mine::None, x, Ok { None: 6 }.Some()));
+                 { enum Option { None } let a = Option::None; let b: int = None.unwrap_or(7); print((a, b)); }"
+            ),
+            "(Some(1), None, 5, 6)\n(None, 7)\n"
+        );
+    }
+
+    #[test]
     fn methods_of_variants_without_fields() {
         assert_eq!(
             output(

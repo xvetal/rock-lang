@@ -9,7 +9,7 @@ use crate::ast::{
     written,
 };
 use crate::lexer::{Located, Piece, Pos, Token};
-use crate::prelude::{OPTION, RESULT};
+use crate::prelude::{OPTION, RESULT, long_name};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParseError {
@@ -52,7 +52,8 @@ pub enum ParseErrorKind {
     PubInTrait,
     // `geo` in `geo::Point` without `use geo;`.
     UnknownModule(String),
-    // A name in `use` that the file already has.
+    // A name in `use` that the file already has, or a function or a variable
+    // with the name of a built-in variant, such as `None`.
     AlreadyDeclared(String),
     BreakOutsideLoop,
     ContinueOutsideLoop,
@@ -406,10 +407,13 @@ impl Parser {
             let builtin = local != name && (is_builtin(local) || is_builtin_trait(local));
             let found = (declared.iter()).filter(|item| item.is_pub && item.name == *name);
             for item in found {
-                let other = !item.is_fn
-                    && (builtin
+                let other = if item.is_fn {
+                    local != name && long_name(local).is_some()
+                } else {
+                    builtin
                         || earlier.modules.contains_key(local)
-                        || earlier.type_own(local).is_some_and(|own| own != item.own));
+                        || earlier.type_own(local).is_some_and(|own| own != item.own)
+                };
                 if !taken.insert((item.is_fn, local)) || other {
                     self.errors.push(already);
                     break;
@@ -681,8 +685,12 @@ impl Parser {
         }
     }
 
-    // What a variable or function name in an expression stands for.
+    // What a variable, function or built-in variant name in an expression
+    // stands for.
     fn value_name(&mut self, name: String) -> String {
+        if let Some(variant) = long_name(&name) {
+            return variant.to_string();
+        }
         let mut in_body = false;
         for (i, entry) in self.names.iter().enumerate().rev() {
             match entry {
@@ -871,16 +879,27 @@ impl Parser {
         Ok(Stmt::LetPattern { pattern, ty, value })
     }
 
+    // Reports a function or a variable `name` that would hide a built-in
+    // variant, as then `None` in a pattern would match every value.
+    fn check_free(&mut self, name: &str, pos: Pos) {
+        if long_name(name).is_some() {
+            let kind = ParseErrorKind::AlreadyDeclared(name.to_string());
+            self.errors.push(kind.at(pos));
+        }
+    }
+
     // Whether a variable name comes next, after `mut` if there is one, and
     // is followed by one of `next`.
     fn name_ahead(&self, next: &[Token]) -> bool {
         let at = |i: usize| self.tokens.get(self.pos + i).map(|t| &t.token);
         let i = usize::from(self.peek() == &Token::Mut);
-        matches!(at(i), Some(Token::Ident(_))) && at(i + 1).is_some_and(|t| next.contains(t))
+        matches!(at(i), Some(Token::Ident(name)) if long_name(name).is_none())
+            && at(i + 1).is_some_and(|t| next.contains(t))
     }
 
     fn fn_decl(&mut self) -> Result<Stmt, ParseError> {
         let mut decl = self.function(None)?;
+        self.check_free(&decl.name, decl.pos);
         decl.name = self.fn_name(decl.name);
         Ok(Stmt::Fn(decl))
     }
@@ -1328,6 +1347,7 @@ impl Parser {
         let mutable = self.mutable();
         let pos = self.peek_pos();
         let name = self.ident("parameter name")?;
+        self.check_free(&name, pos);
         let ty = if required || self.peek() == &Token::Colon {
             self.expect(Token::Colon, "':'")?;
             self.binding_type()?
@@ -2165,6 +2185,9 @@ impl Parser {
                 self.check_module(&name, pos)?;
                 pattern
             }
+            Token::Ident(name) if let Some(variant) = long_name(&name) => {
+                self.variant_fields(variant.to_string())?
+            }
             Token::Ident(name) if !name.contains("::") => {
                 let kind = binding_kind(name);
                 self.subpattern(kind)?
@@ -2199,16 +2222,18 @@ impl Parser {
         if self.peek() == &Token::LBrace {
             return self.struct_pattern(qualified_name(&name, &variant));
         }
+        self.variant_fields(qualified_name(&name, &variant))
+    }
+
+    // `(x, _)` after the variant `name` in a pattern, if it is there.
+    fn variant_fields(&mut self, name: String) -> Result<PatternKind, ParseError> {
         let fields = if self.peek() == &Token::LParen {
             self.advance();
             self.list(Token::RParen, Self::pattern)?
         } else {
             Vec::new()
         };
-        Ok(PatternKind::Variant {
-            name: qualified_name(&name, &variant),
-            fields,
-        })
+        Ok(PatternKind::Variant { name, fields })
     }
 
     // `{ x, y: 0, .. }` after the name of a struct in a pattern. `..` comes
@@ -2249,6 +2274,7 @@ impl Parser {
         }
         let name = self.ident("field name")?;
         if self.peek() != &Token::Colon {
+            self.check_free(&name, pos);
             let kind = binding_kind(name.clone());
             return Ok((name, pos, Pattern { kind, pos }));
         }
@@ -2288,6 +2314,7 @@ impl Parser {
             }
             .at(pos));
         }
+        self.check_free(&name, pos);
         Ok(PatternKind::Bind {
             name,
             mutable: true,
@@ -5281,6 +5308,27 @@ mod tests {
                 type_names: vec![],
                 trait_names: vec![]
             })
+        );
+    }
+
+    #[test]
+    fn names_of_built_in_variants_are_taken() {
+        for (code, error) in [
+            ("fn Some(x: int) {}", "1:4: Some is already declared"),
+            ("{ fn None() {} }", "1:6: None is already declared"),
+            ("fn f(Err: int) {}", "1:6: Err is already declared"),
+            ("let f = |Ok: int| 1;", "1:10: Ok is already declared"),
+            ("let mut None = 5;", "1:9: None is already declared"),
+            ("let S { None } = s;", "1:9: None is already declared"),
+            ("let (a, mut Ok) = s;", "1:13: Ok is already declared"),
+        ] {
+            assert_eq!(errors(code), [error], "{code}");
+        }
+        assert_eq!(parse("None"), parse("Option::None"));
+        assert_eq!(parse("Err(1)"), parse("Result::Err(1)"));
+        assert_eq!(
+            parse_program("match x { Some(_) | None => 1 }"),
+            parse_program("match x { Option::Some(_) | Option::None => 1 }")
         );
     }
 

@@ -3,9 +3,14 @@
 ## [Unreleased]
 
 ### Added
+- `Some`, `None`, `Ok` and `Err` without `Option::` and `Result::`, as in `Some(n) => Ok(n)` and `map(a, Some)`; the longer names work as before
 - A warning for each name from `use` that its file does not need, as in `unused 'use': math`, in every file of the program but not in the REPL; names starting with `_` are exempt, and so are modules that give methods to types of other files or to built-in ones, as `impl Show for int` does
 - A warning for a `Result` that nothing uses, as in `write_file("a.txt", s);`, where an error would be lost; `let _ = write_file("a.txt", s);` ignores it on purpose
 - The built-in functions `read_file` and `write_file`, as in `let text = read_file("a.txt")?;` and `write_file("b.txt", text)?;`, which return a `Result` with a message such as `cannot read 'a.txt': ...` in `Err`
+
+### Changed
+- Functions and variables can no longer be called `Some`, `None`, `Ok` or `Err`, which now stand for the variants of `Option` and `Result`; until now `None => ...` in a `match` made a variable, which matched every value
+- The message about missing cases names these variants without their enum, as in `match is not exhaustive: None is not covered`
 
 ### Fixed
 - A method with `&self` called right on a variant without fields, as in `Shape::Empty.area()` and `Option::None.is_none()`, works instead of crashing, and one with `&mut self` gets the right error

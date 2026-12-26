@@ -14,7 +14,7 @@ impl<T> Stack<T> {
 // Takes every element out of `a`, so the caller sees it empty.
 fn drain(a: &mut [int]) -> int {
     let mut total = 0;
-    while let Option::Some(x) = a.pop() {
+    while let Some(x) = a.pop() {
         total += x;
     }
     total

@@ -2,6 +2,7 @@ use std::fmt;
 
 use crate::ast::Type;
 use crate::lexer::Pos;
+use crate::prelude::short_name;
 
 // What a pattern of `match` matches, as the search for values that no arm
 // matches sees it.
@@ -40,7 +41,9 @@ impl fmt::Display for Witness {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Witness::Any => write!(f, "_"),
-            Witness::Case(name, _, fields) if fields.is_empty() => write!(f, "{name}"),
+            Witness::Case(name, _, fields) if fields.is_empty() => {
+                write!(f, "{}", short_name(name))
+            }
             Witness::Case(name, names, fields) if !names.is_empty() => {
                 let fields: Vec<String> = (names.iter().zip(fields))
                     .map(|(name, field)| format!("{name}: {field}"))
@@ -55,7 +58,7 @@ impl fmt::Display for Witness {
                 } else {
                     ""
                 };
-                write!(f, "{name}({}{comma})", fields.join(", "))
+                write!(f, "{}({}{comma})", short_name(name), fields.join(", "))
             }
         }
     }

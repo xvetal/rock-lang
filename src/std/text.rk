@@ -10,11 +10,11 @@ pub fn ends_with(s: str, t: str) -> bool {
 // The index of the first `t` in `s`, in bytes, as in `s[i..]`.
 pub fn find(s: str, t: str) -> Option<int> {
     if t == "" {
-        Option::Some(0)
+        Some(0)
     } else if s.contains(t) {
-        Option::Some(s.split(t)[0].len())
+        Some(s.split(t)[0].len())
     } else {
-        Option::None
+        None
     }
 }
 
@@ -55,8 +55,8 @@ pub fn lines(s: str) -> [str] {
 // What is before and after the first `sep`.
 pub fn split_once(s: str, sep: str) -> Option<(str, str)> {
     match find(s, sep) {
-        Option::Some(i) => Option::Some((s[..i], s[i + sep.len()..])),
-        Option::None => Option::None,
+        Some(i) => Some((s[..i], s[i + sep.len()..])),
+        None => None,
     }
 }
 

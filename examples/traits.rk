@@ -29,11 +29,11 @@ fn total<T: Shape>(shapes: [T]) -> int {
 
 // The first of the shapes with the greatest area.
 fn largest<T: Shape>(shapes: [T]) -> Option<T> {
-    let mut best: Option<T> = Option::None;
+    let mut best: Option<T> = None;
     for s in shapes {
         best = match best {
-            Option::Some(b) if b.area() >= s.area() => best,
-            _ => Option::Some(s),
+            Some(b) if b.area() >= s.area() => best,
+            _ => Some(s),
         };
     }
     best

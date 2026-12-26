@@ -5367,6 +5367,23 @@ fn g() -> Option<bool> {{ let x: str = \"1\".to_int()?; Option::None }}"
     }
 
     #[test]
+    fn built_in_variants_are_shown_without_their_enum() {
+        assert_eq!(
+            errors("match Some(true) { Some(true) => 1 };"),
+            ["1:1: match is not exhaustive: None, Some(false) are not covered"]
+        );
+        assert_eq!(
+            errors("fn f(r: Result<int, str>) { let Ok(_x) = r; }"),
+            ["1:33: pattern does not match every value: Err(_) is not covered"]
+        );
+        // A pattern, not a variable.
+        assert_eq!(
+            errors("let None = 5;"),
+            ["1:5: expected int, found Option<_>"]
+        );
+    }
+
+    #[test]
     fn changing_a_variant_without_fields() {
         assert_eq!(
             errors("enum E { A } impl E { fn f(&mut self) {} } E::A.f();"),
