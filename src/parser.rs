@@ -775,6 +775,7 @@ impl Parser {
             Token::LBrace
                 | Token::If
                 | Token::While
+                | Token::Loop
                 | Token::For
                 | Token::Match
                 | Token::Fn
@@ -1763,7 +1764,7 @@ impl Parser {
         // in a statement. Parentheses allow indexing: `(if c { a } else { b })[0]`.
         let block_like = matches!(
             self.peek(),
-            Token::LBrace | Token::If | Token::While | Token::For
+            Token::LBrace | Token::If | Token::While | Token::Loop | Token::For
         );
         let target = self.primary()?;
         if block_like {
@@ -1905,6 +1906,7 @@ impl Parser {
             Token::LBracket => self.with_struct_literals(true, |p| p.array_or_map(pos)),
             Token::If => self.if_expr(pos),
             Token::While => self.while_expr(pos),
+            Token::Loop => Ok(ExprKind::Loop(self.loop_body()?).at(pos)),
             Token::For => self.for_expr(pos),
             Token::Match => self.match_expr(pos),
             Token::Pipe => {
@@ -1912,11 +1914,11 @@ impl Parser {
                 self.closure(params, pos)
             }
             Token::OrOr => self.closure(Vec::new(), pos),
-            Token::Return if self.in_fn => self.return_expr(pos),
+            Token::Return if self.in_fn => Ok(ExprKind::Return(self.passed_value()?).at(pos)),
             Token::Return => Err(ParseErrorKind::ReturnOutsideFn.at(pos)),
             Token::SelfValue if self.in_method => Ok(ExprKind::Var("self".to_string()).at(pos)),
             Token::SelfValue => Err(ParseErrorKind::SelfOutsideMethod.at(pos)),
-            Token::Break if self.in_loop => Ok(ExprKind::Break.at(pos)),
+            Token::Break if self.in_loop => Ok(ExprKind::Break(self.passed_value()?).at(pos)),
             Token::Break => Err(ParseErrorKind::BreakOutsideLoop.at(pos)),
             Token::Continue if self.in_loop => Ok(ExprKind::Continue.at(pos)),
             Token::Continue => Err(ParseErrorKind::ContinueOutsideLoop.at(pos)),
@@ -2118,6 +2120,7 @@ impl Parser {
                     | ExprKind::IfLet { .. }
                     | ExprKind::While { .. }
                     | ExprKind::WhileLet { .. }
+                    | ExprKind::Loop(_)
                     | ExprKind::For { .. }
                     | ExprKind::Match { .. }
             );
@@ -2439,12 +2442,19 @@ impl Parser {
         Ok(ExprKind::Closure { params, ret, body }.at(pos))
     }
 
-    fn return_expr(&mut self, pos: Pos) -> Result<Expr, ParseError> {
-        let value = match self.peek() {
-            Token::Semicolon | Token::RBrace | Token::Eof => None,
-            _ => Some(Box::new(self.expr()?)),
-        };
-        Ok(ExprKind::Return(value).at(pos))
+    // The value after `return` or `break`, if there is one.
+    fn passed_value(&mut self) -> Result<Option<Box<Expr>>, ParseError> {
+        match self.peek() {
+            Token::Semicolon
+            | Token::Comma
+            | Token::RParen
+            | Token::RBracket
+            | Token::RBrace
+            | Token::Eof => Ok(None),
+            // The body in `for i in 0..break {}`.
+            Token::LBrace if !self.struct_literals => Ok(None),
+            _ => Ok(Some(Box::new(self.expr()?))),
+        }
     }
 
     // `[1, 2]`, or `["a": 1, "b": 2]` and `[:]` for a map. The first item
@@ -2832,6 +2842,7 @@ fn is_block_like(expr: &Expr) -> bool {
             | ExprKind::IfLet { .. }
             | ExprKind::While { .. }
             | ExprKind::WhileLet { .. }
+            | ExprKind::Loop(_)
             | ExprKind::For { .. }
             | ExprKind::Match { .. }
     )
@@ -2909,7 +2920,7 @@ mod tests {
             | ExprKind::Float(_)
             | ExprKind::Var(_)
             | ExprKind::Return(None)
-            | ExprKind::Break
+            | ExprKind::Break(None)
             | ExprKind::Continue => {}
             ExprKind::Call { callee, args } => {
                 strip(callee);
@@ -2961,7 +2972,8 @@ mod tests {
             }
             | ExprKind::Deref(operand)
             | ExprKind::Try(operand)
-            | ExprKind::Return(Some(operand)) => strip(operand),
+            | ExprKind::Return(Some(operand))
+            | ExprKind::Break(Some(operand)) => strip(operand),
             ExprKind::Closure { params, body, .. } => {
                 params.iter_mut().for_each(|p| p.pos = NO_POS);
                 strip(body);
@@ -2987,6 +2999,7 @@ mod tests {
                 strip_block(then_branch);
                 else_branch.iter_mut().for_each(|e| strip(e));
             }
+            ExprKind::Loop(body) => strip_block(body),
             ExprKind::While { cond, body } => {
                 strip(cond);
                 strip_block(body);
@@ -3360,7 +3373,7 @@ mod tests {
     }
 
     fn brk() -> Expr {
-        ExprKind::Break.at(NO_POS)
+        ExprKind::Break(None).at(NO_POS)
     }
 
     fn cont() -> Expr {
@@ -5336,6 +5349,36 @@ mod tests {
                 trait_names: vec![]
             })
         );
+    }
+
+    #[test]
+    fn break_and_return_with_values() {
+        let program = parse_program("loop { break 1 + 2; }").unwrap();
+        let sum = parse("1 + 2").unwrap();
+        let brk = ExprKind::Break(Some(Box::new(sum))).at(NO_POS);
+        let ExprKind::Block(body) = block(vec![Stmt::Expr(brk)], None).kind else {
+            unreachable!();
+        };
+        let expr = program.expr.expect("the loop is the value");
+        assert_eq!(expr, ExprKind::Loop(body).at(NO_POS));
+        // Neither takes what stands after it for its value.
+        for code in [
+            "loop { match 1 { 1 => break, _ => continue, } }",
+            "fn f() { match 1 { 1 => return, _ => {} } }",
+            "fn f() { g(return); [return]; }",
+            "loop { for _ in 0..break {} }",
+            "loop { if break {} }",
+        ] {
+            assert!(parse_program(code).is_ok(), "{code}");
+        }
+        for (code, error) in [
+            ("loop 5", "1:6: expected '{', found '5'"),
+            ("let loop = 1;", "1:5: expected pattern, found 'loop'"),
+            ("break 5;", "1:1: 'break' outside of a loop"),
+            ("loop { || break 1; }", "1:11: 'break' outside of a loop"),
+        ] {
+            assert_eq!(errors(code), [error], "{code}");
+        }
     }
 
     #[test]

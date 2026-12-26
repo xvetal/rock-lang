@@ -172,6 +172,8 @@ struct Loop {
     start: usize,
     temps: usize,
     locals: usize,
+    // Whether `break` leaves a value on the stack, as in `loop`.
+    gives_value: bool,
     breaks: Vec<usize>,
 }
 
@@ -582,6 +584,7 @@ impl<'a> Compiler<'a> {
                     start,
                     temps: self.temps,
                     locals: self.locals.len(),
+                    gives_value: false,
                     breaks: Vec::new(),
                 });
                 self.block(body, pos);
@@ -599,16 +602,39 @@ impl<'a> Compiler<'a> {
                 value,
                 body,
             } => self.while_let(pattern, value, body, pos),
+            ExprKind::Loop(body) => {
+                let start = self.chunk.code.len();
+                self.loops.push(Loop {
+                    start,
+                    temps: self.temps,
+                    locals: self.locals.len(),
+                    gives_value: true,
+                    breaks: Vec::new(),
+                });
+                self.block(body, pos);
+                self.chunk.emit(Op::Pop, pos);
+                self.chunk.emit(Op::Jump(start), pos);
+                let innermost = self.loops.pop().expect("pushed above");
+                for jump in innermost.breaks {
+                    self.chunk.patch_jump(jump);
+                }
+            }
             ExprKind::For {
                 var, iter, body, ..
             } => self.for_loop(var, iter, body, pos),
-            ExprKind::Break => {
-                self.leave_loop_body(pos);
+            ExprKind::Break(value) => {
+                let gives_value = self.innermost_loop().gives_value;
+                if let Some(value) = value {
+                    self.expr(value);
+                } else if gives_value {
+                    self.chunk.emit(Op::Unit, pos);
+                }
+                self.leave_loop_body(gives_value, pos);
                 let jump = self.chunk.emit(Op::Jump(0), pos);
                 self.innermost_loop().breaks.push(jump);
             }
             ExprKind::Continue => {
-                self.leave_loop_body(pos);
+                self.leave_loop_body(false, pos);
                 let start = self.innermost_loop().start;
                 self.chunk.emit(Op::Jump(start), pos);
             }
@@ -689,6 +715,7 @@ impl<'a> Compiler<'a> {
             start,
             temps: self.temps,
             locals: outer,
+            gives_value: false,
             breaks: Vec::new(),
         });
         self.block(body, pos);
@@ -927,6 +954,7 @@ impl<'a> Compiler<'a> {
             start: next,
             temps: self.temps,
             locals: self.locals.len(),
+            gives_value: false,
             breaks: Vec::new(),
         });
         match array {
@@ -1517,13 +1545,23 @@ impl<'a> Compiler<'a> {
             .expect("the parser rejects break and continue outside a loop")
     }
 
-    fn leave_loop_body(&mut self, pos: Pos) {
+    // With `keep_value` the value on the top of the stack stays there. If
+    // there are others to drop under it, it waits in a local meanwhile.
+    fn leave_loop_body(&mut self, keep_value: bool, pos: Pos) {
         let innermost = self.innermost_loop();
         let (temps, locals) = (innermost.temps, innermost.locals);
+        let mut count = self.locals.len() - locals;
+        let aside = keep_value && self.temps > temps;
+        if aside {
+            self.chunk.emit(Op::DefineLocal, pos);
+            count += 1;
+        }
         for _ in temps..self.temps {
             self.chunk.emit(Op::Pop, pos);
         }
-        let count = self.locals.len() - locals;
+        if aside {
+            self.chunk.emit(Op::GetLocal(self.locals.len()), pos);
+        }
         if count > 0 {
             self.chunk.emit(Op::DropLocals(count), pos);
         }
@@ -1634,6 +1672,30 @@ mod tests {
                 Op::Unit,
                 Op::Jump(7),
                 Op::Unit
+            ]
+        );
+    }
+
+    #[test]
+    fn break_keeps_its_value_over_what_it_drops() {
+        assert_eq!(
+            code("loop { let a = 1; 2 + break a; }"),
+            [
+                Op::Int(1),
+                Op::DefineLocal,
+                Op::Int(2),
+                Op::GetLocal(0),
+                Op::DefineLocal,
+                Op::Pop,
+                Op::GetLocal(1),
+                Op::DropLocals(2),
+                Op::Jump(15),
+                Op::Binary(BinaryOp::Add),
+                Op::Pop,
+                Op::Unit,
+                Op::DropLocals(1),
+                Op::Pop,
+                Op::Jump(0),
             ]
         );
     }

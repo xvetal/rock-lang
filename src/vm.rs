@@ -3343,6 +3343,38 @@ Ok("y\n")
     }
 
     #[test]
+    fn loop_with_values() {
+        assert_eq!(
+            output(
+                "let mut i = 0;
+                 let x = 100 + (10 * loop {
+                     let a = i;
+                     let b = a * 2;
+                     i += 1;
+                     if b > 6 { print([1 + loop { break b; }, 7 + break a + b]); }
+                 });
+                 print(x);
+                 print([1, loop { let z = 5; print(z + break z + 1); }, 9]);
+                 fn fact(n: int) -> int { 1 * loop { if n < 2 { break 1; } break n * fact(n - 1); } }
+                 print(fact(5));
+                 let mut out = [0];
+                 loop {
+                     for k in 0..10 { if k == 2 { break; } out.push(k); }
+                     while true { break; }
+                     if out.len() < 5 { continue; }
+                     break;
+                 }
+                 print(out);
+                 let c = |n: int| loop { if n > 2 { break n; } return 0; };
+                 print([c(1), c(5)]);
+                 fn kind(n: int) -> str { match n { 1 => return \"one\", _ => {} } \"other\" }
+                 print(kind(1) + kind(2));"
+            ),
+            "220\n[1, 6, 9]\n120\n[0, 0, 1, 0, 1]\n[0, 5]\noneother\n"
+        );
+    }
+
+    #[test]
     fn let_else() {
         assert_eq!(
             output(

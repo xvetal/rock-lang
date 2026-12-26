@@ -1,0 +1,25 @@
+// The square root of `x` by Newton's method: each guess is closer.
+fn root(x: float) -> float {
+    let mut guess = x;
+    loop {
+        let next = (guess + x / guess) / 2.0;
+        if (next - guess).abs() < 0.000001 {
+            break next;
+        }
+        guess = next;
+    }
+}
+
+print(root(2.0));
+
+// The first power of two over a million, with its exponent.
+let mut n = 1;
+let mut exponent = 0;
+let found = loop {
+    if n > 1000000 {
+        break (n, exponent);
+    }
+    n *= 2;
+    exponent += 1;
+};
+print(found);

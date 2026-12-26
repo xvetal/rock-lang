@@ -134,6 +134,8 @@ pub enum ExprKind {
         value: Box<Expr>,
         body: Block,
     },
+    // `loop { ... }`, which runs the body until `break` and has its value.
+    Loop(Block),
     For {
         var: String,
         var_pos: Pos,
@@ -165,7 +167,7 @@ pub enum ExprKind {
         value: Box<Expr>,
     },
     Return(Option<Box<Expr>>),
-    Break,
+    Break(Option<Box<Expr>>),
     Continue,
 }
 
@@ -187,7 +189,7 @@ impl Expr {
             | ExprKind::Char(_)
             | ExprKind::Float(_)
             | ExprKind::Return(None)
-            | ExprKind::Break
+            | ExprKind::Break(None)
             | ExprKind::Continue => false,
             ExprKind::Var(var) => var == name,
             ExprKind::Call { callee, args } => callee.mentions(name) || any(args),
@@ -204,6 +206,7 @@ impl Expr {
             | ExprKind::Deref(operand)
             | ExprKind::Try(operand)
             | ExprKind::Return(Some(operand))
+            | ExprKind::Break(Some(operand))
             | ExprKind::Closure { body: operand, .. } => operand.mentions(name),
             ExprKind::Array(items) | ExprKind::Tuple(items) | ExprKind::Interp(items) => any(items),
             ExprKind::Map(entries) => {
@@ -216,7 +219,7 @@ impl Expr {
             ExprKind::Access { target, path } => {
                 target.mentions(name) || path.iter().any(|(_, step)| step.mentions(name))
             }
-            ExprKind::Block(block) => block.mentions(name),
+            ExprKind::Block(block) | ExprKind::Loop(block) => block.mentions(name),
             ExprKind::If {
                 cond,
                 then_branch,

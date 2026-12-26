@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Added
+- `loop { ... }`, which repeats its body until `break`, `return` or `?` leaves it and has the value that `break` gives, as in `let n = loop { i += 1; if i * i > 50 { break i; } };`; all `break`s of one `loop` give the same type, and a function can end with a `loop` without `break` whatever it returns
 - `let` with `else`, as in `let Some(n) = s.to_int() else { return Err("bad number"); };`, which gives the variables of the pattern to the rest of the block and runs `else` if the pattern does not match; `else` must leave with `return`, `break`, `continue` or `panic`
 - `Some`, `None`, `Ok` and `Err` without `Option::` and `Result::`, as in `Some(n) => Ok(n)` and `map(a, Some)`; the longer names work as before
 - A warning for each name from `use` that its file does not need, as in `unused 'use': math`, in every file of the program but not in the REPL; names starting with `_` are exempt, and so are modules that give methods to types of other files or to built-in ones, as `impl Show for int` does
@@ -10,10 +11,12 @@
 - The built-in functions `read_file` and `write_file`, as in `let text = read_file("a.txt")?;` and `write_file("b.txt", text)?;`, which return a `Result` with a message such as `cannot read 'a.txt': ...` in `Err`
 
 ### Changed
+- `loop` is now a keyword, so it can no longer be a name
 - Functions and variables can no longer be called `Some`, `None`, `Ok` or `Err`, which now stand for the variants of `Option` and `Result`; until now `None => ...` in a `match` made a variable, which matched every value
 - The message about missing cases names these variants without their enum, as in `match is not exhaustive: None is not covered`
 
 ### Fixed
+- `return` without a value works before `,`, `)` and `]`, as in the arm `1 => return,`
 - A method with `&self` called right on a variant without fields, as in `Shape::Empty.area()` and `Option::None.is_none()`, works instead of crashing, and one with `&mut self` gets the right error
 
 ## [0.34.0] - 2026-12-25

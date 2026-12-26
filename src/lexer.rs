@@ -16,6 +16,7 @@ pub enum Token {
     If,
     Else,
     While,
+    Loop,
     For,
     In,
     Fn,
@@ -107,6 +108,7 @@ impl fmt::Display for Token {
             Token::If => write!(f, "if"),
             Token::Else => write!(f, "else"),
             Token::While => write!(f, "while"),
+            Token::Loop => write!(f, "loop"),
             Token::For => write!(f, "for"),
             Token::In => write!(f, "in"),
             Token::Fn => write!(f, "fn"),
@@ -354,6 +356,7 @@ fn lex(
                     "if" => Token::If,
                     "else" => Token::Else,
                     "while" => Token::While,
+                    "loop" => Token::Loop,
                     "for" => Token::For,
                     "in" => Token::In,
                     "fn" => Token::Fn,
@@ -678,6 +681,7 @@ mod tests {
     #[test]
     fn while_keyword() {
         assert_eq!(tokens("while"), Ok(vec![Token::While, Token::Eof]));
+        assert_eq!(tokens("loop"), Ok(vec![Token::Loop, Token::Eof]));
     }
 
     #[test]

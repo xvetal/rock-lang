@@ -165,6 +165,7 @@ pub enum CheckErrorKind {
     Refutable(Vec<String>),
     // An `else` of `let` that may get to the statements after it.
     ElseStays,
+    BreakValue,
     NotInEveryAlternative(String),
     MutInSomeAlternatives(String),
     NoMethods(Type),
@@ -387,6 +388,9 @@ impl fmt::Display for CheckErrorKind {
                 [] => write!(f, "match is not exhaustive: add a _ arm"),
                 _ => write!(f, "match is not exhaustive: {}", not_covered(missing)),
             },
+            CheckErrorKind::BreakValue => {
+                write!(f, "'break' can give a value only in 'loop'")
+            }
             CheckErrorKind::ElseStays => write!(
                 f,
                 "'else' of 'let' must leave with 'return', 'break', 'continue' or 'panic'"
@@ -2025,6 +2029,13 @@ fn satisfies(ty: &Type, bound: &Bound, types: &[TypeInfo], seen: &mut Vec<String
     }
 }
 
+// The values that `break` gives to a `loop`.
+struct Breaks {
+    hint: Option<Type>,
+    // `None` until the first `break`.
+    ty: Option<Type>,
+}
+
 struct Checker<'a> {
     functions: &'a [(String, Type)],
     methods: &'a [String],
@@ -2048,6 +2059,8 @@ struct Checker<'a> {
     // their values, and arrays and tuples to their items.
     hint: Option<Type>,
     diverges: bool,
+    // The loops around the code, `None` for one other than `loop`.
+    loops: Vec<Option<Breaks>>,
     frames: Vec<Frame>,
     // The loans of a reference that a call returns, while the code that
     // goes on to use it is checked, as the index in `f(&mut a)[i] = v` and
@@ -2086,6 +2099,7 @@ impl<'a> Checker<'a> {
             changes_captures: false,
             hint: None,
             diverges: false,
+            loops: Vec::new(),
             frames: Vec::new(),
             held: Vec::new(),
             reserved: Vec::new(),
@@ -3088,10 +3102,7 @@ impl<'a> Checker<'a> {
                 self.frames.push(frame);
                 let found = self.expr(cond);
                 self.expect(&Type::Bool, &found, value_pos(cond));
-                let diverges = self.diverges;
-                let body_ty = self.block(body);
-                self.expect(&Type::Unit, &body_ty, block_value_pos(body, pos));
-                self.diverges = diverges;
+                self.loop_body(body, None, pos);
                 self.frames.pop();
                 Type::Unit
             }
@@ -3103,15 +3114,23 @@ impl<'a> Checker<'a> {
                 let frame = self.frame_where(|name| value.mentions(name) || body.mentions(name));
                 self.frames.push(frame);
                 let ty = self.scrutinee(value);
-                let diverges = self.diverges;
                 let outer = self.locals.len();
                 self.refutable(pattern, &ty, "while let");
-                let body_ty = self.block(body);
-                self.expect(&Type::Unit, &body_ty, block_value_pos(body, pos));
+                self.loop_body(body, None, pos);
                 self.end_scope(outer);
-                self.diverges = diverges;
                 self.frames.pop();
                 Type::Unit
+            }
+            ExprKind::Loop(body) => {
+                let frame = self.frame_where(|name| body.mentions(name));
+                self.frames.push(frame);
+                let breaks = Breaks { hint, ty: None };
+                let breaks = self.loop_body(body, Some(breaks), pos);
+                self.frames.pop();
+                breaks.and_then(|breaks| breaks.ty).unwrap_or_else(|| {
+                    self.diverges = true;
+                    Type::Never
+                })
             }
             ExprKind::For {
                 var,
@@ -3122,13 +3141,10 @@ impl<'a> Checker<'a> {
                 let ty = self.iterable(iter);
                 let frame = self.frame_where(|name| body.mentions(name));
                 self.frames.push(frame);
-                let diverges = self.diverges;
                 let outer = self.locals.len();
                 self.locals.push(Local::new(var, ty, false, *var_pos));
-                let body_ty = self.block(body);
-                self.expect(&Type::Unit, &body_ty, block_value_pos(body, pos));
+                self.loop_body(body, None, pos);
                 self.end_scope(outer);
-                self.diverges = diverges;
                 self.frames.pop();
                 Type::Unit
             }
@@ -3249,10 +3265,49 @@ impl<'a> Checker<'a> {
                 self.held.truncate(outer);
                 Type::Unit
             }
-            ExprKind::Break | ExprKind::Continue => {
+            ExprKind::Break(value) => {
+                self.break_expr(value.as_deref(), pos);
                 self.diverges = true;
                 Type::Never
             }
+            ExprKind::Continue => {
+                self.diverges = true;
+                Type::Never
+            }
+        }
+    }
+
+    // Checks the body of a loop, given its place in `loops`, and gives that
+    // back. The code after the loop can run even if the body never finishes.
+    fn loop_body(&mut self, body: &Block, breaks: Option<Breaks>, pos: Pos) -> Option<Breaks> {
+        let diverges = self.diverges;
+        self.loops.push(breaks);
+        let ty = self.block(body);
+        self.expect(&Type::Unit, &ty, block_value_pos(body, pos));
+        self.diverges = diverges;
+        self.loops.pop().expect("pushed above")
+    }
+
+    fn break_expr(&mut self, value: Option<&Expr>, pos: Pos) {
+        self.hint = match self.loops.last() {
+            Some(Some(breaks)) => breaks.hint.clone(),
+            _ => None,
+        };
+        let (found, found_pos) = match value {
+            Some(value) => (self.expr(value), value_pos(value)),
+            None => (Type::Unit, pos),
+        };
+        self.hint = None;
+        let Some(Some(breaks)) = self.loops.last_mut() else {
+            if value.is_some() {
+                self.error(CheckErrorKind::BreakValue, pos);
+            }
+            return;
+        };
+        let before = breaks.ty.take().unwrap_or(Type::Never);
+        let ty = self.join(before, found, found_pos);
+        if let Some(Some(breaks)) = self.loops.last_mut() {
+            breaks.ty = Some(ty);
         }
     }
 
@@ -5428,6 +5483,63 @@ fn g() -> Option<bool> {{ let x: str = \"1\".to_int()?; Option::None }}"
                  f(true)"
             ),
             [] as [String; 0]
+        );
+    }
+
+    #[test]
+    fn values_of_loops() {
+        for code in [
+            "fn f() -> int { loop { if true { break 1; } } }",
+            "fn f() -> int { loop { while true { break; } } }",
+            "fn f() -> int { loop { return 1; } }",
+            "fn f() -> int { let Some(n) = Some(1) else { loop {} }; n }",
+            "let o: Option<str> = loop { break None; };",
+            "let o = loop { if true { break None; } break Some(1); }; o == Some(2)",
+            "let f: fn(int) -> int = loop { break |a| a + 1; };",
+            "loop { loop { break 1; }; break \"a\"; }",
+        ] {
+            assert_eq!(errors(code), [""; 0], "{code}");
+        }
+        for (code, error) in [
+            (
+                "while true { break 5; }",
+                "1:14: 'break' can give a value only in 'loop'",
+            ),
+            (
+                "loop { for _ in 0..3 { break 5; } }",
+                "1:24: 'break' can give a value only in 'loop'",
+            ),
+            (
+                "loop { if true { break 1; } break \"a\"; }",
+                "1:35: expected int, found str",
+            ),
+            (
+                "loop { if true { break 1; } break; }",
+                "1:29: expected int, found ()",
+            ),
+            ("loop { 5 }", "1:8: expected (), found int"),
+            (
+                "fn f() -> int { loop { break; } }",
+                "1:17: expected int, found ()",
+            ),
+            (
+                "let Some(_n) = Some(1) else { loop { break; } };",
+                "1:24: 'else' of 'let' must leave with 'return', 'break', 'continue' or 'panic'",
+            ),
+            (
+                "loop { let a = [1]; break &a; }",
+                "1:27: a reference can only be passed as an argument, taken with & in a let or returned",
+            ),
+            (
+                "let mut a = [1]; let r = &mut a; loop { a.push(1); r.push(2); }",
+                "1:41: cannot borrow a as mutable more than once at a time",
+            ),
+        ] {
+            assert_eq!(errors(code), [error], "{code}");
+        }
+        assert_eq!(
+            warnings("loop { break Ok(1); } print(\"\");"),
+            ["1:1: unused Result: an error in it is lost"]
         );
     }
 
