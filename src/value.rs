@@ -4,6 +4,7 @@ use std::rc::Rc;
 use crate::ast::written;
 use crate::chunk::Function;
 use crate::lexer::write_float;
+use crate::prelude::short_name;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -162,7 +163,7 @@ impl fmt::Display for Value {
                 write!(f, ")")
             }
             Value::Unit => write!(f, "()"),
-            Value::Function(function) => write!(f, "<fn {}>", written(&function.name)),
+            Value::Function(function) => write!(f, "<fn {}>", written(short_name(&function.name))),
             Value::Closure(_) => write!(f, "<closure>"),
             Value::Ref(_) => write!(f, "<ref>"),
         }

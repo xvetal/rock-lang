@@ -3343,6 +3343,17 @@ Ok("y\n")
     }
 
     #[test]
+    fn built_in_variants_print_without_their_enum() {
+        assert_eq!(
+            output(
+                "print(Some);
+                 { enum Option { Some(int) } print(Option::Some); }"
+            ),
+            "<fn Some>\n<fn Option::Some>\n"
+        );
+    }
+
+    #[test]
     fn loop_with_values() {
         assert_eq!(
             output(

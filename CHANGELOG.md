@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Changed
+- All messages name `Some`, `None`, `Ok` and `Err` without their enum, as in `Some expects 1 argument, got 2`, and `print(Some)` writes `<fn Some>`
+
 ## [0.35.0] - 2026-12-27
 
 ### Added

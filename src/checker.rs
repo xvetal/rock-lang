@@ -8,7 +8,9 @@ use crate::ast::{
 };
 use crate::coverage::{Case, Cases, Pat, Search, Witness};
 use crate::lexer::Pos;
-use crate::prelude::{ARGS, OPTION, PANIC, PRINT, READ_FILE, READ_LINE, RESULT, WRITE_FILE};
+use crate::prelude::{
+    ARGS, OPTION, PANIC, PRINT, READ_FILE, READ_LINE, RESULT, WRITE_FILE, short_name,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckError {
@@ -276,6 +278,7 @@ impl fmt::Display for CheckErrorKind {
                 found,
             } => {
                 let s = if *expected == 1 { "" } else { "s" };
+                let name = short_name(name);
                 write!(f, "{name} expects {expected} argument{s}, got {found}")
             }
             CheckErrorKind::TypeArgumentCount {
@@ -379,6 +382,7 @@ impl fmt::Display for CheckErrorKind {
                 found,
             } => {
                 let s = if *expected == 1 { "" } else { "s" };
+                let name = short_name(name);
                 write!(
                     f,
                     "{name} has {expected} field{s}, but the pattern has {found}"
@@ -5568,6 +5572,20 @@ fn g() -> Option<bool> {{ let x: str = \"1\".to_int()?; Option::None }}"
             errors("match Some(true) { Some(true) => 1 };"),
             ["1:1: match is not exhaustive: None, Some(false) are not covered"]
         );
+        for (code, error) in [
+            ("Some(1, 2);", "1:1: Some expects 1 argument, got 2"),
+            ("Result::Err();", "1:1: Err expects 1 argument, got 0"),
+            (
+                "match Some(1) { Some(_, _) => 1, None => 2 };",
+                "1:17: Some has 1 field, but the pattern has 2",
+            ),
+            (
+                "{ enum Option { Some(int) } Option::Some(); }",
+                "1:29: Option::Some expects 1 argument, got 0",
+            ),
+        ] {
+            assert_eq!(errors(code), [error], "{code}");
+        }
         assert_eq!(
             errors("fn f(r: Result<int, str>) { let Ok(_x) = r; }"),
             ["1:33: pattern does not match every value: Err(_) is not covered"]
