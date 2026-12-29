@@ -5,6 +5,8 @@
 ### Added
 - `&&` after `if let` and `while let`, as in `if let Some(n) = x && n > 3 { ... }` and `if ready && let Some(n) = x && let Some(m) = f(n) { ... }`, where each part sees the variables of those before it and `else` runs if any of them fails; a part such as `let m = n * 2` can name a value for the next ones
 - Assignment of the parts of a tuple, as in `(a, b) = (b, a);`, `(a[i], a[j]) = (a[j], a[i]);` and `(p.x, _) = size();`, from left to right after the whole value is found
+- Ints in hexadecimal, octal and binary, such as `0xff`, `0o755` and `0b1010`
+- `_` between the digits of a number, as in `1_000_000`, `0xff_ff` and `3.141_592`
 
 ### Changed
 - `&&` ends the value of `if let` and `while let`, so `if let false = a && b` now means `(let false = a) && b`, and `||` there needs parentheses, as in `if let false = (a || b)`

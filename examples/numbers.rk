@@ -1,0 +1,16 @@
+// A color as 0xRRGGBB. Without bitwise operators, division picks its parts.
+const RED: int = 0xff_00_00;
+
+fn parts(color: int) -> (int, int, int) {
+    (color / 0x1_00_00, color / 0x1_00 % 0x1_00, color % 0x1_00)
+}
+
+fn binary(n: int) -> str {
+    if n < 2 { n.to_str() } else { binary(n / 2) + (n % 2).to_str() }
+}
+
+print(parts(RED));
+print(parts(0x33_66_99));
+print(binary(0b1010_0101));
+print(0o755);
+print(1_000_000 * 60);

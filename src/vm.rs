@@ -2909,6 +2909,20 @@ mod tests {
     }
 
     #[test]
+    fn ints_in_other_bases() {
+        assert_eq!(
+            output(
+                "const M: int = 0b11;
+                 print([1_000, 0xff, 0o17, M, -0x8000000000000000]);
+                 print(\"{0xff}\" + 0x1f.to_str());
+                 match 0x41 { M => print(1), 0x00..=0x7f => print(2), _ => print(3) }
+                 match -5 { -0x5 => print(4), _ => print(5) }"
+            ),
+            "[1000, 255, 15, 3, -9223372036854775808]\n25531\n2\n4\n"
+        );
+    }
+
+    #[test]
     fn floats() {
         let input = r#"print([7.0 / 2.0, 3.0, 0.1 + 0.2, 1.0 - 3.0, 2.0 * 1.5, -5.5 % 2.0]);
             print([100000000000000000000.0, 0.0000001]);

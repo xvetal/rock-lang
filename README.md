@@ -7,6 +7,7 @@ A toy programming language written in Rust, built for learning.
 Version 0.36.0: programs are statically typed and type-checked before they run, then executed on a bytecode virtual machine; all syntax and type errors are reported at once, together with warnings for unused variables, unneeded `mut`, unreachable `match` arms, `if let`, `while let` or `let else` patterns that match every value, a `Result` that nothing uses and a `use` that its file does not need.
 
 - Integer, float, boolean and string literals, `+ - * / %`, unary minus, parentheses
+- Ints in hexadecimal, octal and binary, such as `0xff`, `0o755` and `0b1010`, and `_` between the digits of any number, as in `1_000_000`
 - Floats of 64 bits such as `1.5`, which do not mix with ints in arithmetic; they are never NaN or infinite, since an operation that would give that stops the program, so floats can be sorted and be map keys
 - Strings with the escapes `\n`, `\t`, `\\`, `\"` and `\{`, interpolation such as `"{k}={v}, {m.len()} keys"`, which writes each value in braces as `print` does, concatenation with `+`, and comparison by character codes
 - Comparisons `== != < <= > >=` and logical `! && ||` with short-circuit; `<` orders numbers, strings, `false` before `true`, arrays, tuples and structs by their first elements or fields that differ, and enums by the order of their variants

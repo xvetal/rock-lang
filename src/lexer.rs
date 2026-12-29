@@ -323,20 +323,37 @@ fn lex(
             '\'' => Token::Char(char_literal(chars, pos, start)?),
             '0'..='9' => {
                 let mut text = String::from(c);
-                digits(chars, pos, &mut text);
-                // In `t.0.1` the numbers are the places of items in tuples.
+                // In `t.0.1` the numbers are the places of items in tuples,
+                // which have only digits.
                 let after_dot = tokens.last().is_some_and(|t| t.token == Token::Dot);
-                if !after_dot && fraction_follows(chars) {
+                let radix = match chars.peek() {
+                    _ if c != '0' || after_dot => 10,
+                    Some('x') => 16,
+                    Some('o') => 8,
+                    Some('b') => 2,
+                    _ => 10,
+                };
+                if after_dot {
+                    while let Some(d) = chars.next_if(char::is_ascii_digit) {
+                        pos.advance(d);
+                        text.push(d);
+                    }
+                } else if radix == 10 {
+                    digits(chars, pos, radix, &mut text)?;
+                } else {
+                    text = prefixed_digits(chars, pos, radix)?;
+                }
+                if !after_dot && radix == 10 && fraction_follows(chars) {
                     eat(chars, pos, '.');
                     text.push('.');
-                    digits(chars, pos, &mut text);
+                    digits(chars, pos, 10, &mut text)?;
                     let value: f64 = text.parse().expect("digits around a dot are a float");
                     if value.is_infinite() {
                         return Err(format!("{start}: float literal is too large"));
                     }
                     Token::Float(value)
                 } else {
-                    let value = text.parse();
+                    let value = u64::from_str_radix(&text, radix);
                     Token::Int(value.map_err(|_| format!("{start}: integer literal is too large"))?)
                 }
             }
@@ -395,10 +412,49 @@ fn lex(
     Ok(tokens)
 }
 
-fn digits(chars: &mut Peekable<Chars>, pos: &mut Pos, text: &mut String) {
-    while let Some(d) = chars.next_if(char::is_ascii_digit) {
+// Adds the next digits to `text`, without each `_` between two of them.
+fn digits(
+    chars: &mut Peekable<Chars>,
+    pos: &mut Pos,
+    radix: u32,
+    text: &mut String,
+) -> Result<(), String> {
+    while let Some(d) = chars.next_if(|&c| c.is_digit(radix) || c == '_') {
+        if d != '_' {
+            text.push(d);
+        } else if text.is_empty() || !chars.peek().is_some_and(|&c| is_digit_like(c, radix)) {
+            return Err(format!("{pos}: '_' in a number must be between digits"));
+        }
         pos.advance(d);
-        text.push(d);
+    }
+    Ok(())
+}
+
+// Whether `c` is a digit or, after `0x`, `0o` or `0b`, is read as a wrong one.
+fn is_digit_like(c: char, radix: u32) -> bool {
+    c.is_ascii_digit() || radix != 10 && c.is_ascii_alphabetic()
+}
+
+// The digits after `0`, where the letter of the radix is next.
+fn prefixed_digits(
+    chars: &mut Peekable<Chars>,
+    pos: &mut Pos,
+    radix: u32,
+) -> Result<String, String> {
+    let (letter, name) = match radix {
+        2 => ('b', "a binary"),
+        8 => ('o', "an octal"),
+        _ => ('x', "a hexadecimal"),
+    };
+    eat(chars, pos, letter);
+    let mut text = String::new();
+    digits(chars, pos, radix, &mut text)?;
+    match chars.peek() {
+        Some(&c) if is_digit_like(c, radix) => {
+            Err(format!("{pos}: invalid digit '{c}' in {name} number"))
+        }
+        _ if text.is_empty() => Err(format!("{pos}: expected digits after '0{letter}'")),
+        _ => Ok(text),
     }
 }
 
@@ -571,6 +627,73 @@ mod tests {
                 Token::Eof
             ])
         );
+    }
+
+    #[test]
+    fn numbers_with_underscores_and_other_bases() {
+        for (code, value) in [
+            ("1_000_000", 1_000_000),
+            ("0_7", 7),
+            ("0xff", 255),
+            ("0xFf_0a", 0xff0a),
+            ("0b1010_0101", 165),
+            ("0o755", 493),
+            ("0x0", 0),
+            ("0xffffffffffffffff", u64::MAX),
+        ] {
+            assert_eq!(tokens(code), Ok(vec![Token::Int(value), Token::Eof]));
+        }
+        assert_eq!(
+            tokens("1_0.2_5 0xe..0b1 0x1.f t.0.1"),
+            Ok(vec![
+                Token::Float(10.25),
+                Token::Int(14),
+                Token::DotDot,
+                Token::Int(1),
+                Token::Int(1),
+                Token::Dot,
+                ident("f"),
+                ident("t"),
+                Token::Dot,
+                Token::Int(0),
+                Token::Dot,
+                Token::Int(1),
+                Token::Eof
+            ])
+        );
+        // The place of an item in a tuple has only digits.
+        assert_eq!(
+            tokens("t.0x1 t.1_0"),
+            Ok(vec![
+                ident("t"),
+                Token::Dot,
+                Token::Int(0),
+                ident("x1"),
+                ident("t"),
+                Token::Dot,
+                Token::Int(1),
+                ident("_0"),
+                Token::Eof
+            ])
+        );
+        for (code, error) in [
+            ("1_", "1:2: '_' in a number must be between digits"),
+            ("1__0", "1:2: '_' in a number must be between digits"),
+            ("1_a", "1:2: '_' in a number must be between digits"),
+            ("1_.5", "1:2: '_' in a number must be between digits"),
+            ("1.5_", "1:4: '_' in a number must be between digits"),
+            ("0x_ff", "1:3: '_' in a number must be between digits"),
+            ("0xf_", "1:4: '_' in a number must be between digits"),
+            ("0x", "1:3: expected digits after '0x'"),
+            ("0b;", "1:3: expected digits after '0b'"),
+            ("0b102", "1:5: invalid digit '2' in a binary number"),
+            ("0b1_2", "1:5: invalid digit '2' in a binary number"),
+            ("0o8", "1:3: invalid digit '8' in an octal number"),
+            ("0xfg", "1:4: invalid digit 'g' in a hexadecimal number"),
+            ("0x1ffffffffffffffff", "1:1: integer literal is too large"),
+        ] {
+            assert_eq!(tokens(code), Err(error.to_string()), "{code}");
+        }
     }
 
     #[test]
