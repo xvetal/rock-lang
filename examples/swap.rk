@@ -1,0 +1,24 @@
+// The value on the right is found first, so no variable has to keep the old one.
+fn sort(a: &mut [int]) {
+    for i in 0..a.len() {
+        for j in 0..a.len() - 1 - i {
+            if a[j] > a[j + 1] {
+                (a[j], a[j + 1]) = (a[j + 1], a[j]);
+            }
+        }
+    }
+}
+
+fn fib(n: int) -> int {
+    let mut a = 0;
+    let mut b = 1;
+    for _ in 0..n {
+        (a, b) = (b, a + b);
+    }
+    a
+}
+
+let mut numbers = [5, 2, 9, 1];
+sort(&mut numbers);
+print(numbers);
+print(fib(50));

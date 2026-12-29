@@ -4,9 +4,9 @@ use std::{fmt, mem};
 
 use crate::ast::{
     Access, Arm, BUILTIN_TYPES, BinaryOp, Block, Bound, Condition, ConstDecl, EnumDecl, Expr,
-    ExprKind, Field, FnDecl, ImplDecl, LogicalOp, MAP, Param, Pattern, PatternKind, Program,
-    Signature, Stmt, StructDecl, TraitDecl, Type, UnaryOp, Variant, has_method, is_builtin_trait,
-    is_call, qualified_name, written,
+    ExprKind, Field, FnDecl, ImplDecl, LogicalOp, MAP, PART, Param, Pattern, PatternKind, Program,
+    Signature, Stmt, StructDecl, Target, TraitDecl, Type, UnaryOp, Variant, has_method,
+    is_builtin_trait, is_call, part_of, qualified_name, written,
 };
 use crate::lexer::{Located, Piece, Pos, Token};
 use crate::prelude::{OPTION, RESULT, long_name};
@@ -1585,74 +1585,20 @@ impl Parser {
     fn assign(&mut self, target: Expr, op: Option<BinaryOp>) -> Result<Expr, ParseError> {
         let op_pos = self.peek_pos();
         let token = self.advance();
-        let (var, deref, path) = match target.kind {
-            // `*f(a) = v`, and `*f(a).r = v` through a reference in a field
-            // of what the call returns.
-            ExprKind::Deref(call) if is_call(&call) || calls_in(&call) => {
-                return self.assign_through(*call, Vec::new(), op, op_pos);
+        let pos = target.pos;
+        let target = match target.kind {
+            ExprKind::Tuple(items) if op.is_none() => {
+                let mut target = parts(items, &token, op_pos)?;
+                let value = Box::new(self.expr()?);
+                locate_parts(&mut target, &value);
+                return Ok(ExprKind::AssignParts { target, value }.at(pos));
             }
-            ExprKind::Access { target, mut path } => {
-                let method = path
-                    .iter()
-                    .rposition(|(_, step)| matches!(step, Access::Method { .. }));
-                match method {
-                    Some(i) if i + 1 < path.len() => {
-                        let rest = path.split_off(i + 1);
-                        let call = with_path(*target, path);
-                        return self.assign_through(call, rest, op, op_pos);
-                    }
-                    None if matches!(target.kind, ExprKind::Call { .. }) => {
-                        return self.assign_through(*target, path, op, op_pos);
-                    }
-                    _ => (*target, false, path),
-                }
-            }
-            // `*w.r = v` writes through the reference in `w.r`.
-            ExprKind::Deref(target) => match *target {
-                Expr {
-                    kind: ExprKind::Access { target, path },
-                    ..
-                } => (*target, true, path),
-                target => (target, true, Vec::new()),
-            },
-            _ => (target, false, Vec::new()),
+            kind => kind.at(pos),
         };
-        let name = match var.kind {
-            // `Point::new = f;` would change a function.
-            ExprKind::Var(name) if !has_method(&path) && !name.contains("::") => name,
-            _ => return Err(ParseErrorKind::Unexpected(token).at(op_pos)),
-        };
+        let mut assignment = assignment(target, op, &token, op_pos)?;
         // Right to left, as `a = b = 1` assigns `b = 1` to `a`.
-        let value = self.expr()?;
-        Ok(Expr {
-            kind: ExprKind::Assign {
-                name,
-                deref,
-                path,
-                op: op.map(|op| (op, op_pos)),
-                value: Box::new(value),
-            },
-            pos: var.pos,
-        })
-    }
-
-    fn assign_through(
-        &mut self,
-        call: Expr,
-        path: Vec<(Pos, Access)>,
-        op: Option<BinaryOp>,
-        op_pos: Pos,
-    ) -> Result<Expr, ParseError> {
-        let value = self.expr()?;
-        Ok(Expr {
-            pos: call.pos,
-            kind: ExprKind::AssignThrough {
-                call: Box::new(call),
-                path,
-                op: op.map(|op| (op, op_pos)),
-                value: Box::new(value),
-            },
-        })
+        *assigned(&mut assignment) = self.expr()?;
+        Ok(assignment)
     }
 
     fn expr(&mut self) -> Result<Expr, ParseError> {
@@ -3004,6 +2950,105 @@ fn binding_kind(name: String) -> PatternKind {
     }
 }
 
+// The assignment to `target` with the operator `token`, still without its
+// value, for which `PART` stands.
+fn assignment(
+    target: Expr,
+    op: Option<BinaryOp>,
+    token: &Token,
+    op_pos: Pos,
+) -> Result<Expr, ParseError> {
+    let value = Box::new(ExprKind::Var(PART.to_string()).at(op_pos));
+    let op = op.map(|op| (op, op_pos));
+    let through = |call: Expr, path, op, value| {
+        let pos = call.pos;
+        let call = Box::new(call);
+        let kind = ExprKind::AssignThrough {
+            call,
+            path,
+            op,
+            value,
+        };
+        Ok(kind.at(pos))
+    };
+    let (var, deref, path) = match target.kind {
+        // `*f(a) = v`, and `*f(a).r = v` through a reference in a field of
+        // what the call returns.
+        ExprKind::Deref(call) if is_call(&call) || calls_in(&call) => {
+            return through(*call, Vec::new(), op, value);
+        }
+        ExprKind::Access { target, mut path } => {
+            let method = path
+                .iter()
+                .rposition(|(_, step)| matches!(step, Access::Method { .. }));
+            match method {
+                Some(i) if i + 1 < path.len() => {
+                    let rest = path.split_off(i + 1);
+                    return through(with_path(*target, path), rest, op, value);
+                }
+                None if matches!(target.kind, ExprKind::Call { .. }) => {
+                    return through(*target, path, op, value);
+                }
+                _ => (*target, false, path),
+            }
+        }
+        // `*w.r = v` writes through the reference in `w.r`.
+        ExprKind::Deref(target) => match *target {
+            Expr {
+                kind: ExprKind::Access { target, path },
+                ..
+            } => (*target, true, path),
+            target => (target, true, Vec::new()),
+        },
+        _ => (target, false, Vec::new()),
+    };
+    let name = match var.kind {
+        // `Point::new = f;` would change a function.
+        ExprKind::Var(name) if !has_method(&path) && !name.contains("::") => name,
+        _ => return Err(ParseErrorKind::Unexpected(token.clone()).at(op_pos)),
+    };
+    let kind = ExprKind::Assign {
+        name,
+        deref,
+        path,
+        op,
+        value,
+    };
+    Ok(kind.at(var.pos))
+}
+
+// The value of an assignment.
+fn assigned(assignment: &mut Expr) -> &mut Expr {
+    match &mut assignment.kind {
+        ExprKind::Assign { value, .. } | ExprKind::AssignThrough { value, .. } => value,
+        _ => unreachable!("only an assignment has a value"),
+    }
+}
+
+// The places in `(a, (b[i], _)) = v`, where `token` at `pos` is the `=`.
+fn parts(items: Vec<Expr>, token: &Token, pos: Pos) -> Result<Target, ParseError> {
+    let targets = items.into_iter().map(|item| match item.kind {
+        ExprKind::Tuple(items) => parts(items, token, pos),
+        ExprKind::Var(name) if name == "_" => Ok(Target::Skip),
+        _ => Ok(Target::Place(Box::new(assignment(item, None, token, pos)?))),
+    });
+    Ok(Target::Tuple(targets.collect::<Result<_, _>>()?))
+}
+
+// Puts each `PART` where its part of `value` is, so that an error is there.
+fn locate_parts(target: &mut Target, value: &Expr) {
+    match target {
+        Target::Skip => {}
+        Target::Place(assignment) => assigned(assignment).pos = value.pos,
+        Target::Tuple(items) => {
+            let count = items.len();
+            for (i, item) in items.iter_mut().enumerate() {
+                locate_parts(item, part_of(value, i, count));
+            }
+        }
+    }
+}
+
 // The expression that `conditions` are if they have no `let`.
 fn plain(mut conditions: Vec<Condition>) -> Result<Expr, Vec<Condition>> {
     match conditions.pop() {
@@ -3215,6 +3260,10 @@ mod tests {
                 strip_path(path);
                 strip(value);
             }
+            ExprKind::AssignParts { target, value } => {
+                strip_target(target);
+                strip(value);
+            }
             ExprKind::AssignThrough {
                 call,
                 path,
@@ -3228,6 +3277,14 @@ mod tests {
                 strip_path(path);
                 strip(value);
             }
+        }
+    }
+
+    fn strip_target(target: &mut Target) {
+        match target {
+            Target::Skip => {}
+            Target::Place(assignment) => strip(assignment),
+            Target::Tuple(items) => items.iter_mut().for_each(strip_target),
         }
     }
 
@@ -4361,6 +4418,36 @@ mod tests {
             ("match x { n if a && let m = n => 1 }", 21),
         ] {
             let error = format!("1:{column}: expected expression, found 'let'");
+            assert_eq!(errors(code)[0], error, "{code}");
+        }
+    }
+
+    #[test]
+    fn assignments_of_parts() {
+        let place = |place: &str| {
+            let assignment = parse(&format!("{place} = 0")).unwrap();
+            let mut assignment = Box::new(assignment);
+            *assigned(&mut assignment) = var(PART);
+            Target::Place(assignment)
+        };
+        let target = Target::Tuple(vec![
+            place("a"),
+            Target::Tuple(vec![place("b[i].x"), Target::Skip]),
+            place("*r"),
+        ]);
+        let value = Box::new(call("f", vec![]));
+        assert_eq!(
+            parse("(a, (b[i].x, _), *r) = f()"),
+            Ok(ExprKind::AssignParts { target, value }.at(NO_POS))
+        );
+        // `(a)` is only `a`.
+        assert_eq!(parse("(a) = 1"), parse("a = 1"));
+        for (code, error) in [
+            ("(a, 5) = (1, 2);", "1:8: unexpected '='"),
+            ("(a, (b, f())) = c;", "1:15: unexpected '='"),
+            ("(a, b.len()) = c;", "1:14: unexpected '='"),
+            ("(a, b) += c;", "1:8: unexpected '+='"),
+        ] {
             assert_eq!(errors(code)[0], error, "{code}");
         }
     }

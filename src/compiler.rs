@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::ast::{
-    Access, Arm, BinaryOp, Block, Condition, Expr, ExprKind, FnDecl, LogicalOp, Param, Pattern,
-    PatternKind, Program, Stmt, Type, qualified_name,
+    Access, Arm, BinaryOp, Block, Condition, Expr, ExprKind, FnDecl, LogicalOp, PART, Param,
+    Pattern, PatternKind, Program, Stmt, Target, Type, qualified_name,
 };
 use crate::checker::{Iteration, Method, Resolved};
 use crate::chunk::{Bytecode, Chunk, Function, Op, Step, indexes};
@@ -340,7 +340,10 @@ impl<'a> Compiler<'a> {
                 // not make one.
                 Stmt::Expr(
                     expr @ Expr {
-                        kind: ExprKind::Assign { .. } | ExprKind::AssignThrough { .. },
+                        kind:
+                            ExprKind::Assign { .. }
+                            | ExprKind::AssignParts { .. }
+                            | ExprKind::AssignThrough { .. },
                         ..
                     },
                 ) => self.assign(expr),
@@ -571,7 +574,9 @@ impl<'a> Compiler<'a> {
             }
             ExprKind::Access { target, path } => self.access(target, path, keep_ref),
             ExprKind::Match { scrutinee, arms } => self.match_expr(scrutinee, arms, pos),
-            ExprKind::Assign { .. } | ExprKind::AssignThrough { .. } => {
+            ExprKind::Assign { .. }
+            | ExprKind::AssignParts { .. }
+            | ExprKind::AssignThrough { .. } => {
                 self.assign(expr);
                 self.chunk.emit(Op::Unit, pos);
             }
@@ -1471,6 +1476,16 @@ impl<'a> Compiler<'a> {
         {
             return self.assign_through(call, path, op.as_ref(), value, expr.pos);
         }
+        if let ExprKind::AssignParts { target, value } = &expr.kind {
+            self.expr(value);
+            self.chunk.emit(Op::DefineLocal, value.pos);
+            let slot = self.locals.len();
+            self.locals.push(String::new());
+            self.assign_parts(target, slot, &[]);
+            self.chunk.emit(Op::DropLocals(1), expr.pos);
+            self.locals.pop();
+            return;
+        }
         let ExprKind::Assign {
             name,
             deref,
@@ -1502,6 +1517,27 @@ impl<'a> Compiler<'a> {
             Op::SetPlace { slot, path }
         };
         self.chunk.emit(op, expr.pos);
+    }
+
+    // Assigns the parts of the value in `slot`, where `path` leads to those
+    // of `target`.
+    fn assign_parts(&mut self, target: &Target, slot: usize, path: &[usize]) {
+        match target {
+            Target::Skip => {}
+            Target::Place(assignment) => {
+                self.load(slot, path, assignment.pos);
+                self.chunk.emit(Op::DefineLocal, assignment.pos);
+                self.locals.push(PART.to_string());
+                self.assign(assignment);
+                self.chunk.emit(Op::DropLocals(1), assignment.pos);
+                self.locals.pop();
+            }
+            Target::Tuple(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    self.assign_parts(item, slot, &[path, &[i]].concat());
+                }
+            }
+        }
     }
 
     // `*f(a) = v` and `f(a).x = v`, which keep the reference that the call
@@ -1850,6 +1886,28 @@ mod tests {
                 Op::Jump(11),
                 Op::DropLocals(1),
                 Op::Unit
+            ]
+        );
+    }
+
+    #[test]
+    fn parts_are_assigned_from_one_value() {
+        assert_eq!(
+            code("let mut a = 1; (a, _) = (2, 3);"),
+            [
+                Op::Int(1),
+                Op::DefineLocal,
+                Op::Int(2),
+                Op::Int(3),
+                Op::Tuple(2),
+                Op::DefineLocal,
+                Op::GetLocal(1),
+                Op::Field(0),
+                Op::DefineLocal,
+                Op::GetLocal(2),
+                Op::SetLocal(0),
+                Op::DropLocals(1),
+                Op::DropLocals(1),
             ]
         );
     }

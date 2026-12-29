@@ -155,6 +155,12 @@ pub enum ExprKind {
         op: Option<(BinaryOp, Pos)>,
         value: Box<Expr>,
     },
+    // `(a, b[i]) = v`, which finds the whole value first and then assigns its
+    // parts from left to right.
+    AssignParts {
+        target: Target,
+        value: Box<Expr>,
+    },
     // `*f(a) = v`, `*p.x() += v` or `f(a).x[i] = v`, which writes through
     // the reference that a call returns. The expression is at the call.
     AssignThrough {
@@ -259,6 +265,9 @@ impl Expr {
                     || path.iter().any(|(_, step)| step.mentions(name))
                     || value.mentions(name)
             }
+            ExprKind::AssignParts { target, value } => {
+                target.mentions(name) || value.mentions(name)
+            }
             ExprKind::AssignThrough {
                 call, path, value, ..
             } => {
@@ -328,6 +337,39 @@ pub enum PatternKind {
     Tuple(Vec<Pattern>),
     // `a | b`, which matches what any of the alternatives does.
     Or(Vec<Pattern>),
+}
+
+// Where a part of the value goes in `(a, _) = v`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Target {
+    // `_`, which leaves the part out.
+    Skip,
+    // The assignment of the variable `PART`, which stands for the part, to a
+    // place. The variable is where the part is in the program.
+    Place(Box<Expr>),
+    Tuple(Vec<Target>),
+}
+
+// No program can use this name.
+pub const PART: &str = "(part)";
+
+impl Target {
+    fn mentions(&self, name: &str) -> bool {
+        match self {
+            Target::Skip => false,
+            Target::Place(assignment) => assignment.mentions(name),
+            Target::Tuple(items) => items.iter().any(|item| item.mentions(name)),
+        }
+    }
+}
+
+// What gives the item `i` of `count` in `value`: an item of `(b, a)`, or all
+// of another expression.
+pub fn part_of(value: &Expr, i: usize, count: usize) -> &Expr {
+    match &value.kind {
+        ExprKind::Tuple(items) if items.len() == count => &items[i],
+        _ => value,
+    }
 }
 
 // A part of `a && let pattern = value && b` after `if` or `while`.

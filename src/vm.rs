@@ -3459,6 +3459,50 @@ Ok("y\n")
     }
 
     #[test]
+    fn assignments_of_parts() {
+        assert_eq!(
+            output(
+                "let mut a = 1; let mut b = 2;
+                 (a, b) = (b, a); print([a, b]);
+                 let mut xs = [1, 2, 3];
+                 (xs[0], xs[2]) = (xs[2], xs[0]); print(xs);
+                 let mut i = 0;
+                 (i, xs[i]) = (1, 50); print(xs);
+                 struct P { x: int, q: [int] }
+                 let mut p = P { x: 1, q: [1] };
+                 (p.x, (_, p.q[0])) = (7, (8, 9)); print(p);
+                 let mut o = Some(1); (o, xs) = (None, []); print((o, xs));
+                 fn swap(x: &mut int, y: &mut int) { (*x, *y) = (*y, *x); }
+                 swap(&mut a, &mut b); print([a, b]);
+                 fn first(v: &mut [int]) -> &mut int { &mut v[0] }
+                 (*first(&mut p.q), a) = (6, 10); print((p.q, a));
+                 let mut turn = || { (a, b) = (b, a); a };
+                 print([turn(), turn()]);
+                 let mut m = [\"k\": 1]; (m[\"k\"], m[\"z\"]) = (2, 3); print(m);
+                 (a, a) = (1, 2); print(a);
+                 print([1, { (a, b) = (4, 5); a }, b]);
+                 let mut n = [[1], [2]]; (n[0], n[1]) = (n[1], n[0]);
+                 n[0].push(3); print(n);
+                 let k = 1; let mut c = [0, 0];
+                 (c[(|| k)()], c[0]) = (7, 8); print(c);
+                 for i in 0..3 { (a, c[if i == 1 { break } else { i }]) = (i, 9); }
+                 let z = 5; print((a, c, z));
+                 fn g(o: Option<int>) -> Option<int> {
+                     let mut v = [0]; let mut w = 0; (w, v[o?]) = (3, 4); Some(w + v[0])
+                 }
+                 print([g(None), g(Some(0))]);"
+            ),
+            "[2, 1]\n[3, 2, 1]\n[3, 50, 1]\nP { x: 7, q: [9] }\n(None, [])\n[1, 2]\n([6], 10)\n\
+             [2, 10]\n[\"k\": 2, \"z\": 3]\n2\n[1, 4, 5]\n[[2, 3], [1]]\n[8, 7]\n(1, [9, 7], 5)\n[None, Some(7)]\n"
+        );
+        let result = run("let mut a = [1]; let mut b = 0; (b, a[5]) = (1, 2);");
+        assert_eq!(
+            result.0.unwrap_err().to_string(),
+            "1:37: index 5 out of bounds for length 1"
+        );
+    }
+
+    #[test]
     fn loop_with_values() {
         assert_eq!(
             output(

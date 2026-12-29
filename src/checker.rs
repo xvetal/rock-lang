@@ -3,8 +3,8 @@ use std::{fmt, mem};
 
 use crate::ast::{
     ARRAY, Access, Arm, BUILTIN_TYPES, BinaryOp, Block, Bound, Condition, ConstDecl, Expr,
-    ExprKind, FnDecl, ImplDecl, MAP, Param, Pattern, PatternKind, Program, Stmt, Type, UnaryOp,
-    is_builtin_trait, is_call, name_id, qualified_name, written,
+    ExprKind, FnDecl, ImplDecl, MAP, PART, Param, Pattern, PatternKind, Program, Stmt, Target,
+    Type, UnaryOp, is_builtin_trait, is_call, name_id, part_of, qualified_name, written,
 };
 use crate::coverage::{Case, Cases, Pat, Search, Witness};
 use crate::lexer::Pos;
@@ -2400,7 +2400,9 @@ impl<'a> Checker<'a> {
             | ExprKind::WhileLet { .. }
             | ExprKind::Loop(_)
             | ExprKind::For { .. } => "use loops",
-            ExprKind::Assign { .. } | ExprKind::AssignThrough { .. } => "change variables",
+            ExprKind::Assign { .. }
+            | ExprKind::AssignParts { .. }
+            | ExprKind::AssignThrough { .. } => "change variables",
             ExprKind::Try(_) | ExprKind::Return(_) | ExprKind::Break(_) | ExprKind::Continue => {
                 "leave its place"
             }
@@ -3440,6 +3442,11 @@ impl<'a> Checker<'a> {
             } => {
                 let ty = self.target(name, *deref, path, pos);
                 self.compound(op, ty, pos, value);
+                Type::Unit
+            }
+            ExprKind::AssignParts { target, value } => {
+                let found = self.expr(value);
+                self.assign_parts(target, found, value);
                 Type::Unit
             }
             // As for a variable, `=` checks the value first and `+=` the
@@ -5134,6 +5141,57 @@ impl<'a> Checker<'a> {
         slice.map(|(pos, _)| *pos)
     }
 
+    // Checks the places in `target` against the type `found` of `value`.
+    fn assign_parts(&mut self, target: &Target, found: Type, value: &Expr) {
+        match (target, found) {
+            (Target::Skip, _) => {}
+            (Target::Place(assignment), found) => {
+                self.locals.push(Local::new(PART, found, false, value.pos));
+                self.expr(assignment);
+                self.locals.pop();
+            }
+            (Target::Tuple(items), Type::Tuple(parts)) if items.len() == parts.len() => {
+                for (i, (item, part)) in items.iter().zip(parts).enumerate() {
+                    self.assign_parts(item, part, part_of(value, i, items.len()));
+                }
+            }
+            (Target::Tuple(items), found @ (Type::Error | Type::Never)) => {
+                for item in items {
+                    self.assign_parts(item, found.clone(), value);
+                }
+            }
+            (Target::Tuple(_), found) => {
+                let expected = self.target_type(target);
+                self.expect(&expected, &found, value_pos(value));
+            }
+        }
+    }
+
+    // The type of the values that fit `target`, with `_` for a part that is
+    // left out, has an error or goes to a place whose type is not known alone.
+    fn target_type(&mut self, target: &Target) -> Type {
+        match target {
+            Target::Skip => Type::Never,
+            Target::Tuple(items) => {
+                Type::Tuple(items.iter().map(|item| self.target_type(item)).collect())
+            }
+            Target::Place(assignment) => match &assignment.kind {
+                ExprKind::Assign {
+                    name, deref, path, ..
+                } if *deref || !path.is_empty() || self.ref_local(name).is_none() => {
+                    match self.target(name, *deref, path, assignment.pos) {
+                        Type::Error => Type::Never,
+                        ty => ty,
+                    }
+                }
+                _ => {
+                    self.assign_parts(target, Type::Error, assignment);
+                    Type::Never
+                }
+            },
+        }
+    }
+
     // `name = v`, `*name = v` or `name.x = v`. A variable that holds a
     // reference is given another one by `reassign`.
     fn target(&mut self, name: &str, deref: bool, path: &[(Pos, Access)], pos: Pos) -> Type {
@@ -6025,6 +6083,61 @@ const F: float = 1.5; const D: [str] = [];
         assert_eq!(
             warnings("while let Some(n) = Some(1) && let m = 2 && let k = 3 { k; }"),
             ["1:16: unused variable: n", "1:36: unused variable: m"]
+        );
+    }
+
+    #[test]
+    fn assignments_of_parts() {
+        let vars = "let mut a = 1; let mut b = [2]; let c = 3; let t = (1, \"x\"); a; b; c; t;\n";
+        for code in [
+            "(a, b) = (2, []); (_, (a, b[0])) = (true, (1, a)); (a, a) = (1, 2);",
+            "(a,) = (5,); (a, _) = t; match a { 1 => (a, _) = t, _ => {} }",
+            "fn f() -> int { let mut n = 0; (n, _) = return 1; n }",
+        ] {
+            assert_eq!(errors(&format!("{vars}{code}")), [""; 0], "{code}");
+        }
+        for (code, error) in [
+            ("(a, b[0]) = (1, \"x\");", "2:17: expected int, found str"),
+            ("(a, a) = t;", "2:10: expected int, found str"),
+            (
+                "(a, b) = (1, 2, 3);",
+                "2:10: expected (int, [int]), found (int, int, int)",
+            ),
+            ("(a, _) = 5;", "2:10: expected (int, _), found int"),
+            (
+                "(a, _) = (a, _) = (1, 2);",
+                "2:10: expected (int, _), found ()",
+            ),
+            (
+                "(a, (a, _)) = (1, 2);",
+                "2:19: expected (int, _), found int",
+            ),
+            (
+                "(a, c) = (1, 2);",
+                "2:5: cannot assign to immutable variable: c",
+            ),
+            ("(a, z) = (1, 2);", "2:5: undefined variable: z"),
+            (
+                "const K: int = 1; (a, K) = (1, 2);",
+                "2:23: cannot change constant K",
+            ),
+            (
+                "let r = &b; (b[0], _) = (1, 2); r.len();",
+                "2:14: cannot assign to b because it is borrowed",
+            ),
+            (
+                "let mut r = &a; (r, _) = (1, 2); *r;",
+                "2:27: expected &int, found int",
+            ),
+        ] {
+            assert_eq!(errors(&format!("{vars}{code}")), [error], "{code}");
+        }
+        assert_eq!(
+            errors(&format!("{vars}(a[0], a) = 7;")),
+            [
+                "2:2: cannot index a value of type int",
+                "2:13: expected (_, int), found int"
+            ]
         );
     }
 
