@@ -10,6 +10,7 @@
 
 ### Fixed
 - A closure whose parameter gets a reference without its type written, as in `let f = |x| *x + 1; f(&4)`, no longer crashes or takes the wrong arm of a `match`
+- `m["a"]` with an undefined variable `m` gives one error, without `expected int, found str` for the key
 
 ## [0.37.0] - 2026-12-29
 

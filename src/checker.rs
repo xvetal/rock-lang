@@ -4521,7 +4521,11 @@ impl<'a> Checker<'a> {
                     | Type::Range),
                     Access::Method { name: method, args },
                 ) => self.builtin_method(ty, method, args, receiver, *step_pos),
-                (ty @ (Type::Error | Type::Never), _) => ty,
+                (ty @ (Type::Error | Type::Never), _) => {
+                    // It may be a map, whose keys have any type.
+                    index_type = Type::Error;
+                    ty
+                }
                 (other, Access::Index(_)) if by_range => {
                     self.error(CheckErrorKind::NotSliceable(other), pos)
                 }
@@ -7453,6 +7457,17 @@ impl S {{ fn m(&self) -> Result<int, str> {{ f() }} }}
             error("let a: [int] = [1]; a[0] + true"),
             "1:28: expected int, found bool"
         );
+    }
+
+    #[test]
+    fn index_of_an_error() {
+        for (code, message) in [
+            (r#"m["a"];"#, "1:1: undefined variable: m"),
+            (r#"m["a"] = 1;"#, "1:1: undefined variable: m"),
+            (r#"let m = x; m["a"];"#, "1:9: undefined variable: x"),
+        ] {
+            assert_eq!(error(code), message, "{code}");
+        }
     }
 
     #[test]
