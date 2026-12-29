@@ -451,9 +451,12 @@ impl Parser {
         self.tokens = join_paths(tokens, start, &whole, &mut self.errors);
     }
 
-    // Parses the whole program. On a syntax error the parser skips to the next
-    // statement and goes on, so it returns all errors, not only the first.
-    pub fn parse(self) -> Result<Program, Vec<ParseError>> {
+    // Parses a program that is one file. On a syntax error the parser skips
+    // to the next statement and goes on, so it returns all errors, not only
+    // the first.
+    pub fn parse(mut self) -> Result<Program, Vec<ParseError>> {
+        let own = self.declared();
+        self.link(&Names::default(), &own, &[], &HashMap::new());
         self.parse_file().program
     }
 
@@ -2255,10 +2258,19 @@ impl Parser {
     // A pattern with `|` only inside the fields of a variant.
     fn alternative(&mut self) -> Result<Pattern, ParseError> {
         let pos = self.peek_pos();
-        if let Token::Int(_) | Token::Float(_) | Token::Minus | Token::DotDot | Token::DotDotEq =
-            self.peek()
+        // A type can have the name of a constant, as in `A { x }` and `A::B`,
+        // and a constant before `@` is an error, reported where names are
+        // bound.
+        let next = self.tokens.get(self.pos + 1).map(|next| &next.token);
+        let constant = self.constant_ahead()
+            && !matches!(next, Some(Token::LBrace | Token::ColonColon | Token::At));
+        if constant
+            || matches!(
+                self.peek(),
+                Token::Int(_) | Token::Float(_) | Token::Minus | Token::DotDot | Token::DotDotEq
+            )
         {
-            let kind = self.int_pattern()?;
+            let kind = self.value_pattern()?;
             return Ok(Pattern { kind, pos });
         }
         let kind = match self.advance() {
@@ -2290,10 +2302,6 @@ impl Parser {
             }
             Token::Ident(name) if let Some(variant) = long_name(&name) => {
                 self.variant_fields(variant.to_string())?
-            }
-            Token::Ident(name) if name.contains("::") && self.is_constant(&name) => {
-                self.errors.push(ParseErrorKind::IsConstant(name).at(pos));
-                PatternKind::Wildcard
             }
             Token::Ident(name) if !name.contains("::") => {
                 self.check_variable(&name, pos);
@@ -2430,25 +2438,29 @@ impl Parser {
         })
     }
 
-    // An int, or a range of them: `a..=b`, `a..b`, `a..`, `..=b` or `..b`.
-    fn int_pattern(&mut self) -> Result<PatternKind, ParseError> {
+    // An int or a constant, or a range of ints: `a..=b`, `a..b`, `a..`,
+    // `..=b` or `..b`, where a constant can be `a` or `b`.
+    fn value_pattern(&mut self) -> Result<PatternKind, ParseError> {
         let pos = self.peek_pos();
         let start = match self.peek() {
             Token::DotDot | Token::DotDotEq => None,
-            _ => Some(self.pattern_int()?),
+            _ => Some(self.pattern_value()?),
         };
         let inclusive = match self.peek() {
             Token::DotDot => false,
             Token::DotDotEq => true,
             _ => {
-                return Ok(PatternKind::Int(
-                    start.expect("a pattern without '..' has a start"),
-                ));
+                let value = start.expect("a pattern without '..' has a start");
+                return Ok(match value.kind {
+                    ExprKind::Int(n) => PatternKind::Int(n),
+                    _ => PatternKind::Const(value),
+                });
             }
         };
         self.advance();
         let end = match self.peek() {
-            Token::Int(_) | Token::Float(_) | Token::Minus => Some(self.pattern_int()?),
+            Token::Int(_) | Token::Float(_) | Token::Minus => Some(self.pattern_value()?),
+            _ if self.constant_ahead() => Some(self.pattern_value()?),
             _ if start.is_some() && !inclusive => None,
             _ => {
                 let end_pos = self.peek_pos();
@@ -2459,16 +2471,52 @@ impl Parser {
                 .at(end_pos));
             }
         };
-        let least = start.unwrap_or(i64::MIN);
-        let greatest = match end {
-            Some(end) if inclusive => Some(end),
-            Some(end) => end.checked_sub(1),
-            None => Some(i64::MAX),
+        let int = |end: &Option<Box<Expr>>, open| match end.as_ref().map(|end| &end.kind) {
+            Some(ExprKind::Int(n)) => Some(*n),
+            Some(_) => None,
+            None => Some(open),
+        };
+        let (Some(least), Some(greatest)) = (int(&start, i64::MIN), int(&end, i64::MAX)) else {
+            return Ok(PatternKind::ConstRange {
+                start,
+                end,
+                inclusive,
+            });
+        };
+        let greatest = if inclusive || end.is_none() {
+            Some(greatest)
+        } else {
+            greatest.checked_sub(1)
         };
         match greatest {
             Some(greatest) if least <= greatest => Ok(PatternKind::Range(least, greatest)),
             _ => Err(ParseErrorKind::EmptyRange.at(pos)),
         }
+    }
+
+    // Whether a constant comes next in a pattern. A name that a module does
+    // not give, as `geo::HIDDEN`, is already reported, so it counts as one.
+    fn constant_ahead(&self) -> bool {
+        let Token::Ident(name) = self.peek() else {
+            return false;
+        };
+        let known = |entry: &Name| match entry {
+            Name::Const(other, _) | Name::Fn(other, _) | Name::Type(other, _) => other == name,
+            _ => false,
+        };
+        self.is_constant(name) || name.contains("::") && !self.names.iter().any(known)
+    }
+
+    // An int or the name of a constant in a pattern.
+    fn pattern_value(&mut self) -> Result<Box<Expr>, ParseError> {
+        let pos = self.peek_pos();
+        let kind = if self.constant_ahead() {
+            let name = self.any_ident("constant name")?;
+            ExprKind::Var(self.value_name(name))
+        } else {
+            ExprKind::Int(self.pattern_int()?)
+        };
+        Ok(Box::new(kind.at(pos)))
     }
 
     // An int in a pattern, with an optional `-` before it.
@@ -3162,6 +3210,10 @@ mod tests {
                 subpattern: Some(subpattern),
                 ..
             } => strip_pattern(subpattern),
+            PatternKind::Const(value) => strip(value),
+            PatternKind::ConstRange { start, end, .. } => {
+                start.iter_mut().chain(end).for_each(|end| strip(end));
+            }
             _ => {}
         }
     }
@@ -5278,6 +5330,42 @@ mod tests {
             parse("match x { 0..10 | 100.. => 1 }"),
             Ok(match_expr(var("x"), vec![(or, int(1))]))
         );
+    }
+
+    #[test]
+    fn constants_in_patterns() {
+        let end = |end: Expr| Some(Box::new(end));
+        let range = |start, end, inclusive| PatternKind::ConstRange {
+            start,
+            end,
+            inclusive,
+        };
+        for (source, kind) in [
+            ("A", PatternKind::Const(Box::new(var("A")))),
+            ("A..", range(end(var("A")), None, false)),
+            ("..A", range(None, end(var("A")), false)),
+            ("-1..A", range(end(int(-1)), end(var("A")), false)),
+            ("A..=5", range(end(var("A")), end(int(5)), true)),
+            ("A..=A", range(end(var("A")), end(var("A")), true)),
+        ] {
+            let code = format!("match 1 {{ {source} => 1 }} const A: int = 1;");
+            let program = parse_program(&code).unwrap();
+            let expected = Stmt::Expr(match_expr(int(1), vec![(kind, int(1))]));
+            assert_eq!(program.stmts[0], expected, "{source}");
+        }
+        for (pattern, error) in [
+            ("A @ 1", "1:29: A is a constant"),
+            ("mut A", "1:33: A is a constant"),
+            ("-A", "1:30: expected integer after '-', found 'A'"),
+            ("A..=", "1:34: expected end of range, found '=>'"),
+            ("0..x", "1:32: expected '=>', found 'x'"),
+        ] {
+            let code = format!("const A: int = 1; match 1 {{ {pattern} => 1 }}");
+            assert_eq!(errors(&code)[0], error, "{pattern}");
+        }
+        // A type can have the name of a constant.
+        let code = "const A: int = 1; enum A { B } match A::B { A::B => 1 }";
+        assert!(parse_program(code).is_ok());
     }
 
     #[test]

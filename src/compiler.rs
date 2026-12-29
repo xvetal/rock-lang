@@ -266,6 +266,8 @@ fn ways<'p>(
         }
         PatternKind::Int(_)
         | PatternKind::Range(..)
+        | PatternKind::Const(_)
+        | PatternKind::ConstRange { .. }
         | PatternKind::Bool(_)
         | PatternKind::Str(_)
         | PatternKind::Char(_) => {
@@ -866,6 +868,26 @@ impl<'a> Compiler<'a> {
                         }
                         checks
                     }
+                    PatternKind::Const(value) => {
+                        vec![vec![self.pattern_value(value), Op::Binary(BinaryOp::Eq)]]
+                    }
+                    PatternKind::ConstRange {
+                        start,
+                        end,
+                        inclusive,
+                    } => {
+                        let last = if *inclusive {
+                            BinaryOp::Le
+                        } else {
+                            BinaryOp::Lt
+                        };
+                        let ends = [(start, BinaryOp::Ge), (end, last)];
+                        let checks = ends.into_iter().filter_map(|(end, op)| {
+                            let value = self.pattern_value(end.as_ref()?);
+                            Some(vec![value, Op::Binary(op)])
+                        });
+                        checks.collect()
+                    }
                     PatternKind::Bool(b) => vec![vec![Op::Bool(*b), Op::Binary(BinaryOp::Eq)]],
                     PatternKind::Str(s) => {
                         let s = Op::Str(Rc::from(s.as_str()));
@@ -900,6 +922,15 @@ impl<'a> Compiler<'a> {
         }
         self.locals.extend(names.into_iter().map(String::from));
         to_next
+    }
+
+    // An int or a constant in a pattern.
+    fn pattern_value(&self, value: &Expr) -> Op {
+        match &value.kind {
+            ExprKind::Int(n) => Op::Int(*n),
+            ExprKind::Var(name) => self.lookup(name).expect(RESOLVED),
+            _ => unreachable!("a pattern has only ints and constants"),
+        }
     }
 
     // Puts the part of the value in `slot` that `path` leads to on the stack.
@@ -2752,6 +2783,22 @@ mod tests {
                 Op::Jump(19),
                 Op::Int(3),
                 Op::DropLocals(1)
+            ]
+        );
+    }
+
+    #[test]
+    fn constants_in_patterns_are_read_from_their_places() {
+        let ops = code("const A: int = 1; match 1 { A => 1, A..5 => 2, _ => 3 }");
+        let compared: Vec<_> = (ops.windows(2))
+            .filter(|ops| matches!(ops[1], Op::Binary(_)))
+            .collect();
+        assert_eq!(
+            compared,
+            [
+                [Op::GetConstant(0), Op::Binary(BinaryOp::Eq)],
+                [Op::GetConstant(0), Op::Binary(BinaryOp::Ge)],
+                [Op::Int(5), Op::Binary(BinaryOp::Lt)],
             ]
         );
     }

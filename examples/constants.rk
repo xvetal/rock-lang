@@ -22,3 +22,18 @@ fn centered(text: str) -> str {
 print(line(1));
 print(centered("constants"));
 print(line(0));
+
+// In a pattern, a constant stands for its value.
+fn place(n: int) -> str {
+    match n {
+        0 => "start",
+        HALF => "middle",
+        1..WIDTH => "inside",
+        WIDTH => "end",
+        _ => "outside",
+    }
+}
+
+for n in [0, 5, 12, 24, 30] {
+    print("{n}: {place(n)}");
+}

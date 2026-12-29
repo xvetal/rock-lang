@@ -301,6 +301,15 @@ pub enum PatternKind {
     // `a..=b`, `a..b`, `a..`, `..=b` or `..b`, by the least and the greatest
     // of the ints that it matches.
     Range(i64, i64),
+    // The name of a constant, which matches its value.
+    Const(Box<Expr>),
+    // A range with a constant at one of its ends, or at both. Its ints are
+    // known only when the program runs.
+    ConstRange {
+        start: Option<Box<Expr>>,
+        end: Option<Box<Expr>>,
+        inclusive: bool,
+    },
     Bool(bool),
     Str(String),
     Char(char),

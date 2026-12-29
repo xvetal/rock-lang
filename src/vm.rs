@@ -3389,6 +3389,39 @@ Ok("y\n")
     }
 
     #[test]
+    fn constants_in_patterns() {
+        assert_eq!(
+            output(
+                "const WIDTH: int = 80; const HALF: int = WIDTH / 2;
+                 const MIN: int = -9223372036854775807 - 1;
+                 const QUIT: str = \"quit\"; const X: char = 'x'; const ON: bool = true;
+                 fn place(n: int) -> str {
+                     match n {
+                         MIN..0 => \"before\",
+                         w @ (HALF | WIDTH) => \"at {w}\",
+                         0..WIDTH => \"inside\",
+                         WIDTH..=90 => \"near\",
+                         WIDTH..0 => \"never\",
+                         _ => \"after\",
+                     }
+                 }
+                 for n in [-1, 0, 40, 79, 80, 90, 91] { print(place(n)); }
+                 struct P { x: int, s: str }
+                 let p = (P { x: 80, s: \"quit\" }, 'x', true);
+                 print(match p { (P { x: WIDTH, s: QUIT }, X, ON) => 1, _ => 0 });
+                 if let Some(QUIT) = Some(\"go\") { print(\"wrong\"); }
+                 let mut i = 0;
+                 while let 0..HALF = i { i += 15; }
+                 print(i);
+                 let f = |n: int| { let (WIDTH.., m) = (n, 1) else { return 0; }; m };
+                 print([f(79), f(80)]);
+                 { fn WIDTH() {} print(match 3 { WIDTH => WIDTH }); }"
+            ),
+            "before\ninside\nat 40\ninside\nat 80\nnear\nafter\n1\n45\n[0, 1]\n3\n"
+        );
+    }
+
+    #[test]
     fn loop_with_values() {
         assert_eq!(
             output(

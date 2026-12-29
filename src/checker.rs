@@ -157,6 +157,8 @@ pub enum CheckErrorKind {
         name: String,
     },
     NotAStruct(String),
+    // A constant of a type that has no literals in patterns.
+    ConstantPattern(Type),
     NotAVariant(String),
     NamedFields(String),
     UnnamedFields(String),
@@ -382,6 +384,12 @@ impl fmt::Display for CheckErrorKind {
                 write!(f, "no variant or function {variant} on {name}")
             }
             CheckErrorKind::NotAStruct(name) => write!(f, "{name} is not a struct"),
+            CheckErrorKind::ConstantPattern(Type::Float) => {
+                write!(f, "a float cannot be a pattern")
+            }
+            CheckErrorKind::ConstantPattern(ty) => {
+                write!(f, "a constant of type {ty} cannot be a pattern")
+            }
             CheckErrorKind::NotAVariant(name) => write!(f, "{name} is not a variant"),
             CheckErrorKind::NamedFields(name) => {
                 write!(f, "{name} has named fields: write {name} {{ ... }}")
@@ -1074,6 +1082,15 @@ pub fn check(program: &Program, env: &Env) -> Checked {
         errors,
         warnings,
         resolved,
+    }
+}
+
+// An int or the name of a constant in a pattern.
+fn end_text(value: &Expr) -> String {
+    match &value.kind {
+        ExprKind::Int(n) => n.to_string(),
+        ExprKind::Var(name) => name.clone(),
+        _ => unreachable!("a pattern has only ints and constants"),
     }
 }
 
@@ -3676,6 +3693,25 @@ impl<'a> Checker<'a> {
             PatternKind::Struct { name, fields, rest } => {
                 return self.struct_pattern(name, fields, *rest, ty, pos);
             }
+            PatternKind::Const(value) => {
+                let found = self.expr(value);
+                match found {
+                    Type::Int | Type::Bool | Type::Str | Type::Char => {}
+                    Type::Error => return Pat::NOTHING,
+                    _ => {
+                        self.error(CheckErrorKind::ConstantPattern(found), pos);
+                        return Pat::NOTHING;
+                    }
+                }
+                found
+            }
+            PatternKind::ConstRange { start, end, .. } => {
+                for value in start.iter().chain(end) {
+                    let found = self.expr(value);
+                    self.expect(&Type::Int, &found, value.pos);
+                }
+                Type::Int
+            }
             PatternKind::Int(_) | PatternKind::Range(..) => Type::Int,
             PatternKind::Bool(_) => Type::Bool,
             PatternKind::Str(_) => Type::Str,
@@ -3689,6 +3725,17 @@ impl<'a> Checker<'a> {
             PatternKind::Range(least, greatest) => Pat::Range(*least, *greatest),
             PatternKind::Str(s) => Pat::Literal(format!("{s:?}")),
             PatternKind::Char(c) => Pat::Literal(format!("{c:?}")),
+            PatternKind::Const(value) => Pat::Constant(end_text(value)),
+            PatternKind::ConstRange {
+                start,
+                end,
+                inclusive,
+            } => {
+                let text = |end: &Option<Box<Expr>>| end.as_deref().map_or(String::new(), end_text);
+                let (start, end) = (text(start), text(end));
+                let dots = if *inclusive { "..=" } else { ".." };
+                Pat::Constant(format!("{start}{dots}{end}"))
+            }
             _ => unreachable!("only literals have a type of their own"),
         }
     }
@@ -5830,6 +5877,65 @@ fn g() -> Option<bool> {{ let x: str = \"1\".to_int()?; Option::None }}"
                 "1:7: constant A needs its own value",
                 "1:25: constant B needs its own value"
             ]
+        );
+    }
+
+    #[test]
+    fn constants_in_patterns() {
+        let consts = "const W: int = 8; const S: str = \"s\"; const B: bool = true;
+const F: float = 1.5; const D: [str] = [];
+";
+        for code in [
+            "match 1 { W => 1, 0..W => 2, W.. => 3, 0..=W => 4, _ => 5 };",
+            "match (\"a\", true) { (S, B) => 1, (_, true) => 2, (_, false) => 3 };",
+            "match Some(1) { Some(W | 9) => 1, Some(_) => 2, None => 3 };",
+        ] {
+            let code = format!("{consts}{code}");
+            assert_eq!(errors(&code), [""; 0], "{code}");
+            assert_eq!(warnings(&code), [""; 0], "{code}");
+        }
+        for (code, error) in [
+            (
+                "match \"a\" { W => 1, _ => 2 };",
+                "3:13: expected str, found int",
+            ),
+            (
+                "match 1.5 { F => 1, _ => 2 };",
+                "3:13: a float cannot be a pattern",
+            ),
+            (
+                "match D { D => 1, _ => 2 };",
+                "3:11: a constant of type [str] cannot be a pattern",
+            ),
+            (
+                "match 1 { 0..S => 1, _ => 2 };",
+                "3:14: expected int, found str",
+            ),
+            (
+                "match \"a\" { ..W => 1, _ => 2 };",
+                "3:13: expected str, found int",
+            ),
+            // The values of constants do not count here.
+            (
+                "match 1 { ..W => 1, W.. => 2 };",
+                "3:1: match is not exhaustive: add a _ arm",
+            ),
+            (
+                "match true { B => 1, false => 2 };",
+                "3:1: match is not exhaustive: true is not covered",
+            ),
+            (
+                "let (W, _) = (1, 2);",
+                "3:5: pattern does not match every value: (_, _) is not covered",
+            ),
+        ] {
+            assert_eq!(errors(&format!("{consts}{code}")), [error], "{code}");
+        }
+        let code = "match 1 { W => 1, 8 => 2, W => 3, 0..W => 4, 0..W | W => 5, _ => 6, W => 7 };";
+        let unreachable = |column| format!("3:{column}: unreachable pattern");
+        assert_eq!(
+            warnings(&format!("{consts}{code}")),
+            [27, 46, 69].map(unreachable)
         );
     }
 

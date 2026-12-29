@@ -1342,8 +1342,12 @@ const HALF: int = 40;
 pub fn half() -> int { HALF }",
         )];
         let code = "use geo; use geo::{WIDTH, WIDTH as W}; const HALF: int = 1;
-            print([geo::WIDTH, WIDTH, W, geo::half(), HALF]);";
-        assert_eq!(run(code, &geo).unwrap(), "[80, 80, 80, 40, 1]\n");
+            print([geo::WIDTH, WIDTH, W, geo::half(), HALF]);
+            print(match 79 { geo::WIDTH => 1, W.. => 2, 0..geo::WIDTH => 3, _ => 4 });";
+        assert_eq!(run(code, &geo).unwrap(), "[80, 80, 80, 40, 1]\n3\n");
+        // A name used only in a pattern is used.
+        let code = "use geo::WIDTH; if let WIDTH = 80 { print(1); }";
+        assert_eq!(run(code, &geo).unwrap(), "1\n");
         for (code, error) in [
             ("use geo; geo::HALF;", "1:15: HALF is private in module geo"),
             (
@@ -1351,8 +1355,12 @@ pub fn half() -> int { HALF }",
                 "1:10: cannot change constant WIDTH",
             ),
             (
-                "use geo; match 5 { geo::WIDTH => 1, _ => 2 };",
-                "1:20: geo::WIDTH is a constant",
+                "use geo; match 5 { geo::HALF => 1, _ => 2 };",
+                "1:25: HALF is private in module geo",
+            ),
+            (
+                "use geo; match 5 { 0..geo::HALF => 1, _ => 2 };",
+                "1:28: HALF is private in module geo",
             ),
             (
                 "use geo::WIDTH; let WIDTH = 1;",
@@ -1376,12 +1384,11 @@ pub fn half() -> int { HALF }",
         for code in [
             "let A = 1;",
             "let mut A = 1;",
-            "let (A, _) = (1, 2);",
             "fn f(A: int) {}",
             "|A: int| 1;",
             "for A in 0..3 {}",
-            "match 1 { A => 1 };",
-            "if let Some(A) = Some(1) {}",
+            "match 1 { A @ 1 => 1, _ => 2 };",
+            "if let Some(mut A) = Some(1) {}",
             "struct P { A: int } let P { A } = P { A: 1 };",
         ] {
             let found = errors(&format!("{code} const A: int = 5;"));
@@ -1398,7 +1405,14 @@ pub fn half() -> int { HALF }",
             ("fn f() -> int { A }", &[], Ok("()")),
             ("const B: int = 1 / 0;", &[], Err("1:18: division by zero")),
             ("B", &[], Err("1:1: undefined variable: B")),
+            (
+                "fn g() -> bool { match 2 { A => true, _ => false } }",
+                &[],
+                Ok("()"),
+            ),
             ("const A: int = 3;", &[], Ok("()")),
+            ("g()", &[], Ok("true")),
+            ("match 2 { A => true, _ => false }", &[], Ok("false")),
             ("const B: int = A + 1;", &[], Ok("()")),
             ("[f(), A, B]", &[], Ok("[2, 3, 4]")),
             ("let A = 1;", &[], Err("1:5: A is a constant")),

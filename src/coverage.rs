@@ -16,6 +16,9 @@ pub enum Pat {
     Range(i64, i64),
     // A str, by its text.
     Literal(String),
+    // A constant or a range up to one, by its text. Its value is not known,
+    // so it is sure to match only what the same text does.
+    Constant(String),
     // The alternatives of `|` with their positions. With none, it matches
     // nothing.
     Or(Vec<(Pat, Pos)>),
@@ -157,7 +160,7 @@ impl<F: Fn(&Type) -> Option<Cases>> Search<F> {
                 rebuild(found, &case.name, &case.names, fields.len())
             }
             Pat::Range(least, greatest) => self.range(&rows, *least, *greatest, tail, types),
-            Pat::Literal(text) => {
+            Pat::Literal(text) | Pat::Constant(text) => {
                 let rows = specialize(&rows, head, 0);
                 rebuild(self.witnesses(&rows, tail, rest, false), text, &[], 0)
             }
@@ -330,6 +333,7 @@ fn specialize(rows: &[Vec<Pat>], head: &Pat, arity: usize) -> Vec<Vec<Pat>> {
             (Pat::Case(a, fields), Pat::Case(b, _)) if a == b => fields.clone(),
             (Pat::Range(a, b), Pat::Range(c, d)) if a <= c && d <= b => Vec::new(),
             (Pat::Literal(a), Pat::Literal(b)) if a == b => Vec::new(),
+            (Pat::Constant(a), Pat::Constant(b)) if a == b => Vec::new(),
             _ => return None,
         };
         Some([&fields, &row[1..]].concat())
