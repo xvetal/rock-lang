@@ -63,6 +63,13 @@ pub enum CheckErrorKind {
     CannotOrder(Type),
     // A type with parts that are not known, such as `[_]` for `[]`.
     CannotInfer(Type),
+    // The variable `name` is used at `used`, before the code that would give
+    // it the rest of its type.
+    UsedTooEarly {
+        ty: Type,
+        name: String,
+        used: Pos,
+    },
     NotIndexable(Type),
     NotSliceable(Type),
     AssignToSlice,
@@ -306,6 +313,13 @@ impl fmt::Display for CheckErrorKind {
             CheckErrorKind::CannotCompare(ty) => write!(f, "cannot compare values of type {ty}"),
             CheckErrorKind::CannotOrder(ty) => write!(f, "cannot order values of type {ty}"),
             CheckErrorKind::CannotInfer(ty) => write!(f, "type annotations needed for {ty}"),
+            CheckErrorKind::UsedTooEarly { ty, name, used } => {
+                let Pos { line, col, .. } = used;
+                write!(
+                    f,
+                    "type annotations needed for {ty}: {name} is used at {line}:{col} before its type is known"
+                )
+            }
             CheckErrorKind::NotIndexable(ty) => write!(f, "cannot index a value of type {ty}"),
             CheckErrorKind::NotSliceable(ty) => write!(f, "cannot slice a value of type {ty}"),
             CheckErrorKind::DuplicateConstant(name) => write!(f, "duplicate constant: {name}"),
@@ -788,6 +802,11 @@ struct Local {
     // A closure from `let f = |x| ...` with parameters of unknown types,
     // checked where `f` is first used, which gives them, as `f(1)` does.
     pending: Option<Expr>,
+    // Where the value of `let a = [];` is, while a part of the type of `a`
+    // is unknown. Code that names it, as `a.push(1)` does, fills it in, and
+    // until then no code can take a value of the unknown type out of `a`,
+    // as it would be checked without its type.
+    waits: Option<Pos>,
     // Where the locals of the block that declares the variable with `let`
     // start, so that a reference in a variable of the same block can lead
     // to it.
@@ -806,6 +825,7 @@ impl Local {
             loans: Vec::new(),
             pinned: false,
             pending: None,
+            waits: None,
             block: None,
         }
     }
@@ -1882,6 +1902,13 @@ impl<'a> Receiver<'a> {
             _ => None,
         }
     }
+
+    fn pos(self) -> Option<Pos> {
+        match self {
+            Receiver::Place(_, pos, _) | Receiver::Behind(_, pos, _, _) => Some(pos),
+            _ => None,
+        }
+    }
 }
 
 // `w.r`, the variable and the field that `path` starts with.
@@ -2055,6 +2082,35 @@ fn has_unknown(ty: &Type) -> bool {
         Type::Ref { target, .. } => unknown(target),
         _ => false,
     }
+}
+
+// Whether a variable can wait for the unknown parts of `ty`. The parts of a
+// function are used to check its body, which is already done.
+fn can_wait(ty: &Type) -> bool {
+    match ty {
+        Type::Fn { .. } => !has_unknown(ty),
+        Type::Ref { .. } => false,
+        _ => type_parts(ty).into_iter().all(can_wait),
+    }
+}
+
+// The first part of `ty` that its place does not allow: a key of a map
+// without an order, or a type argument that breaks a bound.
+fn misplaced(ty: &Type, types: &[TypeInfo]) -> Option<CheckErrorKind> {
+    let here = match ty {
+        Type::Map(key, _) if !satisfies(key, &Bound::Ord, types, &mut Vec::new()) => {
+            Some(CheckErrorKind::CannotOrder((**key).clone()))
+        }
+        Type::Named(name, args) => (types.iter().find(|info| &info.name == name))
+            .and_then(|info| unsatisfied(info, args, types).into_iter().next())
+            .map(|(param, bound, ty)| CheckErrorKind::Unsatisfied {
+                param: param.to_string(),
+                bound,
+                ty,
+            }),
+        _ => None,
+    };
+    here.or_else(|| (type_parts(ty).into_iter()).find_map(|part| misplaced(part, types)))
 }
 
 // Whether the values of `ty` can be compared with `==` for `Bound::Eq`, and
@@ -2537,6 +2593,10 @@ impl<'a> Checker<'a> {
                 local.ty = copy.ty.clone();
                 local.pending = None;
             }
+            if local.waits.is_some() {
+                local.ty = copy.ty.clone();
+                local.waits = copy.waits;
+            }
             // A copy can only change if the variable is `mut`, so it needs
             // to be.
             local.assigned |= copy.assigned;
@@ -2624,8 +2684,17 @@ impl<'a> Checker<'a> {
                     }
                     self.hint = ty.as_ref().map(|ty| resolve(ty, self.types));
                     let found = self.value(value);
-                    let ty = self.let_type(ty.as_ref(), found, value);
+                    let waits = ty.is_none()
+                        && has_unknown(&found)
+                        && can_wait(&found)
+                        && borrows(&found, self.types).is_none();
+                    let ty = if waits {
+                        found
+                    } else {
+                        self.let_type(ty.as_ref(), found, value)
+                    };
                     let mut local = Local::new(name, ty, *mutable, *pos);
+                    local.waits = waits.then(|| value_pos(value));
                     local.block = Some(outer);
                     if borrows(&local.ty, self.types).is_some()
                         && let Some(loans) = self.loans_of(value)
@@ -3122,10 +3191,132 @@ impl<'a> Checker<'a> {
     }
 
     // A closure that nothing used is checked as it is, so a parameter
-    // without its type is an error.
+    // without its type is an error. So is a variable whose type no code gave
+    // in full.
     fn settle_all(&mut self, outer: usize) {
         for i in outer..self.locals.len() {
             self.settle(i, &[], None);
+        }
+        for i in outer..self.locals.len() {
+            if let Some(pos) = self.locals[i].waits.take() {
+                let ty = std::mem::replace(&mut self.locals[i].ty, Type::Error);
+                self.error(CheckErrorKind::CannotInfer(ty), pos);
+            }
+        }
+    }
+
+    // The local `name` if a part of its type is unknown.
+    fn waiting(&self, name: &str) -> Option<usize> {
+        let i = self.locals.iter().rposition(|local| local.name == name)?;
+        self.locals[i].waits.is_some().then_some(i)
+    }
+
+    // Gives the local `i` the parts of its type that are unknown, from the
+    // type `found` of a value at `pos` that goes to the place `path` in it.
+    fn fill(&mut self, i: usize, path: &[(Pos, Access)], found: &Type, pos: Pos) {
+        let ty = self.locals[i].ty.clone();
+        let filled = match self.filled(&ty, path, found) {
+            Ok(filled) => filled,
+            Err(expected) => {
+                self.expect(&expected, found, pos);
+                self.give_up(i);
+                return;
+            }
+        };
+        let filled = match misplaced(&filled, self.types) {
+            Some(kind) => self.error(kind, pos),
+            None => filled,
+        };
+        let local = &mut self.locals[i];
+        if !has_unknown(&filled) {
+            local.waits = None;
+        }
+        local.ty = filled;
+    }
+
+    // An error about the local `i` is reported, so its type is not needed.
+    fn give_up(&mut self, i: usize) {
+        self.locals[i].waits = None;
+        self.locals[i].ty = Type::Error;
+    }
+
+    // `ty` with the unknown parts of the place `path` in it from `found`, or
+    // the type of the place, if `found` does not fit it.
+    fn filled(&self, ty: &Type, path: &[(Pos, Access)], found: &Type) -> Result<Type, Type> {
+        let Some(((_, step), rest)) = path.split_first() else {
+            return unify(ty, found).ok_or_else(|| ty.clone());
+        };
+        Ok(match (ty, step) {
+            (Type::Array(element), Access::Index(_)) => {
+                Type::Array(Box::new(self.filled(element, rest, found)?))
+            }
+            (Type::Map(key, value), Access::Index(_)) => {
+                Type::Map(key.clone(), Box::new(self.filled(value, rest, found)?))
+            }
+            (Type::Tuple(parts), Access::Field(field)) => {
+                let mut parts = parts.clone();
+                if let Some(part) = field.parse().ok().and_then(|i: usize| parts.get_mut(i)) {
+                    *part = self.filled(part, rest, found)?;
+                }
+                Type::Tuple(parts)
+            }
+            (Type::Named(name, args), Access::Field(field)) => {
+                let info = self.types.iter().find(|info| &info.name == name);
+                let Some((info, TypeKind::Struct(fields))) = info.map(|info| (info, &info.kind))
+                else {
+                    return Ok(ty.clone());
+                };
+                let Some((_, declared)) = fields.iter().find(|(n, _)| n == field) else {
+                    return Ok(ty.clone());
+                };
+                let part = self.filled(&info.part(declared, args), rest, found)?;
+                let mut bindings = Vec::new();
+                bind(&info.generic(), ty, &mut bindings);
+                bind(declared, &part, &mut bindings);
+                let whole = substitute(declared, &bindings);
+                unify(&whole, &part).ok_or(whole)?;
+                substitute(&info.generic(), &bindings)
+            }
+            // The step is an error, already reported.
+            _ => ty.clone(),
+        })
+    }
+
+    // The local `i` is used at `pos` in a way that needs the unknown part
+    // of `ty`, the type of a place in it.
+    fn too_early(&mut self, i: usize, ty: Type, pos: Pos) -> Type {
+        let local = &mut self.locals[i];
+        let Some(value) = local.waits.take() else {
+            // Another part of the expression filled it in or reported it.
+            return match local.ty {
+                Type::Error => Type::Error,
+                _ => self.error(CheckErrorKind::CannotInfer(ty), pos),
+            };
+        };
+        let kind = CheckErrorKind::UsedTooEarly {
+            ty: std::mem::replace(&mut local.ty, Type::Error),
+            name: local.name.clone(),
+            used: pos,
+        };
+        self.error(kind, value)
+    }
+
+    // The type `ty` of a place in the local `i`, which waited for a part of
+    // its type before the place was checked.
+    fn known(&mut self, i: Option<usize>, ty: Type, pos: Pos) -> Type {
+        match i {
+            Some(i) if ty == Type::Never || has_unknown(&ty) => self.too_early(i, ty, pos),
+            _ => ty,
+        }
+    }
+
+    // `value` goes where `expected` is, which gives its type to a variable
+    // that waits for it. Other values are checked on their own.
+    fn hint_waiting(&mut self, value: &Expr, expected: &Type) {
+        if let ExprKind::Var(name) = &value.kind
+            && self.waiting(name).is_some()
+        {
+            self.hint = Some(expected.clone());
         }
     }
 
@@ -3173,7 +3364,20 @@ impl<'a> Checker<'a> {
             ExprKind::Bool(_) => Type::Bool,
             ExprKind::Str(_) => Type::Str,
             ExprKind::Char(_) => Type::Char,
-            ExprKind::Var(name) => self.variable(name, &[], pos, hint),
+            ExprKind::Var(name) => {
+                let waiting = self.waiting(name);
+                if let (Some(i), Some(hint)) = (waiting, &hint) {
+                    if unify(&self.locals[i].ty, hint).is_none() {
+                        // The place that expects `hint` reports it.
+                        let ty = self.variable(name, &[], pos, None);
+                        self.give_up(i);
+                        return ty;
+                    }
+                    self.fill(i, &[], hint, pos);
+                }
+                let ty = self.variable(name, &[], pos, hint);
+                self.known(waiting, ty, pos)
+            }
             ExprKind::Call { callee, args } => {
                 let ExprKind::Var(name) = &callee.kind else {
                     let ty = self.expr(callee);
@@ -3231,7 +3435,8 @@ impl<'a> Checker<'a> {
                 let ty = match args_found {
                     Some(found) => self.call_found(name, ty, args, &found, pos),
                     None => {
-                        let bindings = declared.then(Vec::new);
+                        let mut bindings = Vec::new();
+                        let bindings = declared.then_some(&mut bindings);
                         let mut found = Vec::new();
                         bounds(&ty, &mut found);
                         self.call(name, ty, args, pos, bindings, &found)
@@ -3329,21 +3534,45 @@ impl<'a> Checker<'a> {
             ExprKind::Struct { name, fields, base } => {
                 self.struct_literal(name, fields, base.as_deref(), pos)
             }
-            ExprKind::Ref { target, mutable } => self.borrow(target, *mutable, pos),
+            ExprKind::Ref { target, mutable } => {
+                let waiting = place_of(target).and_then(|(name, _)| self.waiting(name));
+                if let (Some(i), Some(Type::Ref { target: hint, .. })) = (waiting, &hint)
+                    && matches!(target.kind, ExprKind::Var(_))
+                    && unify(&self.locals[i].ty, hint).is_some()
+                {
+                    self.fill(i, &[], hint, target.pos);
+                }
+                match self.borrow(target, *mutable, pos) {
+                    Type::Ref { target: ty, .. } if waiting.is_some() => {
+                        match self.known(waiting, *ty, target.pos) {
+                            Type::Error => Type::Error,
+                            ty => Type::Ref {
+                                target: Box::new(ty),
+                                mutable: *mutable,
+                            },
+                        }
+                    }
+                    ty => ty,
+                }
+            }
             ExprKind::Deref(operand) => match self.expr_or_ref(operand) {
                 Type::Ref { target, .. } => *target,
                 ty @ (Type::Error | Type::Never) => ty,
                 ty => self.error(CheckErrorKind::NotARef(ty), value_pos(operand)),
             },
             ExprKind::Access { target, path } => {
-                let ty = match &target.kind {
-                    ExprKind::Var(name) => self.variable(name, path, target.pos, None),
-                    _ => self.expr_or_ref(target),
+                let (ty, waiting) = match &target.kind {
+                    ExprKind::Var(name) => {
+                        let waiting = self.waiting(name);
+                        (self.variable(name, path, target.pos, None), waiting)
+                    }
+                    _ => (self.expr_or_ref(target), None),
                 };
                 // A reference that a call returns can be the receiver of a
                 // method that changes it.
                 let ty = if is_call(target) { ty } else { auto_deref(ty) };
-                self.access(ty, value_pos(target), path, Some(target))
+                let ty = self.access(ty, value_pos(target), path, Some(target), waiting);
+                self.known(waiting, ty, target.pos)
             }
             ExprKind::Block(block) => self.block_for(block, hint),
             ExprKind::If {
@@ -3471,9 +3700,22 @@ impl<'a> Checker<'a> {
                 op: None,
                 value,
             } => {
+                if path.is_empty()
+                    && let Some(local) = self.locals.iter().rfind(|local| &local.name == name)
+                {
+                    let ty = local.ty.clone();
+                    self.hint_waiting(value, &ty);
+                }
                 let found = self.value(value);
+                let waiting = self.waiting(name);
                 let ty = self.target(name, *deref, path, pos);
-                self.expect(&ty, &found, value_pos(value));
+                match waiting {
+                    Some(i) if ty == Type::Never || has_unknown(&ty) => {
+                        let found = self.as_value(found, value);
+                        self.fill(i, path, &found, value_pos(value));
+                    }
+                    _ => self.expect(&ty, &found, value_pos(value)),
+                }
                 Type::Unit
             }
             ExprKind::Assign {
@@ -3483,7 +3725,9 @@ impl<'a> Checker<'a> {
                 op: Some((op, _)),
                 value,
             } => {
+                let waiting = self.waiting(name);
                 let ty = self.target(name, *deref, path, pos);
+                let ty = self.known(waiting, ty, pos);
                 self.compound(op, ty, pos, value);
                 Type::Unit
             }
@@ -3527,7 +3771,7 @@ impl<'a> Checker<'a> {
                 let outer = self.held.len();
                 let loans = self.loans_of(call).unwrap_or_default();
                 self.held.extend(loans);
-                let ty = self.access(ty, value_pos(call), path, None);
+                let ty = self.access(ty, value_pos(call), path, None, None);
                 if let Some(bracket) = self.slice_in(path) {
                     self.error(CheckErrorKind::AssignToSlice, bracket);
                 }
@@ -4037,6 +4281,9 @@ impl<'a> Checker<'a> {
                 let Some((_, Type::Ref { mutable, .. })) =
                     declared.iter().find(|(n, _)| n == field)
                 else {
+                    if let Some((_, ty)) = declared.iter().find(|(n, _)| n == field) {
+                        self.hint_waiting(value, &substitute(ty, &[]));
+                    }
                     return self.expr(value);
                 };
                 self.resolved.ref_fields.insert(*field_pos, *mutable);
@@ -4158,7 +4405,7 @@ impl<'a> Checker<'a> {
         callee: Type,
         args: &[Expr],
         pos: Pos,
-        bindings: Option<Vec<(String, Type)>>,
+        bindings: Option<&mut Vec<(String, Type)>>,
         bounds: &[(String, Bound)],
     ) -> Type {
         let outer = self.reserved.len();
@@ -4173,7 +4420,7 @@ impl<'a> Checker<'a> {
         callee: Type,
         args: &[Expr],
         pos: Pos,
-        bindings: Option<Vec<(String, Type)>>,
+        bindings: Option<&mut Vec<(String, Type)>>,
         bounds: &[(String, Bound)],
     ) -> Type {
         let Type::Fn { params, ret, .. } = callee else {
@@ -4203,14 +4450,14 @@ impl<'a> Checker<'a> {
                 self.reserve(arg);
             }
             return match bindings {
-                Some(bindings) => substitute(&ret, &bindings),
+                Some(bindings) => substitute(&ret, bindings),
                 None => *ret,
             };
         }
         // Each argument is checked with the type arguments that the ones
         // before it gave, so that `map(a, |x| x * 2)` knows the type of `x`.
         let mut found = Vec::new();
-        let Some(mut bindings) = bindings else {
+        let Some(bindings) = bindings else {
             for (arg, param) in args.iter().zip(&params) {
                 let ty = self.expr_for(arg, param);
                 self.expect(param, &ty, value_pos(arg));
@@ -4219,21 +4466,21 @@ impl<'a> Checker<'a> {
             return *ret;
         };
         for (arg, param) in args.iter().zip(&params) {
-            let mut ty = self.expr_for(arg, &substitute(param, &bindings));
+            let mut ty = self.expr_for(arg, &substitute(param, bindings));
             // A type parameter stands for the type of a value, so a reference
             // passed for it could outlive what it borrows.
             if matches!(param, Type::Param { .. }) && borrows(&ty, self.types).is_some() {
                 ty = self.error(CheckErrorKind::RefForTypeParam, value_pos(arg));
             }
-            bind(param, &ty, &mut bindings);
+            bind(param, &ty, bindings);
             found.push(ty);
             self.reserve(arg);
         }
         for ((arg, param), found) in args.iter().zip(&params).zip(&found) {
-            self.expect(&substitute(param, &bindings), found, value_pos(arg));
+            self.expect(&substitute(param, bindings), found, value_pos(arg));
         }
-        self.check_bounds(bounds, &bindings, pos);
-        substitute(&ret, &bindings)
+        self.check_bounds(bounds, bindings, pos);
+        substitute(&ret, bindings)
     }
 
     // A call of a function in a variable with arguments of the types
@@ -4430,13 +4677,15 @@ impl<'a> Checker<'a> {
     // that starts the path, if it is the receiver of a method: a variable,
     // which `push` and `&mut self` methods can change, or a call. A variant
     // without fields, as in `E::A.get()`, is not a variable, though its name
-    // reads as one.
+    // reads as one. `waiting` is the local that the path starts at, if it
+    // waits for a part of its type, which a key of a map can give.
     fn access(
         &mut self,
         mut ty: Type,
         mut pos: Pos,
         path: &[(Pos, Access)],
         target: Option<&Expr>,
+        waiting: Option<usize>,
     ) -> Type {
         let receiver = target.and_then(|target| match &target.kind {
             ExprKind::Var(name) if self.local(name).is_some() => Some((name.as_str(), target.pos)),
@@ -4486,6 +4735,13 @@ impl<'a> Checker<'a> {
             // A map takes a range as a key, not as a slice.
             let by_range = matches!(index, Some((Type::Range, _))) && !matches!(ty, Type::Map(..));
             let mut index_type = Type::Int;
+            if let Some(local) = waiting
+                && place
+                && (by_range || matches!(step, Access::Slice { .. }))
+                && has_unknown(&ty)
+            {
+                ty = self.too_early(local, ty, pos);
+            }
             ty = match (ty, step) {
                 (ty @ (Type::Str | Type::Array(_)), Access::Index(_)) if by_range => {
                     self.resolved.slices.insert(*step_pos);
@@ -4540,9 +4796,15 @@ impl<'a> Checker<'a> {
                 }
             };
             match (index, step) {
-                (Some((found, index_pos)), _) if !by_range => {
-                    self.expect(&index_type, &found, index_pos);
-                }
+                (Some((found, index_pos)), _) if !by_range => match waiting {
+                    Some(local)
+                        if place && (index_type == Type::Never || has_unknown(&index_type)) =>
+                    {
+                        let map = Type::Map(Box::new(found), Box::new(Type::Never));
+                        self.fill(local, &path[..i], &map, index_pos);
+                    }
+                    _ => self.expect(&index_type, &found, index_pos),
+                },
                 (_, Access::Slice { .. }) => {
                     for bound in step.exprs() {
                         let found = self.expr(bound);
@@ -4743,6 +5005,11 @@ impl<'a> Checker<'a> {
         let found = self.functions.iter().rev().find(|(f, _)| *f == full);
         let Some((_, callee)) = found.filter(|_| is_method) else {
             self.args(args);
+            if let Some((name, _)) = receiver.place()
+                && let Some(i) = self.waiting(name)
+            {
+                self.give_up(i);
+            }
             let info = self.types.iter().find(|info| info.name == name);
             let is_field = info.is_some_and(|info| match &info.kind {
                 TypeKind::Struct(fields) => (fields.iter())
@@ -4878,9 +5145,28 @@ impl<'a> Checker<'a> {
         };
         let outer = self.reserved.len();
         self.reserved.extend(loans.iter().cloned());
-        let ty = self.call(method, callee, args, pos, Some(bindings), &found);
+        let waiting = receiver.place().and_then(|(name, _)| self.waiting(name));
+        let errors = self.errors.len();
+        let mut result = self.call(method, callee, args, pos, Some(&mut bindings), &found);
         self.reserved.truncate(outer);
-        self.finish_call(ty, loans, args, pos)
+        if let (Some(i), Some((_, path))) = (waiting, receiver.place())
+            && has_unknown(&ty)
+        {
+            let filled = substitute(&receiver_ty, &bindings);
+            if self.errors.len() > errors {
+                self.give_up(i);
+            } else {
+                self.fill(i, path, &filled, pos);
+            }
+            // The type that comes later is not checked against the bounds.
+            if result == Type::Never
+                || has_unknown(&result)
+                || (!found.is_empty() && has_unknown(&filled))
+            {
+                result = self.too_early(i, filled, receiver.pos().unwrap_or(pos));
+            }
+        }
+        self.finish_call(result, loans, args, pos)
     }
 
     // `["a": 1, "b": 2]`, whose entries take their types from `hint` as the
@@ -4927,6 +5213,14 @@ impl<'a> Checker<'a> {
     ) -> Type {
         if !is_builtin_method(&ty, method) {
             return self.method(ty, method, args, receiver, pos);
+        }
+        let waiting = (receiver.place().filter(|_| has_unknown(&ty)))
+            .and_then(|(name, path)| Some((self.waiting(name)?, path)));
+        if let Some((i, _)) = waiting
+            && !matches!(method, "len" | "push" | "insert" | "contains")
+        {
+            self.args(args);
+            return self.too_early(i, ty, receiver.pos().unwrap_or(pos));
         }
         let (resolved, params, ret) = match (&ty, method) {
             (Type::Str | Type::Array(_) | Type::Map(..) | Type::Range, "len") => {
@@ -5077,6 +5371,7 @@ impl<'a> Checker<'a> {
                 return self.error(kind, pos);
             }
         };
+        let params_len = params.len();
         let changes = matches!(resolved, Method::Push | Method::Insert | Method::Remove);
         self.resolved.methods.insert(pos, resolved);
         let callee = Type::Fn {
@@ -5089,9 +5384,60 @@ impl<'a> Checker<'a> {
             let loan = self.loan(name, path, true, pos);
             self.reserved.extend(loan);
         }
-        let ty = self.call(method, callee, args, pos, None, &[]);
+        let result = match waiting {
+            Some((i, path)) if args.len() == params_len && params_len > 0 => {
+                self.fill_from(i, path, &ty, method, args, pos)
+            }
+            _ => self.call(method, callee, args, pos, None, &[]),
+        };
         self.reserved.truncate(outer);
-        ty
+        result
+    }
+
+    // `a.push(x)`, `a.contains(x)`, `m.contains(k)` or `m.insert(k, v)` on the
+    // place `path` of type `ty` in the local `i`, which waits for the types
+    // that the arguments give.
+    fn fill_from(
+        &mut self,
+        i: usize,
+        path: &[(Pos, Access)],
+        ty: &Type,
+        method: &str,
+        args: &[Expr],
+        pos: Pos,
+    ) -> Type {
+        let mut parts = type_parts(ty).into_iter().cloned().collect::<Vec<_>>();
+        for (arg, part) in args.iter().zip(&mut parts) {
+            let found = self.expr_for(arg, part);
+            let found = self.as_value(found, arg);
+            match unify(part, &found) {
+                Some(both) => *part = both,
+                None => self.expect(part, &found, value_pos(arg)),
+            }
+            self.reserve(arg);
+        }
+        let filled = match (ty, &parts[..]) {
+            (Type::Map(..), [key, value]) => {
+                Type::Map(Box::new(key.clone()), Box::new(value.clone()))
+            }
+            (_, [element, ..]) => Type::Array(Box::new(element.clone())),
+            _ => unreachable!("only arrays and maps have unknown parts here"),
+        };
+        self.fill(i, path, &filled, value_pos(&args[0]));
+        match (method, &parts[..]) {
+            ("contains", [element, ..]) => {
+                if has_unknown(element) {
+                    return self.too_early(i, filled, pos);
+                }
+                if !satisfies(element, &Bound::Eq, self.types, &mut Vec::new()) {
+                    self.error(CheckErrorKind::CannotCompare(element.clone()), pos);
+                }
+                Type::Bool
+            }
+            // The value that had the key before.
+            ("insert", [_, value]) => Type::Named(OPTION.to_string(), vec![value.clone()]),
+            _ => Type::Unit,
+        }
     }
 
     // The type of a variable, possibly followed by indexes and fields, that is
@@ -5114,7 +5460,7 @@ impl<'a> Checker<'a> {
             && !path.is_empty()
             && let Some((ty, _)) = self.lookup(name)
         {
-            return match self.access(auto_deref(ty), pos, path, None) {
+            return match self.access(auto_deref(ty), pos, path, None, None) {
                 ty @ (Type::Error | Type::Never) => ty,
                 ty => self.error(CheckErrorKind::NotARef(ty), pos),
             };
@@ -5132,7 +5478,8 @@ impl<'a> Checker<'a> {
         } else {
             ty
         };
-        self.access(ty, pos, path, None)
+        let waiting = self.waiting(name);
+        self.access(ty, pos, path, None, waiting)
     }
 
     // `w.r.x` or `*w.r`, a place behind the reference in the field `r`,
@@ -5150,7 +5497,7 @@ impl<'a> Checker<'a> {
         if !mutable {
             self.error(CheckErrorKind::ChangeBehindRef(field_path(name, path)), pos);
         }
-        let ty = self.access(ty, pos, path, None);
+        let ty = self.access(ty, pos, path, None, None);
         if deref && path.len() > 1 && !matches!(ty, Type::Error | Type::Never) {
             return self.error(CheckErrorKind::NotARef(ty), pos);
         }
@@ -5333,7 +5680,8 @@ impl<'a> Checker<'a> {
                     } else {
                         auto_deref(ty)
                     };
-                    let ty = self.access(ty, target.pos, path, None);
+                    let waiting = self.waiting(name);
+                    let ty = self.access(ty, target.pos, path, None, waiting);
                     match ty {
                         // `&w.r` and `&*w.r` borrow what the reference in
                         // `w.r` leads to.
@@ -7296,8 +7644,8 @@ impl S {{ fn m(&self) -> Result<int, str> {{ f() }} }}
         assert_eq!(error("[1, true]"), "1:5: expected int, found bool");
         assert_eq!(error("let a = [];"), "1:9: type annotations needed for [_]");
         assert_eq!(
-            error("let mut a = [[]]; a[0] = [1];"),
-            "1:13: type annotations needed for [[_]]"
+            error("let a = [[]];"),
+            "1:9: type annotations needed for [[_]]"
         );
         assert_eq!(error("1[0]"), "1:1: cannot index a value of type int");
         assert_eq!(error("[1][0][0]"), "1:4: cannot index a value of type int");
@@ -7456,6 +7804,166 @@ impl S {{ fn m(&self) -> Result<int, str> {{ f() }} }}
         assert_eq!(
             error("let a: [int] = [1]; a[0] + true"),
             "1:28: expected int, found bool"
+        );
+    }
+
+    #[test]
+    fn types_from_later_code() {
+        let stack = "struct Stack<T> { items: [T] } impl<T> Stack<T> {
+fn new() -> Stack<T> { Stack { items: [] } } fn len(&self) -> int { self.items.len() }
+fn push(&mut self, x: T) { self.items.push(x); } }";
+        // The type is known when an error names it.
+        for (code, ty) in [
+            ("let mut a = []; a.push(1);", "[int]"),
+            ("let mut a = []; a[0] = 1;", "[int]"),
+            ("let mut a = []; a = [1];", "[int]"),
+            ("let mut a = []; a = []; a.push(1);", "[int]"),
+            ("let a = []; a.contains(1);", "[int]"),
+            ("let mut a = []; a.push(a.len());", "[int]"),
+            ("let mut a = []; (a, _) = ([1], 2);", "[int]"),
+            ("let mut a = [[]]; a[0].push(1);", "[[int]]"),
+            ("let mut a = []; a.push([]); a[0].push(1);", "[[int]]"),
+            ("let mut a = [None]; a[0] = Some(1);", "[Option<int>]"),
+            ("let mut a = None; a = Some(1);", "Option<int>"),
+            ("let mut a = Err(1); a = Ok(true);", "Result<bool, int>"),
+            ("let mut a = (1, []); a.0 = 2; a.1.push(1);", "(int, [int])"),
+            ("let mut a = [:]; a[1] = true;", "Map<int, bool>"),
+            ("let mut a = [:]; a.insert(1, true);", "Map<int, bool>"),
+            (
+                "let mut a = [:]; if !a.contains(1) { a[1] = []; } a[1].push(1);",
+                "Map<int, [int]>",
+            ),
+            (
+                "let mut a = []; if true { a.push(1); } else { a.push(2); }",
+                "[int]",
+            ),
+            ("let mut a = []; while a.len() < 3 { a.push(1); }", "[int]"),
+            ("let mut a = []; let mut f = || a.push(1); f();", "[int]"),
+            ("fn f(xs: [int]) {} let a = []; f(a);", "[int]"),
+            ("fn f(xs: &[int]) {} let a = []; f(&a);", "[int]"),
+            (
+                "fn f(xs: &mut [int]) {} let mut a = []; f(&mut a);",
+                "[int]",
+            ),
+            ("fn f<T>(x: T, xs: [T]) {} let a = []; f(1, a);", "[int]"),
+            ("let a = []; let b: [int] = a;", "[int]"),
+            ("let mut b = [1]; let a = []; b = a;", "[int]"),
+            ("struct P { xs: [int] } let a = []; P { xs: a };", "[int]"),
+            (
+                "STACK let mut a = Stack::new(); a.len(); a.push(1);",
+                "Stack<int>",
+            ),
+            (
+                "STACK let mut a = Stack::new(); a.items.push(1);",
+                "Stack<int>",
+            ),
+            (
+                "STACK let mut a = Stack { items: [] }; a.items = [1];",
+                "Stack<int>",
+            ),
+        ] {
+            let code = code.replace("STACK", stack) + " a + 1;";
+            let found = errors(&code);
+            let expected = format!(": expected int, found {ty}");
+            assert!(
+                found.len() == 1 && found[0].ends_with(&expected),
+                "{code} {found:?}"
+            );
+        }
+        for body in ["let a = []; a", "let a = []; if true { return a; } [1]"] {
+            assert_eq!(
+                errors(&format!("fn f() -> [int] {{ {body} }}")),
+                [""; 0],
+                "{body}"
+            );
+        }
+        let code = "fn f<T>(x: T) -> [T] { let mut a = []; a.push(x); a } f(1);";
+        assert_eq!(errors(code), [""; 0]);
+    }
+
+    #[test]
+    fn values_of_unknown_types() {
+        for code in [
+            "for x in a {}",
+            "a[0];",
+            "a[0..1];",
+            "a.pop();",
+            "a.sort();",
+            "print(a);",
+            "\"{a}\";",
+            "a == [1];",
+            "let b = a;",
+            "let r = &a;",
+            "let r = &mut a;",
+            "let f = || a[0];",
+            "[a];",
+            "a[0] += 1;",
+            // The function takes an array of any type.
+            "f(a);",
+        ] {
+            let code = format!("fn f<T>(xs: [T]) {{}} let mut a = []; {code} a.push(1);");
+            let at = code.rfind(" a.push").unwrap();
+            let used = code[..at].rfind('a').unwrap() + 1;
+            let error = error(&code);
+            let start = "1:33: type annotations needed for [_]: a is used at 1:";
+            let end = " before its type is known";
+            assert!(error.starts_with(start) && error.ends_with(end), "{error}");
+            if !code.contains("{a}") {
+                assert_eq!(error, format!("{start}{used}{end}"), "{code}");
+            }
+        }
+        assert_eq!(
+            error("let mut m = [:]; m[1] += 1;"),
+            "1:13: type annotations needed for Map<int, _>: m is used at 1:18 before its type is known"
+        );
+        // `low` needs an order, which a type from later code may not have.
+        assert_eq!(
+            error(
+                "struct S<T> { xs: [T] } impl<T: Ord> S<T> { fn low(&mut self) { self.xs.sort(); } }
+let mut s = S { xs: [] }; s.low(); s.xs.push(|| 1);"
+            ),
+            "2:13: type annotations needed for S<_>: s is used at 2:27 before its type is known"
+        );
+    }
+
+    #[test]
+    fn errors_of_types_from_later_code() {
+        for (code, message) in [
+            ("a.push(1); a.push(true);", "1:35: expected int, found bool"),
+            (
+                "if true { a.push(1); } else { a.push(true); }",
+                "1:54: expected int, found bool",
+            ),
+            ("a = 1;", "1:21: expected [_], found int"),
+            ("a.f(1); a.push(1);", "1:19: no method f on [_]"),
+            ("a.push(x); a.push(1);", "1:24: undefined variable: x"),
+            (
+                "a.push(); a.push(1);",
+                "1:19: push expects 1 argument, got 0",
+            ),
+            (
+                "a.contains(|| 1);",
+                "1:19: cannot compare values of type fn() -> int",
+            ),
+            (
+                "a.push(&1);",
+                "1:24: a reference can only be passed as an argument, taken with & in a let or returned",
+            ),
+        ] {
+            assert_eq!(error(&format!("let mut a = []; {code}")), message, "{code}");
+        }
+        assert_eq!(
+            error("let mut m = [:]; m[|| 1] = 1;"),
+            "1:20: cannot order values of type fn() -> int"
+        );
+        let set = "struct S<T: Ord> { xs: [T] } impl<T: Ord> S<T> { fn add(&mut self, x: T) {} }";
+        for code in ["s.xs.push(|| 1);", "s.add(|| 1);"] {
+            let error = error(&format!("{set} let mut s = S {{ xs: [] }}; {code}"));
+            assert!(error.contains("T: Ord is not satisfied"), "{error}");
+        }
+        assert_eq!(
+            error("fn f(n: int) {} let a = None; f(a);"),
+            "1:33: expected int, found Option<_>"
         );
     }
 
@@ -8940,7 +9448,7 @@ impl S {{ fn m(&self) -> Result<int, str> {{ f() }} }}
         );
         assert_eq!(
             error("let x = (1, []); x"),
-            "1:9: type annotations needed for (int, [_])"
+            "1:9: type annotations needed for (int, [_]): x is used at 1:18 before its type is known"
         );
         assert_eq!(
             errors("let (a, b, c) = (1, 2);")[0],

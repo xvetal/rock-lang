@@ -22,7 +22,7 @@ print(squares);
 print(squares[1..3]);
 print(zeros); // arrays are values: squares was a copy
 
-let mut words: [str] = [];
+let mut words = [];
 words.push("rock");
 words.push("lang");
 print(words);

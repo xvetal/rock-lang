@@ -20,7 +20,7 @@ fn drain(a: &mut [int]) -> int {
     total
 }
 
-let mut s: Stack<str> = Stack { items: [] };
+let mut s = Stack { items: [] };
 s.push("a");
 s.push("b");
 print(s.pop());

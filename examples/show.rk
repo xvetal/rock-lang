@@ -11,7 +11,7 @@ impl Show for Point {
 
 impl<T: Show> Show for [T] {
     fn show(&self) -> str {
-        let mut parts: [str] = [];
+        let mut parts = [];
         for x in self { parts.push(x.show()); }
         "[" + parts.join(" ") + "]"
     }
@@ -19,7 +19,7 @@ impl<T: Show> Show for [T] {
 
 impl<K: Ord + Show, V: Show> Show for Map<K, V> {
     fn show(&self) -> str {
-        let mut parts: [str] = [];
+        let mut parts = [];
         for (k, v) in self { parts.push(k.show() + " -> " + v.show()); }
         "\{" + parts.join(", ") + "}"
     }

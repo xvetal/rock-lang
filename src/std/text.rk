@@ -31,7 +31,7 @@ pub fn repeat(s: str, n: int) -> str {
 
 // What is between white space, never empty.
 pub fn words(s: str) -> [str] {
-    let mut found: [str] = [];
+    let mut found = [];
     let mut word = "";
     for c in s {
         if !c.is_space() {

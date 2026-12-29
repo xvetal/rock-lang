@@ -4,7 +4,7 @@ const WRITE: int = 0b010;
 const RUN: int = 1 << 2;
 
 fn describe(mode: int) -> str {
-    let mut names: [str] = [];
+    let mut names = [];
     for (flag, name) in [(READ, "read"), (WRITE, "write"), (RUN, "run")] {
         if mode & flag != 0 { names.push(name); }
     }

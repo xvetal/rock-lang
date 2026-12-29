@@ -53,7 +53,7 @@ pub fn fold<T, U>(a: [T], start: U, mut join: fn mut(U, T) -> U) -> U {
 
 // Pairs of the items with the same index, as many as the shorter array has.
 pub fn zip<T, U>(a: [T], b: [U]) -> [(T, U)] {
-    let mut pairs: [(T, U)] = [];
+    let mut pairs = [];
     for i in 0..a.len() {
         if i == b.len() { break; }
         pairs.push((a[i], b[i]));
@@ -80,10 +80,10 @@ pub fn count<T>(a: [T], mut test: fn mut(T) -> bool) -> int {
 // From the least key up. Items with equal keys keep their order, as their
 // indexes are compared next.
 pub fn sort_by<T, K: Ord>(a: [T], mut key: fn mut(T) -> K) -> [T] {
-    let mut keys: [(K, int)] = [];
+    let mut keys = [];
     for i in 0..a.len() { keys.push((key(a[i]), i)); }
     keys.sort();
-    let mut sorted: [T] = [];
+    let mut sorted = [];
     for (_, i) in keys { sorted.push(a[i]); }
     sorted
 }
@@ -100,7 +100,7 @@ pub fn group_by<T, K: Ord>(a: [T], mut key: fn mut(T) -> K) -> Map<K, [T]> {
 
 // The first of equal items stays.
 pub fn unique<T: Eq>(a: [T]) -> [T] {
-    let mut found: [T] = [];
+    let mut found = [];
     for x in a {
         if !found.contains(x) { found.push(x); }
     }
@@ -108,7 +108,7 @@ pub fn unique<T: Eq>(a: [T]) -> [T] {
 }
 
 pub fn flatten<T>(a: [[T]]) -> [T] {
-    let mut all: [T] = [];
+    let mut all = [];
     for items in a {
         for x in items { all.push(x); }
     }
@@ -118,7 +118,7 @@ pub fn flatten<T>(a: [[T]]) -> [T] {
 // Arrays of `size` items each; the last one has what is left.
 pub fn chunks<T>(a: [T], size: int) -> [[T]] {
     if size < 1 { panic("chunks needs a size of at least 1, got {size}"); }
-    let mut parts: [[T]] = [];
+    let mut parts = [];
     for i in 0..a.len() {
         if i % size == 0 { parts.push([]); }
         parts[i / size].push(a[i]);

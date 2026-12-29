@@ -7,6 +7,7 @@
 - `print(r)` and `"{r}"` write the value that a reference `r` leads to, without `*r`
 - `for x in r` goes over the array, string, range or map that a reference `r` leads to, without `*r`
 - Operators on the bits of ints: `&`, `|`, `^`, `~`, `<<` and `>>`, as in `mode & WRITE != 0` and `color >> 16 & 0xff`, with `&=`, `|=`, `^=`, `<<=` and `>>=`; a shift by less than 0 or more than 63 bits stops the program
+- The type of `[]`, `[:]`, `None` and other values with unknown parts from later code, as in `let mut a = []; a.push(1);`, `let mut m = [:]; m["a"] = 1;` and `let mut x = None; x = Some(1);`; code that needs the type before that, as `for x in a` does, is an error that shows where it is
 
 ### Fixed
 - A closure whose parameter gets a reference without its type written, as in `let f = |x| *x + 1; f(&4)`, no longer crashes or takes the wrong arm of a `match`

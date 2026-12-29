@@ -11,7 +11,7 @@ fn average(xs: [float]) -> Option<float> {
     Some(sum / xs.len().to_float())
 }
 
-let mut xs: [float] = [];
+let mut xs = [];
 while let Some(line) = read_line() {
     match line.trim().to_float() {
         Some(x) => xs.push(x),
