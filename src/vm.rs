@@ -3378,6 +3378,26 @@ Ok("y\n")
     }
 
     #[test]
+    fn written_references() {
+        assert_eq!(
+            output(
+                "struct P { x: int } struct W { r: &P }
+                 impl P { fn show(&self) -> str { \"{self}\" } }
+                 fn first(a: &[int]) -> &int { &a[0] }
+                 fn show<T>(t: &T) { print(t); print(\"{t:4}|\"); }
+                 let a = [7, 8]; let r = &a; print(r); print(\"{r} {r[0]:2} {first(&a):03} {&a}\");
+                 let x = 1.5; let y = &x; print(\"{y:.2} {y:5} {*y}\");
+                 let p = P { x: 1 }; let w = W { r: &p }; print(w.r); print(\"{w.r} {p.show()}\");
+                 show(&\"ab\"); show(&12);
+                 let c = |v| print(\"{v}\"); c(&3);
+                 let mut n = 1; let m = &mut n; print(m); *m = 2; print(\"{m}\"); print(n);"
+            ),
+            "[7, 8]\n[7, 8]  7 007 [7, 8]\n1.50   1.5 1.5\nP { x: 1 }\nP { x: 1 } P { x: 1 }\n\
+             ab\nab  |\n12\n  12|\n3\n1\n2\n2\n"
+        );
+    }
+
+    #[test]
     fn closure_parameters_that_hold_references() {
         assert_eq!(
             output(

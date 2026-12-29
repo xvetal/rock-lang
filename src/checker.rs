@@ -3140,10 +3140,17 @@ impl<'a> Checker<'a> {
     }
 
     // A reference can only be passed as an argument, taken by `let`, or read
-    // through, as in `*r` and `r.x`, so only those places check it with
-    // `expr_or_ref`.
+    // through, as in `*r`, `r.x` and `print(r)`, so only those places check it
+    // with `expr_or_ref`.
     fn expr(&mut self, expr: &Expr) -> Type {
         let ty = self.expr_or_ref(expr);
+        self.as_value(ty, expr)
+    }
+
+    // The value that `print` or a string writes, which can be behind a
+    // reference.
+    fn written_value(&mut self, expr: &Expr) -> Type {
+        let ty = auto_deref(self.expr_or_ref(expr));
         self.as_value(ty, expr)
     }
 
@@ -3271,12 +3278,12 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Interp(parts) => {
                 for part in parts {
-                    self.expr(part);
+                    self.written_value(part);
                 }
                 Type::Str
             }
             ExprKind::Formatted { value, format } => {
-                let found = self.expr(value);
+                let found = self.written_value(value);
                 match (format.decimals, &found) {
                     (_, Type::Float | Type::Error | Type::Never) => {}
                     (Some(decimals), _) => {
@@ -5436,7 +5443,7 @@ impl<'a> Checker<'a> {
 
     fn print(&mut self, args: &[Expr], pos: Pos) -> Type {
         if let [arg] = args {
-            self.expr(arg);
+            self.written_value(arg);
         } else {
             self.builtin_args(PRINT, 1, args, pos);
         }
@@ -6507,7 +6514,7 @@ const F: float = 1.5; const D: [str] = [];
         );
         assert_eq!(
             error(
-                "fn f(a: &mut [int]) -> &mut int { &mut a[0] } let mut a = [1]; print(f(&mut a));"
+                "fn f(a: &mut [int]) -> &mut int { &mut a[0] } let mut a = [1]; print(f(&mut a) + 1);"
             ),
             "1:70: a reference can only be passed as an argument, taken with & in a let or returned"
         );
@@ -7884,17 +7891,44 @@ impl S {{ fn m(&self) -> Result<int, str> {{ f() }} }}
     }
 
     #[test]
+    fn written_references() {
+        assert_eq!(
+            warnings(
+                "fn f(a: &[int], x: &float) { print(a); print(\"{a}{a:9}{x:.1}{x:05}\"); }
+                 f(&[1], &2.0); let mut n = 1; let r = &mut n; print(\"{r}\"); *r = 2; print(r);"
+            ),
+            [""; 0]
+        );
+        for (code, error) in [
+            (
+                "let n = 1; let r = &n; \"{r:.1}\"",
+                "1:27: '.1' needs a float, found int",
+            ),
+            (
+                "let mut n = 1; let r = &mut n; print(\"{r}{n}\"); *r = 2;",
+                "1:43: cannot use n because it is borrowed as mutable",
+            ),
+            (
+                "struct W { r: &int } let n = 1; let w = W { r: &n }; print(w);",
+                "1:60: W holds references, so it can only be passed as an argument, taken by a let or returned",
+            ),
+        ] {
+            assert_eq!(errors(code), [error], "{code}");
+        }
+    }
+
+    #[test]
     fn reference_errors() {
         assert_eq!(
             error("let mut a = 1; let r = &mut a; let s = (r, 1);"),
             "1:41: a reference can only be passed as an argument, taken with & in a let or returned"
         );
         assert_eq!(
-            errors("fn f(x: &mut int) -> bool { print(x); x == x }"),
+            errors("fn f(x: &mut int) -> bool { [x]; x == x }"),
             [
-                "1:35: a reference can only be passed as an argument, taken with & in a let or returned",
-                "1:39: a reference can only be passed as an argument, taken with & in a let or returned",
-                "1:44: a reference can only be passed as an argument, taken with & in a let or returned"
+                "1:30: a reference can only be passed as an argument, taken with & in a let or returned",
+                "1:34: a reference can only be passed as an argument, taken with & in a let or returned",
+                "1:39: a reference can only be passed as an argument, taken with & in a let or returned"
             ]
         );
         assert_eq!(
