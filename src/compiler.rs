@@ -828,7 +828,7 @@ impl<'a> Compiler<'a> {
         locals.extend(params.iter().map(|p| p.name.clone()));
         let mut compiler = Compiler::new(self.declared, locals);
         compiler.refs = (0..params.len())
-            .filter(|&i| matches!(params[i].ty, Type::Ref { .. }))
+            .filter(|&i| (self.declared.resolved.ref_params).contains(&params[i].pos))
             .map(|i| captures.len() + i)
             .collect();
         compiler.expr(body);

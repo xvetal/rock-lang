@@ -3378,6 +3378,24 @@ Ok("y\n")
     }
 
     #[test]
+    fn closure_parameters_that_hold_references() {
+        assert_eq!(
+            output(
+                "let add = |x| *x + 1; print(add(&4));
+                 let abs = |x| x.abs(); print(abs(&-4));
+                 let is_four = |x| match x { 4 => true, _ => false }; print(is_four(&4));
+                 let copy = |x| { let y = x; *y }; print(copy(&5));
+                 let k = 10; let mut a = 1;
+                 let inc = |n, x| { *x += n + k; }; inc(2, &mut a); print(a);
+                 fn with(f: fn(&[int]) -> int) -> int { f(&[7, 8]) }
+                 print(with(|v| v.len() + v[1]));
+                 print(with(|v| { let g = |w| w.len(); g(v) }));"
+            ),
+            "5\n4\ntrue\n5\n13\n10\n2\n"
+        );
+    }
+
+    #[test]
     fn closure_parameters_from_first_use() {
         assert_eq!(
             output(

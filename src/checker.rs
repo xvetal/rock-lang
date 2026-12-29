@@ -864,6 +864,9 @@ pub struct Resolved {
     // The fields that hold references, by the positions where they are
     // read, and whether the reference is `&mut`.
     pub ref_fields: HashMap<Pos, bool>,
+    // The parameters of closures that hold references, also those whose
+    // types are not written.
+    pub ref_params: HashSet<Pos>,
     // The calls that return a struct with references, which leads where
     // the references passed to the call do, as one that returns a
     // reference does.
@@ -2448,6 +2451,7 @@ impl<'a> Checker<'a> {
         (self.resolved.temporaries).extend(body.resolved.temporaries);
         self.resolved.ref_calls.extend(body.resolved.ref_calls);
         (self.resolved.ref_fields).extend(body.resolved.ref_fields);
+        (self.resolved.ref_params).extend(body.resolved.ref_params);
         (self.resolved.borrowing_calls).extend(body.resolved.borrowing_calls);
     }
 
@@ -2494,6 +2498,9 @@ impl<'a> Checker<'a> {
                     self.error(kind, p.pos)
                 }
             };
+            if matches!(ty, Type::Ref { .. }) {
+                self.resolved.ref_params.insert(p.pos);
+            }
             locals.push(Local::new(&p.name, ty.clone(), p.mutable, p.pos));
             types.push(ty);
         }
