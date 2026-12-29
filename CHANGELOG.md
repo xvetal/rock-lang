@@ -5,6 +5,7 @@
 ### Added
 - Formats in strings, such as `{x:.2}` with 2 digits after the dot of a float, `{s:8}` with at least 8 characters, `{x:8.2}` with both, `{n:<8}` and `{s:>8}` with the value on the left and on the right, and `{n:02}` with zeros before a number; a half goes away from zero, as in `round`
 - `print(r)` and `"{r}"` write the value that a reference `r` leads to, without `*r`
+- `for x in r` goes over the array, string, range or map that a reference `r` leads to, without `*r`
 
 ### Fixed
 - A closure whose parameter gets a reference without its type written, as in `let f = |x| *x + 1; f(&4)`, no longer crashes or takes the wrong arm of a `match`

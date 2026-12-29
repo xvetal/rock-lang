@@ -3140,16 +3140,16 @@ impl<'a> Checker<'a> {
     }
 
     // A reference can only be passed as an argument, taken by `let`, or read
-    // through, as in `*r`, `r.x` and `print(r)`, so only those places check it
-    // with `expr_or_ref`.
+    // through, as in `*r`, `r.x`, `print(r)` and `for x in r`, so only those
+    // places check it with `expr_or_ref`.
     fn expr(&mut self, expr: &Expr) -> Type {
         let ty = self.expr_or_ref(expr);
         self.as_value(ty, expr)
     }
 
-    // The value that `print` or a string writes, which can be behind a
-    // reference.
-    fn written_value(&mut self, expr: &Expr) -> Type {
+    // A value that `print` or a string writes or that `for` goes over, which
+    // can be behind a reference.
+    fn value_behind(&mut self, expr: &Expr) -> Type {
         let ty = auto_deref(self.expr_or_ref(expr));
         self.as_value(ty, expr)
     }
@@ -3278,12 +3278,12 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Interp(parts) => {
                 for part in parts {
-                    self.written_value(part);
+                    self.value_behind(part);
                 }
                 Type::Str
             }
             ExprKind::Formatted { value, format } => {
-                let found = self.written_value(value);
+                let found = self.value_behind(value);
                 match (format.decimals, &found) {
                     (_, Type::Float | Type::Error | Type::Never) => {}
                     (Some(decimals), _) => {
@@ -5379,7 +5379,7 @@ impl<'a> Checker<'a> {
 
     // The type of the loop variable.
     fn iterable(&mut self, iter: &Expr) -> Type {
-        let ty = self.expr(iter);
+        let ty = self.value_behind(iter);
         let pos = value_pos(iter);
         if has_unknown(&ty) {
             return self.error(CheckErrorKind::CannotInfer(ty), pos);
@@ -5443,7 +5443,7 @@ impl<'a> Checker<'a> {
 
     fn print(&mut self, args: &[Expr], pos: Pos) -> Type {
         if let [arg] = args {
-            self.written_value(arg);
+            self.value_behind(arg);
         } else {
             self.builtin_args(PRINT, 1, args, pos);
         }
@@ -7911,6 +7911,38 @@ impl S {{ fn m(&self) -> Result<int, str> {{ f() }} }}
             (
                 "struct W { r: &int } let n = 1; let w = W { r: &n }; print(w);",
                 "1:60: W holds references, so it can only be passed as an argument, taken by a let or returned",
+            ),
+        ] {
+            assert_eq!(errors(code), [error], "{code}");
+        }
+    }
+
+    #[test]
+    fn loops_over_references() {
+        assert_eq!(
+            warnings(
+                "fn f(a: &mut [int]) { for x in a { a.push(x); } }
+                 let mut a = [1]; f(&mut a); for x in &a { a.push(x); }
+                 let r = &mut a; for x in r { r[0] = x; }"
+            ),
+            [""; 0]
+        );
+        for (code, error) in [
+            (
+                "let n = 1; let r = &n; for x in r { x; }",
+                "1:33: cannot iterate over a value of type int",
+            ),
+            (
+                "let mut a = [1]; for x in &mut a { *x += 1; }",
+                "1:37: int cannot be dereferenced",
+            ),
+            (
+                "struct W { r: &int } let n = 1; let w = W { r: &n }; for x in w { x; }",
+                "1:63: W holds references, so it can only be passed as an argument, taken by a let or returned",
+            ),
+            (
+                "let mut a = [1]; let r = &mut a; for x in r { a.push(x); r.push(x); }",
+                "1:47: cannot borrow a as mutable more than once at a time",
             ),
         ] {
             assert_eq!(errors(code), [error], "{code}");

@@ -3398,6 +3398,25 @@ Ok("y\n")
     }
 
     #[test]
+    fn loops_over_references() {
+        assert_eq!(
+            output(
+                "struct W { r: &[int] }
+                 fn grow(a: &mut [int]) { for x in a { a.push(x * 10); } }
+                 fn tail(a: &[[int]]) -> &[int] { &a[1] }
+                 let mut a = [1, 2]; grow(&mut a); let r = &a; for x in r { print(x); }
+                 let m = [\"a\": 1]; let q = &m; for (k, v) in q { print(\"{k}{v}\"); }
+                 let s = \"hi\"; let t = &s; for c in t { print(c); }
+                 let n = 0..=1; let u = &n; for i in u { print(i); }
+                 let w = W { r: &a }; for x in w.r { if x > 1 { break; } print(x); }
+                 let g = [[1], [5]]; for x in tail(&g) { print(x); }
+                 let f = |v| { for x in v { print(x); } }; f(&[6]);"
+            ),
+            "1\n2\n10\n20\na1\nh\ni\n0\n1\n1\n5\n6\n"
+        );
+    }
+
+    #[test]
     fn closure_parameters_that_hold_references() {
         assert_eq!(
             output(
