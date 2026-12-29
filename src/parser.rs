@@ -3,10 +3,10 @@ use std::ops::Range;
 use std::{fmt, mem};
 
 use crate::ast::{
-    Access, Arm, BUILTIN_TYPES, BinaryOp, Block, Bound, EnumDecl, Expr, ExprKind, Field, FnDecl,
-    ImplDecl, LogicalOp, MAP, Param, Pattern, PatternKind, Program, Signature, Stmt, StructDecl,
-    TraitDecl, Type, UnaryOp, Variant, has_method, is_builtin_trait, is_call, qualified_name,
-    written,
+    Access, Arm, BUILTIN_TYPES, BinaryOp, Block, Bound, ConstDecl, EnumDecl, Expr, ExprKind, Field,
+    FnDecl, ImplDecl, LogicalOp, MAP, Param, Pattern, PatternKind, Program, Signature, Stmt,
+    StructDecl, TraitDecl, Type, UnaryOp, Variant, has_method, is_builtin_trait, is_call,
+    qualified_name, written,
 };
 use crate::lexer::{Located, Piece, Pos, Token};
 use crate::prelude::{OPTION, RESULT, long_name};
@@ -50,6 +50,9 @@ pub enum ParseErrorKind {
     MisplacedPub,
     PubInBlock,
     PubInTrait,
+    ConstInBlock,
+    // A variable with the name of a constant.
+    IsConstant(String),
     // `geo` in `geo::Point` without `use geo;`.
     UnknownModule(String),
     // A name in `use` that the file already has, or a function or a variable
@@ -120,11 +123,13 @@ impl fmt::Display for ParseErrorKind {
             ParseErrorKind::MisplacedPub => {
                 write!(
                     f,
-                    "'pub' must come before 'fn', 'struct', 'enum' or 'trait'"
+                    "'pub' must come before 'const', 'fn', 'struct', 'enum' or 'trait'"
                 )
             }
             ParseErrorKind::PubInBlock => write!(f, "'pub' cannot be used in a block"),
             ParseErrorKind::PubInTrait => write!(f, "methods of a trait cannot have 'pub'"),
+            ParseErrorKind::ConstInBlock => write!(f, "'const' cannot be used in a block"),
+            ParseErrorKind::IsConstant(name) => write!(f, "{name} is a constant"),
             ParseErrorKind::UnknownModule(name) => write!(f, "unknown module: {name}"),
             ParseErrorKind::AlreadyDeclared(name) => write!(f, "{name} is already declared"),
             ParseErrorKind::BreakOutsideLoop => write!(f, "'break' outside of a loop"),
@@ -165,15 +170,37 @@ pub struct Use {
 }
 
 // A name declared outside of blocks, with the one that it has in the whole
-// program, such as `area#1@geo`. Functions and types do not share names.
+// program, such as `area#1@geo`.
 #[derive(Debug, Clone)]
 pub struct Declared {
-    pub is_fn: bool,
+    pub kind: Kind,
     // Whether other files see it.
     pub is_pub: bool,
     pub name: String,
     pub own: String,
     pub pos: Pos,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Kind {
+    Const,
+    Fn,
+    Type,
+}
+
+impl Kind {
+    // Constants and functions share their names, but not with types.
+    fn is_value(self) -> bool {
+        self != Kind::Type
+    }
+
+    fn entry(self, name: String, own: String) -> Name {
+        match self {
+            Kind::Const => Name::Const(name, own),
+            Kind::Fn => Name::Fn(name, own),
+            Kind::Type => Name::Type(name, own),
+        }
+    }
 }
 
 // The names that are known outside of blocks. A line of the REPL starts with
@@ -331,11 +358,11 @@ impl Parser {
         Ok(Some((pos, self.ident("new name after 'as'")?)))
     }
 
-    // The functions and types that the file declares, each once.
+    // The constants, functions and types that the file declares, each once.
     pub fn declared(&self) -> Vec<Declared> {
         let mut found = self.items_ahead();
         let mut seen = HashSet::new();
-        found.retain(|item| seen.insert((item.is_fn, item.name.clone())));
+        found.retain(|item| seen.insert((item.kind.is_value(), item.name.clone())));
         found
     }
 
@@ -349,19 +376,12 @@ impl Parser {
         uses: &[Use],
         modules: &HashMap<String, Vec<Declared>>,
     ) {
-        let entry = |is_fn, name: String, own: &str| {
-            if is_fn {
-                Name::Fn(name, own.to_string())
-            } else {
-                Name::Type(name, own.to_string())
-            }
-        };
         self.names = earlier.entries.clone();
         self.modules = earlier.modules.clone();
         let mut taken: HashSet<(bool, &str)> = HashSet::new();
         for item in own {
-            taken.insert((item.is_fn, &item.name));
-            if !item.is_fn {
+            taken.insert((item.kind.is_value(), &item.name));
+            if !item.kind.is_value() {
                 if earlier.modules.contains_key(&item.name) {
                     let kind = ParseErrorKind::AlreadyDeclared(item.name.clone());
                     self.errors.push(kind.at(item.pos));
@@ -372,7 +392,7 @@ impl Parser {
                     continue;
                 }
             }
-            (self.names).push(entry(item.is_fn, item.name.clone(), &item.own));
+            (self.names).push(item.kind.entry(item.name.clone(), item.own.clone()));
         }
         let is_builtin =
             |name: &str| BUILTIN_TYPES.contains(&name) || [OPTION, RESULT].contains(&name);
@@ -395,7 +415,7 @@ impl Parser {
                 self.modules.insert(local.clone(), used.module.clone());
                 for item in declared.iter().filter(|item| item.is_pub) {
                     let name = qualified_name(local, &item.name);
-                    self.names.push(entry(item.is_fn, name, &item.own));
+                    self.names.push(item.kind.entry(name, item.own.clone()));
                 }
                 self.uses.push((used.clone(), start..self.names.len()));
                 continue;
@@ -407,18 +427,19 @@ impl Parser {
             let builtin = local != name && (is_builtin(local) || is_builtin_trait(local));
             let found = (declared.iter()).filter(|item| item.is_pub && item.name == *name);
             for item in found {
-                let other = if item.is_fn {
+                let other = if item.kind.is_value() {
                     local != name && long_name(local).is_some()
                 } else {
                     builtin
                         || earlier.modules.contains_key(local)
                         || earlier.type_own(local).is_some_and(|own| own != item.own)
                 };
-                if !taken.insert((item.is_fn, local)) || other {
+                if !taken.insert((item.kind.is_value(), local)) || other {
                     self.errors.push(already);
                     break;
                 }
-                self.names.push(entry(item.is_fn, local.clone(), &item.own));
+                self.names
+                    .push(item.kind.entry(local.clone(), item.own.clone()));
             }
             self.uses.push((used.clone(), start..self.names.len()));
         }
@@ -492,7 +513,7 @@ impl Parser {
                 self.advance();
                 misplaced = !matches!(
                     self.peek(),
-                    Token::Fn | Token::Struct | Token::Enum | Token::Trait
+                    Token::Const | Token::Fn | Token::Struct | Token::Enum | Token::Trait
                 );
                 if misplaced {
                     self.errors.push(ParseErrorKind::MisplacedPub.at(pos));
@@ -510,6 +531,7 @@ impl Parser {
                     Token::Eof
                         | Token::RBrace
                         | Token::Use
+                        | Token::Const
                         | Token::Fn
                         | Token::Struct
                         | Token::Enum
@@ -525,6 +547,7 @@ impl Parser {
                 Token::RBrace if !top_level => return (stmts, None),
                 Token::RBrace => Err(ParseErrorKind::Unexpected(Token::RBrace).at(pos)),
                 Token::Let => self.let_stmt(),
+                Token::Const => self.const_decl(top_level),
                 Token::Fn => self.declaration(top_level, Self::fn_decl),
                 Token::Struct => self.declaration(top_level, Self::struct_decl),
                 Token::Enum => self.declaration(top_level, Self::enum_decl),
@@ -609,10 +632,10 @@ impl Parser {
     // declarations of a name there, so that the checker reports them.
     // `outer` is where the names of the block start.
     fn declare_items(&mut self, outer: usize) {
-        for Declared { is_fn, name, .. } in self.items_ahead() {
+        for Declared { kind, name, .. } in self.items_ahead() {
             let declared = self.names[outer..].iter().any(|entry| match entry {
-                Name::Fn(other, _) => is_fn && *other == name,
-                Name::Type(other, _) => !is_fn && *other == name,
+                Name::Const(other, _) | Name::Fn(other, _) => kind.is_value() && *other == name,
+                Name::Type(other, _) => !kind.is_value() && *other == name,
                 _ => false,
             });
             if declared {
@@ -620,11 +643,7 @@ impl Parser {
             }
             let own = format!("{name}#{}", self.next_id);
             self.next_id += 1;
-            self.names.push(if is_fn {
-                Name::Fn(name, own)
-            } else {
-                Name::Type(name, own)
-            });
+            self.names.push(kind.entry(name, own));
         }
     }
 
@@ -641,11 +660,15 @@ impl Parser {
                 (Token::RBrace, _) if depth == 0 => break,
                 (Token::RBrace, _) => depth -= 1,
                 (
-                    token @ (Token::Fn | Token::Struct | Token::Enum | Token::Trait),
+                    token @ (Token::Const | Token::Fn | Token::Struct | Token::Enum | Token::Trait),
                     Some(Token::Ident(name)),
                 ) if depth == 0 => {
                     found.push(Declared {
-                        is_fn: *token == Token::Fn,
+                        kind: match token {
+                            Token::Const => Kind::Const,
+                            Token::Fn => Kind::Fn,
+                            _ => Kind::Type,
+                        },
                         is_pub: i > 0 && self.tokens[i - 1].token == Token::Pub,
                         name: name.clone(),
                         own: name.clone(),
@@ -685,8 +708,8 @@ impl Parser {
         }
     }
 
-    // What a variable, function or built-in variant name in an expression
-    // stands for.
+    // What the name of a variable, constant, function or built-in variant in
+    // an expression stands for.
     fn value_name(&mut self, name: String) -> String {
         if let Some(variant) = long_name(&name) {
             return variant.to_string();
@@ -695,7 +718,7 @@ impl Parser {
         for (i, entry) in self.names.iter().enumerate().rev() {
             match entry {
                 Name::Var(var) if *var == name && !in_body => break,
-                Name::Fn(f, own) if *f == name => {
+                Name::Const(f, own) | Name::Fn(f, own) if *f == name => {
                     self.mentioned.insert(i);
                     return own.clone();
                 }
@@ -711,7 +734,8 @@ impl Parser {
     fn other_name(&mut self, name: String) -> String {
         if name.contains("::") {
             for (i, entry) in self.names.iter().enumerate() {
-                if let Name::Fn(other, own) | Name::Type(other, own) = entry
+                if let Name::Const(other, own) | Name::Fn(other, own) | Name::Type(other, own) =
+                    entry
                     && *other == name
                 {
                     self.mentioned.insert(i);
@@ -722,11 +746,11 @@ impl Parser {
         name
     }
 
-    // What the name of a declared function stands for, which no variable
-    // hides.
-    fn fn_name(&mut self, name: String) -> String {
+    // What the name of a declared constant or function stands for, which no
+    // variable hides.
+    fn declared_name(&mut self, name: String) -> String {
         for (i, entry) in self.names.iter().enumerate().rev() {
-            if let Name::Fn(f, own) = entry
+            if let Name::Const(f, own) | Name::Fn(f, own) = entry
                 && *f == name
             {
                 self.mentioned.insert(i);
@@ -802,6 +826,7 @@ impl Parser {
                     return;
                 }
                 Token::Let
+                | Token::Const
                 | Token::Struct
                 | Token::Enum
                 | Token::Impl
@@ -817,7 +842,13 @@ impl Parser {
                         && !in_braces
                         && matches!(
                             next,
-                            Some(Token::Fn | Token::Struct | Token::Enum | Token::Trait)
+                            Some(
+                                Token::Const
+                                    | Token::Fn
+                                    | Token::Struct
+                                    | Token::Enum
+                                    | Token::Trait
+                            )
                         ) =>
                 {
                     return;
@@ -848,6 +879,7 @@ impl Parser {
         let mutable = self.mutable();
         let pos = self.peek_pos();
         let name = self.ident("variable name after 'let'")?;
+        self.check_variable(&name, pos);
         let ty = if self.peek() == &Token::Colon {
             self.advance();
             Some(self.binding_type()?)
@@ -893,13 +925,60 @@ impl Parser {
         })
     }
 
-    // Reports a function or a variable `name` that would hide a built-in
-    // variant, as then `None` in a pattern would match every value.
+    // It is parsed even in a block, where it is an error.
+    fn const_decl(&mut self, top_level: bool) -> Result<Stmt, ParseError> {
+        if !top_level {
+            let kind = ParseErrorKind::ConstInBlock;
+            self.errors.push(kind.at(self.peek_pos()));
+        }
+        self.advance();
+        let pos = self.peek_pos();
+        let what = "constant name after 'const'";
+        let name = self.ident(what)?;
+        if name == "_" {
+            let found = Token::Ident(name);
+            return Err(ParseErrorKind::Expected { what, found }.at(pos));
+        }
+        self.check_free(&name, pos);
+        self.expect(Token::Colon, "':'")?;
+        let ty = self.ty()?;
+        self.expect(Token::Eq, "'='")?;
+        let value = self.expr()?;
+        self.expect(Token::Semicolon, "';'")?;
+        Ok(Stmt::Const(ConstDecl {
+            name: self.declared_name(name),
+            pos,
+            ty,
+            value,
+        }))
+    }
+
+    // Reports a constant, a function or a variable `name` that would hide a
+    // built-in variant, as then `None` in a pattern would match every value.
     fn check_free(&mut self, name: &str, pos: Pos) {
         if long_name(name).is_some() {
             let kind = ParseErrorKind::AlreadyDeclared(name.to_string());
             self.errors.push(kind.at(pos));
         }
+    }
+
+    // A variable cannot hide a constant either, as then its name in a pattern
+    // would look like a comparison with the constant.
+    fn check_variable(&mut self, name: &str, pos: Pos) {
+        self.check_free(name, pos);
+        if self.is_constant(name) {
+            let kind = ParseErrorKind::IsConstant(name.to_string());
+            self.errors.push(kind.at(pos));
+        }
+    }
+
+    fn is_constant(&self, name: &str) -> bool {
+        let found = self.names.iter().rev().find_map(|entry| match entry {
+            Name::Const(other, _) if other == name => Some(true),
+            Name::Fn(other, _) if other == name => Some(false),
+            _ => None,
+        });
+        found == Some(true)
     }
 
     // Whether a variable name comes next, after `mut` if there is one, and
@@ -914,7 +993,7 @@ impl Parser {
     fn fn_decl(&mut self) -> Result<Stmt, ParseError> {
         let mut decl = self.function(None)?;
         self.check_free(&decl.name, decl.pos);
-        decl.name = self.fn_name(decl.name);
+        decl.name = self.declared_name(decl.name);
         Ok(Stmt::Fn(decl))
     }
 
@@ -1361,7 +1440,7 @@ impl Parser {
         let mutable = self.mutable();
         let pos = self.peek_pos();
         let name = self.ident("parameter name")?;
-        self.check_free(&name, pos);
+        self.check_variable(&name, pos);
         let ty = if required || self.peek() == &Token::Colon {
             self.expect(Token::Colon, "':'")?;
             self.binding_type()?
@@ -2065,7 +2144,11 @@ impl Parser {
         };
         let var = match pattern {
             Some(_) => FOR_ITEM.to_string(),
-            None => self.ident("variable name after 'for'")?,
+            None => {
+                let name = self.ident("variable name after 'for'")?;
+                self.check_variable(&name, var_pos);
+                name
+            }
         };
         self.expect(Token::In, "'in'")?;
         let iter = Box::new(self.with_struct_literals(false, Self::expr)?);
@@ -2208,7 +2291,12 @@ impl Parser {
             Token::Ident(name) if let Some(variant) = long_name(&name) => {
                 self.variant_fields(variant.to_string())?
             }
+            Token::Ident(name) if name.contains("::") && self.is_constant(&name) => {
+                self.errors.push(ParseErrorKind::IsConstant(name).at(pos));
+                PatternKind::Wildcard
+            }
             Token::Ident(name) if !name.contains("::") => {
+                self.check_variable(&name, pos);
                 let kind = binding_kind(name);
                 self.subpattern(kind)?
             }
@@ -2294,7 +2382,7 @@ impl Parser {
         }
         let name = self.ident("field name")?;
         if self.peek() != &Token::Colon {
-            self.check_free(&name, pos);
+            self.check_variable(&name, pos);
             let kind = binding_kind(name.clone());
             return Ok((name, pos, Pattern { kind, pos }));
         }
@@ -2334,7 +2422,7 @@ impl Parser {
             }
             .at(pos));
         }
-        self.check_free(&name, pos);
+        self.check_variable(&name, pos);
         Ok(PatternKind::Bind {
             name,
             mutable: true,
@@ -2753,6 +2841,7 @@ fn with_path(target: Expr, path: Vec<(Pos, Access)>) -> Expr {
 #[derive(Debug, Clone)]
 enum Name {
     Var(String),
+    Const(String, String),
     Fn(String, String),
     Type(String, String),
     // The start of the body of a function.
@@ -3110,6 +3199,10 @@ mod tests {
                 strip_pattern(pattern);
                 strip(value);
                 else_branch.iter_mut().for_each(strip);
+            }
+            Stmt::Const(decl) => {
+                decl.pos = NO_POS;
+                strip(&mut decl.value);
             }
             Stmt::Fn(decl) => strip_fn(decl),
             Stmt::Impl(decl) => {
@@ -5379,6 +5472,42 @@ mod tests {
         ] {
             assert_eq!(errors(code), [error], "{code}");
         }
+    }
+
+    #[test]
+    fn constants() {
+        let program = parse_program("const A: int = 1 + 2;").unwrap();
+        let decl = ConstDecl {
+            name: "A".to_string(),
+            pos: NO_POS,
+            ty: Type::Int,
+            value: bin(Add, int(1), int(2)),
+        };
+        assert_eq!(program.stmts, [Stmt::Const(decl)]);
+        for (code, error) in [
+            ("const A = 1;", "1:9: expected ':', found '='"),
+            (
+                "const _: int = 1;",
+                "1:7: expected constant name after 'const', found '_'",
+            ),
+            ("const None: int = 1;", "1:7: None is already declared"),
+            (
+                "fn f() { const A: int = 1; }",
+                "1:10: 'const' cannot be used in a block",
+            ),
+        ] {
+            assert_eq!(errors(code), [error], "{code}");
+        }
+        // Recovery stops before a constant.
+        assert_eq!(
+            errors("let a = ; const = 1; let b = (1 const A: int = ;"),
+            [
+                "1:9: expected expression, found ';'",
+                "1:17: expected constant name after 'const', found '='",
+                "1:33: expected ',' or ')', found 'const'",
+                "1:48: expected expression, found ';'",
+            ]
+        );
     }
 
     #[test]

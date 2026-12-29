@@ -18,6 +18,9 @@ pub enum Op {
     GetLocal(usize),
     SetLocal(usize),
     DropLocals(usize),
+    // Makes the value on the stack the next constant.
+    DefineConstant,
+    GetConstant(usize),
     Unary(UnaryOp),
     Binary(BinaryOp),
     Jump(usize),

@@ -2,9 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::{fmt, mem};
 
 use crate::ast::{
-    ARRAY, Access, Arm, BUILTIN_TYPES, BinaryOp, Block, Bound, Expr, ExprKind, FnDecl, ImplDecl,
-    MAP, Param, Pattern, PatternKind, Program, Stmt, Type, UnaryOp, is_builtin_trait, is_call,
-    name_id, qualified_name, written,
+    ARRAY, Access, Arm, BUILTIN_TYPES, BinaryOp, Block, Bound, ConstDecl, Expr, ExprKind, FnDecl,
+    ImplDecl, MAP, Param, Pattern, PatternKind, Program, Stmt, Type, UnaryOp, is_builtin_trait,
+    is_call, name_id, qualified_name, written,
 };
 use crate::coverage::{Case, Cases, Pat, Search, Witness};
 use crate::lexer::Pos;
@@ -29,6 +29,12 @@ pub enum CheckErrorKind {
     UndefinedVariable(String),
     UndefinedFunction(String),
     AssignToImmutable(String),
+    DuplicateConstant(String),
+    ChangeConstant(String),
+    // Constants that need each other.
+    ConstantCycle(String),
+    // What the value of a constant cannot do.
+    ConstantValue(&'static str),
     CallImmutable(String),
     CaptureRef(String),
     NestedBorrowing(Type),
@@ -294,6 +300,14 @@ impl fmt::Display for CheckErrorKind {
             CheckErrorKind::CannotInfer(ty) => write!(f, "type annotations needed for {ty}"),
             CheckErrorKind::NotIndexable(ty) => write!(f, "cannot index a value of type {ty}"),
             CheckErrorKind::NotSliceable(ty) => write!(f, "cannot slice a value of type {ty}"),
+            CheckErrorKind::DuplicateConstant(name) => write!(f, "duplicate constant: {name}"),
+            CheckErrorKind::ChangeConstant(name) => write!(f, "cannot change constant {name}"),
+            CheckErrorKind::ConstantCycle(name) => {
+                write!(f, "constant {name} needs its own value")
+            }
+            CheckErrorKind::ConstantValue(what) => {
+                write!(f, "the value of a constant cannot {what}")
+            }
             CheckErrorKind::AssignToSlice => write!(f, "cannot assign to a slice"),
             CheckErrorKind::NotIterable(ty) => {
                 write!(f, "cannot iterate over a value of type {ty}")
@@ -578,6 +592,8 @@ pub struct Env {
     functions: Vec<(String, Type)>,
     // The functions in `functions` that take `self`.
     methods: Vec<String>,
+    // The constants, which `functions` has the types of.
+    constants: Vec<String>,
     types: Vec<TypeInfo>,
     private: Private,
 }
@@ -799,6 +815,9 @@ pub struct Resolved {
     // `Dot::describe`, with those of the functions in the traits, as
     // `Shape::describe`.
     pub inherited: Vec<(String, String)>,
+    // The places of the constants in `Program::constants`, each after those
+    // that its value needs.
+    pub constants: Vec<usize>,
     // The variables that each closure captures, in the order of its first
     // locals.
     pub closures: HashMap<Pos, Vec<String>>,
@@ -941,6 +960,14 @@ pub fn check(program: &Program, env: &Env) -> Checked {
             .iter()
             .map(|(name, decl)| (name.clone(), resolve(&decl.ty(), &types))),
     );
+    let consts = program.constants();
+    functions.extend(
+        consts
+            .iter()
+            .map(|decl| (decl.name.clone(), resolve(&decl.ty, &types))),
+    );
+    let mut constants = env.constants.clone();
+    constants.extend(consts.iter().map(|decl| decl.name.clone()));
     let mut methods = env.methods.clone();
     methods.extend(
         decls
@@ -959,6 +986,7 @@ pub fn check(program: &Program, env: &Env) -> Checked {
     let mut checker = Checker::new(
         &functions,
         &methods,
+        &constants,
         &types,
         &private,
         env.locals.clone(),
@@ -1001,6 +1029,20 @@ pub fn check(program: &Program, env: &Env) -> Checked {
     for (_, decl) in program.defaults() {
         checker.function(decl);
     }
+    for (i, decl) in consts.iter().enumerate() {
+        let mut others = consts[..i].iter().map(|other| &other.name);
+        if others.any(|other| *other == decl.name) || decls.iter().any(|(f, _)| *f == decl.name) {
+            let kind = CheckErrorKind::DuplicateConstant(decl.name.clone());
+            checker.error(kind, decl.pos);
+        }
+        checker.constant(decl);
+    }
+    let (order, cycles) = constant_order(&consts);
+    checker.resolved.constants = order;
+    for i in cycles {
+        let kind = CheckErrorKind::ConstantCycle(consts[i].name.clone());
+        checker.error(kind, consts[i].pos);
+    }
     checker.stmts(&program.stmts, program.expr.as_ref(), 0, None);
     // The compiler needs each closure checked on the line that declares it.
     checker.settle_all(0);
@@ -1025,6 +1067,7 @@ pub fn check(program: &Program, env: &Env) -> Checked {
             locals,
             functions,
             methods,
+            constants,
             types,
             private,
         },
@@ -1032,6 +1075,47 @@ pub fn check(program: &Program, env: &Env) -> Checked {
         warnings,
         resolved,
     }
+}
+
+// The order to find the values of `consts` in, each after those that it
+// needs, and the constants that need their own values.
+fn constant_order(consts: &[&ConstDecl]) -> (Vec<usize>, Vec<usize>) {
+    let needs: Vec<Vec<usize>> = (consts.iter())
+        .map(|decl| {
+            let needed = |&i: &usize| decl.value.mentions(&consts[i].name);
+            (0..consts.len()).filter(needed).collect()
+        })
+        .collect();
+    let mut order = Vec::new();
+    let mut placed = vec![false; consts.len()];
+    loop {
+        let before = order.len();
+        for i in 0..consts.len() {
+            if !placed[i] && needs[i].iter().all(|&need| placed[need]) {
+                placed[i] = true;
+                order.push(i);
+            }
+        }
+        if order.len() == before {
+            break;
+        }
+    }
+    let needs_itself = |&start: &usize| {
+        let mut found = needs[start].clone();
+        let mut index = 0;
+        while index < found.len() {
+            for &next in &needs[found[index]] {
+                if !found.contains(&next) {
+                    found.push(next);
+                }
+            }
+            index += 1;
+        }
+        found.contains(&start)
+    };
+    let left = (0..consts.len()).filter(|&i| !placed[i]);
+    let cycles = left.filter(needs_itself).collect();
+    (order, cycles)
 }
 
 // Adds the types declared in `program` to those in `env`. A type can be
@@ -1752,6 +1836,8 @@ enum Receiver<'a> {
     Place(&'a str, Pos, &'a [(Pos, Access)]),
     Behind(&'a str, Pos, &'a [(Pos, Access)], bool),
     Returned(bool),
+    // A constant or a part of it.
+    Constant(&'a str),
     Value,
 }
 
@@ -2043,6 +2129,7 @@ struct Breaks {
 struct Checker<'a> {
     functions: &'a [(String, Type)],
     methods: &'a [String],
+    constants: &'a [String],
     types: &'a [TypeInfo],
     private: &'a Private,
     locals: Vec<Local>,
@@ -2085,6 +2172,7 @@ impl<'a> Checker<'a> {
     fn new(
         functions: &'a [(String, Type)],
         methods: &'a [String],
+        constants: &'a [String],
         types: &'a [TypeInfo],
         private: &'a Private,
         locals: Vec<Local>,
@@ -2093,6 +2181,7 @@ impl<'a> Checker<'a> {
         Self {
             functions,
             methods,
+            constants,
             types,
             private,
             locals,
@@ -2178,6 +2267,7 @@ impl<'a> Checker<'a> {
         let mut body = Checker::new(
             self.functions,
             self.methods,
+            self.constants,
             self.types,
             self.private,
             params,
@@ -2194,6 +2284,120 @@ impl<'a> Checker<'a> {
         }
         body.end_scope(0);
         self.absorb(body);
+    }
+
+    fn constant(&mut self, decl: &ConstDecl) {
+        let errors = self.errors.len();
+        self.constant_value(&decl.value);
+        if self.errors.len() > errors {
+            return;
+        }
+        let ty = resolve(&decl.ty, self.types);
+        let mut value = Checker::new(
+            self.functions,
+            self.methods,
+            self.constants,
+            self.types,
+            self.private,
+            Vec::new(),
+            Type::Unit,
+        );
+        value.hint = Some(ty.clone());
+        let found = value.expr(&decl.value);
+        value.expect(&ty, &found, value_pos(&decl.value));
+        self.absorb(value);
+    }
+
+    // Reports what runs code of the program or needs a variable, as the
+    // values of constants are found before the program starts.
+    fn constant_value(&mut self, value: &Expr) {
+        let what = match &value.kind {
+            ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Str(_)
+            | ExprKind::Char(_) => return,
+            ExprKind::Var(name) => {
+                let is_fn = self.functions.iter().any(|(f, _)| f == name);
+                if !is_fn || self.is_constant(name) || self.is_variant(name) {
+                    return;
+                }
+                "use functions"
+            }
+            ExprKind::Call { callee, args } => match &callee.kind {
+                ExprKind::Var(name) if self.is_variant(name) => {
+                    args.iter().for_each(|arg| self.constant_value(arg));
+                    return;
+                }
+                _ => "call functions",
+            },
+            ExprKind::Unary { operand, .. } => return self.constant_value(operand),
+            ExprKind::Binary { left, rest } => {
+                self.constant_value(left);
+                rest.iter().for_each(|(_, _, e)| self.constant_value(e));
+                return;
+            }
+            ExprKind::Logical { left, rest } => {
+                self.constant_value(left);
+                rest.iter().for_each(|(_, _, e)| self.constant_value(e));
+                return;
+            }
+            ExprKind::Array(items) | ExprKind::Tuple(items) | ExprKind::Interp(items) => {
+                items.iter().for_each(|item| self.constant_value(item));
+                return;
+            }
+            ExprKind::Map(entries) => {
+                for (key, value) in entries {
+                    self.constant_value(key);
+                    self.constant_value(value);
+                }
+                return;
+            }
+            ExprKind::Struct { fields, base, .. } => {
+                fields.iter().for_each(|(_, _, e)| self.constant_value(e));
+                base.iter().for_each(|base| self.constant_value(base));
+                return;
+            }
+            ExprKind::Range { start, end, .. } => {
+                self.constant_value(start);
+                self.constant_value(end);
+                return;
+            }
+            ExprKind::Access { target, path } => {
+                self.constant_value(target);
+                for (pos, step) in path {
+                    if matches!(step, Access::Method { .. }) {
+                        self.error(CheckErrorKind::ConstantValue("call functions"), *pos);
+                        return;
+                    }
+                    step.exprs().for_each(|e| self.constant_value(e));
+                }
+                return;
+            }
+            ExprKind::Closure { .. } => "use closures",
+            ExprKind::Ref { .. } | ExprKind::Deref(_) => "use references",
+            ExprKind::Block(_) => "use blocks",
+            ExprKind::If { .. } | ExprKind::IfLet { .. } => "use 'if'",
+            ExprKind::Match { .. } => "use 'match'",
+            ExprKind::While { .. }
+            | ExprKind::WhileLet { .. }
+            | ExprKind::Loop(_)
+            | ExprKind::For { .. } => "use loops",
+            ExprKind::Assign { .. } | ExprKind::AssignThrough { .. } => "change variables",
+            ExprKind::Try(_) | ExprKind::Return(_) | ExprKind::Break(_) | ExprKind::Continue => {
+                "leave its place"
+            }
+        };
+        self.error(CheckErrorKind::ConstantValue(what), value.pos);
+    }
+
+    fn is_variant(&self, name: &str) -> bool {
+        (self.types.iter()).any(|info| info.variants().iter().any(|(variant, _)| variant == name))
+    }
+
+    fn is_constant(&self, name: &str) -> bool {
+        self.constants.iter().any(|constant| constant == name)
+            && !self.locals.iter().any(|local| local.name == name)
     }
 
     // What checking a body of its own found.
@@ -2265,6 +2469,7 @@ impl<'a> Checker<'a> {
         let mut inner = Checker::new(
             self.functions,
             self.methods,
+            self.constants,
             self.types,
             self.private,
             locals,
@@ -2441,7 +2646,12 @@ impl<'a> Checker<'a> {
                         self.warnings.push(warning);
                     }
                 }
-                Stmt::Fn(_) | Stmt::Struct(_) | Stmt::Enum(_) | Stmt::Impl(_) | Stmt::Trait(_) => {}
+                Stmt::Const(_)
+                | Stmt::Fn(_)
+                | Stmt::Struct(_)
+                | Stmt::Enum(_)
+                | Stmt::Impl(_)
+                | Stmt::Trait(_) => {}
             }
             self.frames.pop();
         }
@@ -4137,7 +4347,13 @@ impl<'a> Checker<'a> {
                 }
                 (Some((name, var_pos)), None, _) => Receiver::Place(name, var_pos, &path[..i]),
                 (None, _, Some(mutable)) => Receiver::Returned(mutable),
-                (None, _, None) => Receiver::Value,
+                (None, _, None) => match target {
+                    Some(Expr {
+                        kind: ExprKind::Var(name),
+                        ..
+                    }) if place && self.is_constant(name) => Receiver::Constant(name),
+                    _ => Receiver::Value,
+                },
             };
             if let (Receiver::Returned(_), Some(target)) = (receiver, target) {
                 let places = self.returned_places(target, &path[..i]);
@@ -4284,7 +4500,11 @@ impl<'a> Checker<'a> {
                 return;
             }
             Receiver::Returned(_) => return,
-            Receiver::Value => {
+            Receiver::Constant(name) if changes => {
+                self.error(CheckErrorKind::ChangeConstant(name.to_string()), pos);
+                return;
+            }
+            Receiver::Constant(_) | Receiver::Value => {
                 match how {
                     Use::Borrow { mutable: true } => {
                         self.error(CheckErrorKind::BorrowValue, pos);
@@ -4873,6 +5093,11 @@ impl<'a> Checker<'a> {
     fn assign(&mut self, name: &str, pos: Pos, immutable: fn(String) -> CheckErrorKind) -> Type {
         let index = self.locals.iter().rposition(|local| local.name == name);
         self.changes_captures |= index.is_some_and(|index| index < self.captures);
+        if self.is_constant(name) {
+            self.error(CheckErrorKind::ChangeConstant(name.to_string()), pos);
+            let found = self.functions.iter().rfind(|(f, _)| f == name);
+            return found.map_or(Type::Error, |(_, ty)| ty.clone());
+        }
         match self.local(name) {
             Some(local) => {
                 local.assigned = true;
@@ -4961,7 +5186,13 @@ impl<'a> Checker<'a> {
                     return Type::Error;
                 }
                 if mutable {
-                    return self.error(CheckErrorKind::BorrowValue, value_pos(target));
+                    let kind = match place_of(target) {
+                        Some((name, _)) if self.is_constant(name) => {
+                            CheckErrorKind::ChangeConstant(name.to_string())
+                        }
+                        _ => CheckErrorKind::BorrowValue,
+                    };
+                    return self.error(kind, value_pos(target));
                 }
                 self.resolved.temporaries.insert(pos);
                 ty
@@ -5544,6 +5775,90 @@ fn g() -> Option<bool> {{ let x: str = \"1\".to_int()?; Option::None }}"
         assert_eq!(
             warnings("loop { break Ok(1); } print(\"\");"),
             ["1:1: unused Result: an error in it is lost"]
+        );
+    }
+
+    #[test]
+    fn constants() {
+        for code in [
+            "fn f() -> int { B } const B: int = A * 2; const A: int = 1; f();",
+            "struct P { x: [int] } const P1: P = P { x: [1] }; const Q: P = P { ..P1 };",
+            "const A: [int] = [1, 2]; const B: int = A[0]; const C: [int] = A[..1];",
+            "const O: Option<int> = None; const E: [int] = []; const M: Map<str, int> = [:];",
+            "const R: Range = 0..3; const S: str = \"{R}\"; const T: (int, bool) = (-1, !true);",
+            "const F: fn(int) -> Option<int> = Some; const O: Option<int> = Some(1);",
+            "const A: [int] = [1]; let mut a = A; a.push(2); let r = &A; r.len();",
+        ] {
+            assert_eq!(errors(code), [""; 0], "{code}");
+        }
+        for (code, error) in [
+            ("const A: int = true;", "1:16: expected int, found bool"),
+            (
+                "const A: int = 1; const A: int = 2;",
+                "1:25: duplicate constant: A",
+            ),
+            ("fn A() {} const A: int = 2;", "1:17: duplicate constant: A"),
+            ("const A: int = A;", "1:7: constant A needs its own value"),
+            ("const A: int = 1; A = 2;", "1:19: cannot change constant A"),
+            (
+                "const A: int = 1; A += 2;",
+                "1:19: cannot change constant A",
+            ),
+            (
+                "const A: [int] = [1]; A[0] = 2;",
+                "1:23: cannot change constant A",
+            ),
+            (
+                "const A: Map<str, int> = [:]; A[\"b\"] = 2;",
+                "1:31: cannot change constant A",
+            ),
+            (
+                "const A: [[int]] = [[1]]; A[0].push(2);",
+                "1:32: cannot change constant A",
+            ),
+            (
+                "const A: [int] = [1]; fn f(a: &mut [int]) { a.pop(); } f(&mut A);",
+                "1:63: cannot change constant A",
+            ),
+        ] {
+            assert_eq!(errors(code), [error], "{code}");
+        }
+        // `C` needs a cycle but is not in it.
+        assert_eq!(
+            errors("const A: int = B; const B: int = A; const C: int = A;"),
+            [
+                "1:7: constant A needs its own value",
+                "1:25: constant B needs its own value"
+            ]
+        );
+    }
+
+    #[test]
+    fn values_of_constants() {
+        for (value, what) in [
+            ("f()", "call functions"),
+            ("print(1)", "call functions"),
+            ("[1].len()", "call functions"),
+            ("f", "use functions"),
+            ("|| 1", "use closures"),
+            ("&1", "use references"),
+            ("{ 1 }", "use blocks"),
+            ("if true { 1 } else { 2 }", "use 'if'"),
+            ("match 1 { _ => 1 }", "use 'match'"),
+            ("loop {}", "use loops"),
+            ("a = 1", "change variables"),
+        ] {
+            let code = format!("fn f() -> int {{ 1 }} const A: int = {value};");
+            let found = errors(&code);
+            let error = format!(": the value of a constant cannot {what}");
+            assert!(found.len() == 1 && found[0].ends_with(&error), "{found:?}");
+        }
+        assert_eq!(
+            errors("const A: [int] = [f(), 1 + g()]; fn f() {} fn g() {}"),
+            [
+                "1:19: the value of a constant cannot call functions",
+                "1:28: the value of a constant cannot call functions"
+            ]
         );
     }
 

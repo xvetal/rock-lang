@@ -705,6 +705,15 @@ pub fn name_id(name: &str) -> Option<usize> {
     id[..end].parse().ok()
 }
 
+// `const WIDTH: int = 80;`
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConstDecl {
+    pub name: String,
+    pub pos: Pos,
+    pub ty: Type,
+    pub value: Expr,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stmt {
     Let {
@@ -724,6 +733,7 @@ pub enum Stmt {
         value: Expr,
         else_branch: Option<Expr>,
     },
+    Const(ConstDecl),
     Fn(FnDecl),
     Struct(StructDecl),
     Enum(EnumDecl),
@@ -742,7 +752,12 @@ impl Stmt {
                 value, else_branch, ..
             } => value.mentions(name) || else_branch.as_ref().is_some_and(|e| e.mentions(name)),
             Stmt::Expr(expr) => expr.mentions(name),
-            Stmt::Fn(_) | Stmt::Struct(_) | Stmt::Enum(_) | Stmt::Impl(_) | Stmt::Trait(_) => false,
+            Stmt::Const(_)
+            | Stmt::Fn(_)
+            | Stmt::Struct(_)
+            | Stmt::Enum(_)
+            | Stmt::Impl(_)
+            | Stmt::Trait(_) => false,
         }
     }
 }
@@ -761,6 +776,14 @@ pub struct Program {
 }
 
 impl Program {
+    pub fn constants(&self) -> Vec<&ConstDecl> {
+        let constants = self.stmts.iter().filter_map(|stmt| match stmt {
+            Stmt::Const(decl) => Some(decl),
+            _ => None,
+        });
+        constants.collect()
+    }
+
     // The functions and methods declared in the program, with the names
     // they are called by.
     pub fn functions(&self) -> Vec<(String, &FnDecl)> {

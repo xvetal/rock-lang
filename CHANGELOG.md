@@ -2,7 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+- Constants such as `const WIDTH: int = 80;`, which functions see too, in the whole file and with `pub` in others, as `geo::WIDTH`; the value can have literals, operators, arrays, maps, tuples, structs, variants of enums and other constants, and is found once, before the program starts
+- `PI` and `E` in `std::math`
+
 ### Changed
+- `const` is now a keyword, so it can no longer be a name
 - All messages name `Some`, `None`, `Ok` and `Err` without their enum, as in `Some expects 1 argument, got 2`, and `print(Some)` writes `<fn Some>`
 
 ## [0.35.0] - 2026-12-27

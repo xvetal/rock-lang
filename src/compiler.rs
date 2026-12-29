@@ -18,6 +18,8 @@ pub struct Scope {
     // The name of each function with its place in the machine. A method that
     // a type takes from a trait is another name of the function there.
     functions: Vec<(String, usize)>,
+    // The constants, in their order in the machine.
+    constants: Vec<String>,
     structs: Vec<Rc<StructDef>>,
     enums: Vec<Rc<EnumDef>>,
 }
@@ -68,14 +70,29 @@ pub fn compile(program: &Program, resolved: &Resolved, scope: &Scope) -> Bytecod
         })),
         _ => None,
     }));
+    let decls_of_constants = program.constants();
+    let order = (resolved.constants.iter()).map(|&i| decls_of_constants[i]);
+    let mut constants = scope.constants.clone();
+    constants.extend(order.clone().map(|decl| decl.name.clone()));
+    let declared = Declarations {
+        functions: &names,
+        constants: &constants,
+        structs: &structs,
+        enums: &enums,
+        resolved,
+    };
     let mut functions: Vec<_> = decls
         .iter()
-        .map(|(name, decl)| function(name, decl, &names, &structs, &enums, resolved))
+        .map(|(name, decl)| function(name, decl, declared))
         .collect();
     functions.extend(constructors);
 
-    let mut compiler = Compiler::new(&names, &structs, &enums, resolved, scope.locals.clone());
+    let mut compiler = Compiler::new(declared, scope.locals.clone());
     compiler.refs = scope.refs.clone();
+    for decl in order {
+        compiler.expr(&decl.value);
+        compiler.chunk.emit(Op::DefineConstant, decl.pos);
+    }
     compiler.stmts(&program.stmts);
     if let Some(expr) = &program.expr {
         compiler.expr(expr);
@@ -88,6 +105,7 @@ pub fn compile(program: &Program, resolved: &Resolved, scope: &Scope) -> Bytecod
         locals: compiler.locals,
         refs: compiler.refs,
         functions: names,
+        constants,
         structs,
         enums,
     };
@@ -98,16 +116,9 @@ pub fn compile(program: &Program, resolved: &Resolved, scope: &Scope) -> Bytecod
     }
 }
 
-fn function(
-    name: &str,
-    decl: &FnDecl,
-    names: &[(String, usize)],
-    structs: &[Rc<StructDef>],
-    enums: &[Rc<EnumDef>],
-    resolved: &Resolved,
-) -> Rc<Function> {
+fn function(name: &str, decl: &FnDecl, declared: Declarations) -> Rc<Function> {
     let params = decl.params.iter().map(|p| p.name.clone()).collect();
-    let mut compiler = Compiler::new(names, structs, enums, resolved, params);
+    let mut compiler = Compiler::new(declared, params);
     compiler.refs = (0..decl.params.len())
         .filter(|&slot| matches!(decl.params[slot].ty, Type::Ref { .. }))
         .collect();
@@ -149,11 +160,18 @@ fn constructor(def: &Rc<EnumDef>, variant: usize, count: usize, pos: Pos) -> Rc<
 const RESOLVED: &str = "the checker resolves every name";
 const NOT_A_PLACE: &str = "a slice or a method result is never assigned to";
 
-struct Compiler<'a> {
+// What the whole program declares.
+#[derive(Clone, Copy)]
+struct Declarations<'a> {
     functions: &'a [(String, usize)],
+    constants: &'a [String],
     structs: &'a [Rc<StructDef>],
     enums: &'a [Rc<EnumDef>],
     resolved: &'a Resolved,
+}
+
+struct Compiler<'a> {
+    declared: Declarations<'a>,
     chunk: Chunk,
     locals: Vec<String>,
     // The slots of the parameters and variables that hold a reference.
@@ -260,18 +278,9 @@ fn ways<'p>(
 }
 
 impl<'a> Compiler<'a> {
-    fn new(
-        functions: &'a [(String, usize)],
-        structs: &'a [Rc<StructDef>],
-        enums: &'a [Rc<EnumDef>],
-        resolved: &'a Resolved,
-        locals: Vec<String>,
-    ) -> Self {
+    fn new(declared: Declarations<'a>, locals: Vec<String>) -> Self {
         Self {
-            functions,
-            structs,
-            enums,
-            resolved,
+            declared,
             chunk: Chunk::default(),
             locals,
             refs: Vec::new(),
@@ -337,7 +346,12 @@ impl<'a> Compiler<'a> {
                     self.expr(expr);
                     self.chunk.emit(Op::Pop, expr.pos);
                 }
-                Stmt::Fn(_) | Stmt::Struct(_) | Stmt::Enum(_) | Stmt::Impl(_) | Stmt::Trait(_) => {}
+                Stmt::Const(_)
+                | Stmt::Fn(_)
+                | Stmt::Struct(_)
+                | Stmt::Enum(_)
+                | Stmt::Impl(_)
+                | Stmt::Trait(_) => {}
             }
         }
     }
@@ -372,8 +386,11 @@ impl<'a> Compiler<'a> {
         if let Some(slot) = self.local(name) {
             return Some(Op::GetLocal(slot));
         }
-        if let Some((_, place)) = self.functions.iter().rfind(|(f, _)| f == name) {
+        if let Some((_, place)) = self.declared.functions.iter().rfind(|(f, _)| f == name) {
             return Some(Op::Function(*place));
+        }
+        if let Some(place) = self.declared.constants.iter().rposition(|c| c == name) {
+            return Some(Op::GetConstant(place));
         }
         // Only a variant without fields is not a function.
         let (def, variant) = self.variant(name)?;
@@ -387,7 +404,7 @@ impl<'a> Compiler<'a> {
     // The enum of a variant such as `Shape::Circle`, and its place there.
     fn variant(&self, name: &str) -> Option<(&'a Rc<EnumDef>, usize)> {
         let (ty, name) = name.split_once("::")?;
-        let def = self.enums.iter().find(|def| def.name == ty)?;
+        let def = self.declared.enums.iter().find(|def| def.name == ty)?;
         let variant = def.variants.iter().position(|(v, _)| v == name)?;
         Some((def, variant))
     }
@@ -429,7 +446,7 @@ impl<'a> Compiler<'a> {
                 }
                 // A reference to the `fn mut` lets the call keep the copies
                 // it changes.
-                if self.resolved.changing_calls.contains(&pos) {
+                if self.declared.resolved.changing_calls.contains(&pos) {
                     self.borrow(callee, pos);
                 } else {
                     self.expr(callee);
@@ -443,13 +460,13 @@ impl<'a> Compiler<'a> {
                 self.temps -= args.len() + 1;
                 self.chunk.emit(Op::Call(args.len()), pos);
                 self.drop_temporaries(outer, pos);
-                if self.resolved.ref_calls.contains(&pos) && !keep_ref {
+                if self.declared.resolved.ref_calls.contains(&pos) && !keep_ref {
                     self.chunk.emit(Op::Load, pos);
                 }
             }
             // Outside of an argument, as in `(&mut a).x`, a reference is only
             // read through, so `&f()` is the value of `f()`.
-            ExprKind::Ref { target, .. } if self.resolved.temporaries.contains(&pos) => {
+            ExprKind::Ref { target, .. } if self.declared.resolved.temporaries.contains(&pos) => {
                 self.expr(target);
             }
             ExprKind::Ref { target, .. } => {
@@ -514,14 +531,14 @@ impl<'a> Compiler<'a> {
             }
             ExprKind::Struct { name, fields, base } => {
                 let variant = self.variant(name);
-                let def = self.structs.iter().find(|def| &def.name == name);
+                let def = self.declared.structs.iter().find(|def| &def.name == name);
                 let names = match variant {
                     Some((def, variant)) => &def.variants[variant].1,
                     None => &def.expect(RESOLVED).fields,
                 };
                 let mut places = Vec::new();
                 for (field, field_pos, value) in fields {
-                    if self.resolved.ref_fields.contains_key(field_pos) {
+                    if self.declared.resolved.ref_fields.contains_key(field_pos) {
                         self.arg(value);
                     } else {
                         self.expr(value);
@@ -641,7 +658,7 @@ impl<'a> Compiler<'a> {
             ExprKind::Closure { params, body, .. } => self.closure(params, body, pos),
             ExprKind::Try(operand) => {
                 self.expr(operand);
-                let ok = *self.resolved.tries.get(&pos).expect(RESOLVED);
+                let ok = *self.declared.resolved.tries.get(&pos).expect(RESOLVED);
                 let to_value = self.chunk.emit(Op::Try { ok, target: 0 }, pos);
                 self.chunk.emit(Op::Return, pos);
                 self.chunk.patch_jump(to_value);
@@ -779,15 +796,14 @@ impl<'a> Compiler<'a> {
     // The captured variables go first among the locals of the closure,
     // followed by its parameters.
     fn closure(&mut self, params: &[Param], body: &Expr, pos: Pos) {
-        let captures = &self.resolved.closures[&pos];
+        let captures = &self.declared.resolved.closures[&pos];
         for name in captures {
             let op = self.lookup(name).expect(RESOLVED);
             self.chunk.emit(op, pos);
         }
         let mut locals = captures.clone();
         locals.extend(params.iter().map(|p| p.name.clone()));
-        let (functions, structs, enums) = (self.functions, self.structs, self.enums);
-        let mut compiler = Compiler::new(functions, structs, enums, self.resolved, locals);
+        let mut compiler = Compiler::new(self.declared, locals);
         compiler.refs = (0..params.len())
             .filter(|&i| matches!(params[i].ty, Type::Ref { .. }))
             .map(|i| captures.len() + i)
@@ -808,7 +824,12 @@ impl<'a> Compiler<'a> {
     // `total` tells, needs no tests in its last way, which is all that is
     // left when the others fail.
     fn pattern(&mut self, slot: usize, pattern: &Pattern, total: bool) -> Vec<usize> {
-        let ways = ways(pattern, &[], vec![Way::default()], &self.resolved.fields);
+        let ways = ways(
+            pattern,
+            &[],
+            vec![Way::default()],
+            &self.declared.resolved.fields,
+        );
         // Every way binds the same names, and binds them in this order, so
         // the variables take the same slots whichever way fits.
         let mut names: Vec<&str> = Vec::new();
@@ -902,7 +923,8 @@ impl<'a> Compiler<'a> {
     fn for_loop(&mut self, var: &str, iter: &Expr, body: &Block, pos: Pos) {
         let outer = self.locals.len();
         self.expr(iter);
-        let (array, inclusive) = match self.resolved.loops.get(&iter.pos).expect(RESOLVED) {
+        let (array, inclusive) = match self.declared.resolved.loops.get(&iter.pos).expect(RESOLVED)
+        {
             Iteration::Range => {
                 self.chunk.emit(Op::Bounds, iter.pos);
                 self.define_hidden(iter.pos);
@@ -1009,10 +1031,14 @@ impl<'a> Compiler<'a> {
     // call returns, or one in a field, as in `w.r`.
     fn ref_call(&self, value: &Expr) -> bool {
         match &value.kind {
-            ExprKind::Call { .. } => self.resolved.ref_calls.contains(&value.pos),
+            ExprKind::Call { .. } => self.declared.resolved.ref_calls.contains(&value.pos),
             ExprKind::Access { path, .. } => match path.last() {
-                Some((pos, Access::Method { .. })) => self.resolved.ref_calls.contains(pos),
-                Some((pos, Access::Field(_))) => self.resolved.ref_fields.contains_key(pos),
+                Some((pos, Access::Method { .. })) => {
+                    self.declared.resolved.ref_calls.contains(pos)
+                }
+                Some((pos, Access::Field(_))) => {
+                    self.declared.resolved.ref_fields.contains_key(pos)
+                }
                 _ => false,
             },
             _ => false,
@@ -1037,7 +1063,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn borrow(&mut self, target: &Expr, pos: Pos) {
-        if self.resolved.temporaries.contains(&pos) {
+        if self.declared.resolved.temporaries.contains(&pos) {
             self.expr(target);
             self.borrow_temporary(pos);
             return;
@@ -1138,7 +1164,8 @@ impl<'a> Compiler<'a> {
                 };
                 self.method(target, &path[..i], args, *pos);
                 let rest = &path[i + 1..];
-                if self.resolved.ref_calls.contains(pos) && !(keep_ref && rest.is_empty()) {
+                if self.declared.resolved.ref_calls.contains(pos) && !(keep_ref && rest.is_empty())
+                {
                     self.chunk.emit(Op::Load, *pos);
                 }
                 rest
@@ -1153,7 +1180,7 @@ impl<'a> Compiler<'a> {
             let op = match step {
                 Access::Index(index) => {
                     self.expr(index);
-                    if self.resolved.slices.contains(pos) {
+                    if self.declared.resolved.slices.contains(pos) {
                         Op::SliceBy
                     } else {
                         Op::Index
@@ -1177,7 +1204,7 @@ impl<'a> Compiler<'a> {
             self.temps -= 1;
             self.chunk.emit(op, *pos);
             let last = i + 1 == rest.len();
-            if self.resolved.ref_fields.contains_key(pos) && !(keep_ref && last) {
+            if self.declared.resolved.ref_fields.contains_key(pos) && !(keep_ref && last) {
                 self.chunk.emit(Op::Load, *pos);
             }
         }
@@ -1189,8 +1216,8 @@ impl<'a> Compiler<'a> {
     fn returned_receiver(&self, target: &Expr, path: &[(Pos, Access)]) -> bool {
         match path.last() {
             None => self.ref_call(target),
-            Some((pos, Access::Method { .. })) => self.resolved.ref_calls.contains(pos),
-            Some((pos, Access::Field(_))) => self.resolved.ref_fields.contains_key(pos),
+            Some((pos, Access::Method { .. })) => self.declared.resolved.ref_calls.contains(pos),
+            Some((pos, Access::Field(_))) => self.declared.resolved.ref_fields.contains_key(pos),
             Some(_) => false,
         }
     }
@@ -1226,7 +1253,7 @@ impl<'a> Compiler<'a> {
 
     // `target` and `path` lead to the value the method is called on.
     fn method(&mut self, target: &Expr, path: &[(Pos, Access)], args: &[Expr], pos: Pos) {
-        let resolved = self.resolved;
+        let resolved = self.declared.resolved;
         let outer = self.locals.len();
         let op = match resolved.methods.get(&pos).expect(RESOLVED) {
             method @ (Method::User { .. } | Method::Trait { .. }) => {
@@ -1355,12 +1382,12 @@ impl<'a> Compiler<'a> {
     }
 
     fn builtin_enum(&self, name: &str) -> Rc<EnumDef> {
-        let found = self.enums.iter().find(|def| def.name == name);
+        let found = self.declared.enums.iter().find(|def| def.name == name);
         Rc::clone(found.expect("the prelude declares it"))
     }
 
     fn field(&self, pos: Pos) -> usize {
-        *self.resolved.fields.get(&pos).expect(RESOLVED)
+        *self.declared.resolved.fields.get(&pos).expect(RESOLVED)
     }
 
     // Leaves the indexes on the stack, counted in `temps`.
@@ -1381,7 +1408,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn index_step(&self, pos: Pos) -> Step {
-        if self.resolved.keys.contains(&pos) {
+        if self.declared.resolved.keys.contains(&pos) {
             Step::Key
         } else {
             Step::Index
@@ -1515,7 +1542,7 @@ impl<'a> Compiler<'a> {
                 }
                 Step::Field(place) => {
                     self.chunk.emit(Op::Field(*place), *step_pos);
-                    if self.resolved.ref_fields.contains_key(step_pos) {
+                    if self.declared.resolved.ref_fields.contains_key(step_pos) {
                         self.chunk.emit(Op::Load, *step_pos);
                     }
                 }
@@ -1672,6 +1699,21 @@ mod tests {
                 Op::Unit,
                 Op::Jump(7),
                 Op::Unit
+            ]
+        );
+    }
+
+    #[test]
+    fn constants_go_first_in_the_order_they_need() {
+        assert_eq!(
+            code("A; const A: int = B; const B: int = 1;"),
+            [
+                Op::Int(1),
+                Op::DefineConstant,
+                Op::GetConstant(0),
+                Op::DefineConstant,
+                Op::GetConstant(1),
+                Op::Pop,
             ]
         );
     }

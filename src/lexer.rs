@@ -10,6 +10,7 @@ pub enum Token {
     Char(char),
     Ident(String),
     Let,
+    Const,
     Mut,
     True,
     False,
@@ -102,6 +103,7 @@ impl fmt::Display for Token {
             Token::Char(c) => write!(f, "{c:?}"),
             Token::Ident(name) => write!(f, "{name}"),
             Token::Let => write!(f, "let"),
+            Token::Const => write!(f, "const"),
             Token::Mut => write!(f, "mut"),
             Token::True => write!(f, "true"),
             Token::False => write!(f, "false"),
@@ -350,6 +352,7 @@ fn lex(
                 }
                 match name.as_str() {
                     "let" => Token::Let,
+                    "const" => Token::Const,
                     "mut" => Token::Mut,
                     "true" => Token::True,
                     "false" => Token::False,
@@ -659,6 +662,7 @@ mod tests {
     #[test]
     fn let_keyword() {
         assert_eq!(tokens("let"), Ok(vec![Token::Let, Token::Eof]));
+        assert_eq!(tokens("const"), Ok(vec![Token::Const, Token::Eof]));
         assert_eq!(tokens("mut"), Ok(vec![Token::Mut, Token::Eof]));
     }
 

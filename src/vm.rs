@@ -25,6 +25,7 @@ pub struct Vm<W: Write> {
     locals: Vec<Value>,
     frames: Vec<Frame>,
     functions: Vec<Rc<Function>>,
+    constants: Vec<Value>,
     // The places in `functions` of those in `impl` blocks and traits, by the
     // names of the type or the trait and the function.
     methods: HashMap<String, HashMap<String, usize>>,
@@ -50,6 +51,7 @@ impl<W: Write> Vm<W> {
             locals: Vec::new(),
             frames: Vec::new(),
             functions: Vec::new(),
+            constants: Vec::new(),
             methods: HashMap::new(),
         }
     }
@@ -72,6 +74,7 @@ impl<W: Write> Vm<W> {
     pub fn run(&mut self, bytecode: &Bytecode) -> Result<Value, RuntimeError> {
         let locals = self.locals.len();
         let functions = self.functions.len();
+        let constants = self.constants.len();
         for function in &bytecode.functions {
             if let Some((ty, name)) = function.name.split_once("::") {
                 let methods = self.methods.entry(ty.to_string()).or_default();
@@ -92,6 +95,7 @@ impl<W: Write> Vm<W> {
             self.frames.clear();
             self.locals.truncate(locals);
             self.functions.truncate(functions);
+            self.constants.truncate(constants);
             for methods in self.methods.values_mut() {
                 methods.retain(|_, index| *index < functions);
             }
@@ -128,6 +132,11 @@ impl<W: Write> Vm<W> {
                 Op::GetLocal(slot) => self.stack.push(self.locals[frame.locals + slot].clone()),
                 Op::SetLocal(slot) => self.locals[frame.locals + slot] = self.pop(),
                 Op::DropLocals(count) => self.locals.truncate(self.locals.len() - count),
+                Op::DefineConstant => {
+                    let value = self.pop();
+                    self.constants.push(value);
+                }
+                Op::GetConstant(place) => self.stack.push(self.constants[place].clone()),
                 Op::Unary(op) => {
                     let value = self.pop();
                     self.stack.push(unary(&op, value).map_err(at)?);
@@ -3351,6 +3360,32 @@ Ok("y\n")
             ),
             "<fn Some>\n<fn Option::Some>\n"
         );
+    }
+
+    #[test]
+    fn constants() {
+        assert_eq!(
+            output(
+                "print(area());
+                 fn area() -> int { let c = |x: int| x * SIDE; c(SIDE) }
+                 const DAYS: [str] = [\"mon\", \"day {SIDE}\"];
+                 const SIDE: int = 3 + 1;
+                 let mut days = DAYS;
+                 days.push(\"new\");
+                 fn count(a: &[str]) -> int { a.len() }
+                 print([days.len(), DAYS.len(), count(&DAYS)]);
+                 print(DAYS[1]);
+                 struct P { x: int }
+                 impl P { fn get(&self) -> int { self.x } }
+                 const P1: P = P { x: SIDE };
+                 print(P1.get() + P1.x);
+                 match 4 { n if n == SIDE => print(\"side\"), _ => {} }"
+            ),
+            "16\n[3, 2, 2]\nday 4\n8\nside\n"
+        );
+        let result = run("print(1); const A: int = 1 / 0;");
+        assert_eq!(result.0.unwrap_err().to_string(), "1:28: division by zero");
+        assert_eq!(result.1, "");
     }
 
     #[test]

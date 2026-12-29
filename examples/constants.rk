@@ -1,0 +1,24 @@
+// Functions see constants, unlike variables.
+const WIDTH: int = 24;
+const HALF: int = WIDTH / 2;
+const MARKS: [str] = ["-", "=", "#"];
+
+fn line(level: int) -> str {
+    let mut s = "";
+    for _ in 0..WIDTH {
+        s = s + MARKS[level];
+    }
+    s
+}
+
+fn centered(text: str) -> str {
+    let mut s = "";
+    while s.len() + text.len() / 2 < HALF {
+        s.push(' ');
+    }
+    s + text
+}
+
+print(line(1));
+print(centered("constants"));
+print(line(0));

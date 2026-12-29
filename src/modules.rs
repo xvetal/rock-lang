@@ -707,6 +707,8 @@ let _c: Circle = circle::Circle { r: 1 };",
             "math::gcd(12, 18) == 6 && math::gcd(-12, 18) == 6 && math::gcd(12, -18) == 6",
             "math::gcd(0, 0) == 0 && math::gcd(0, -4) == 4 && math::gcd(7, 0) == 7",
             "math::gcd(-9223372036854775808, -1) == 1",
+            "math::PI > 3.14159 && math::PI < 3.1416",
+            "math::E > 2.71828 && math::E < 2.71829",
         ]);
     }
 
@@ -1090,7 +1092,7 @@ fn f<T: a::Hidden>(t: T) {}\nprint(\"{a::helper()}\");",
 
     #[test]
     fn misplaced_pub() {
-        let error = "'pub' must come before 'fn', 'struct', 'enum' or 'trait'";
+        let error = "'pub' must come before 'const', 'fn', 'struct', 'enum' or 'trait'";
         for code in ["pub let a = 1;", "pub impl P {}", "pub 1;", "pub use geo;"] {
             assert_eq!(errors(code), [format!("1:1: {error}")], "{code}");
             let module = [("a.rk", code)];
@@ -1329,6 +1331,83 @@ print(t == s);";
             errors("use geo;\nimpl geo::Point { fn new() -> int { 1 } }"),
             ["2:22: duplicate function: Point::new"]
         );
+    }
+
+    #[test]
+    fn constants() {
+        let geo = [(
+            "geo.rk",
+            "pub const WIDTH: int = HALF * 2;
+const HALF: int = 40;
+pub fn half() -> int { HALF }",
+        )];
+        let code = "use geo; use geo::{WIDTH, WIDTH as W}; const HALF: int = 1;
+            print([geo::WIDTH, WIDTH, W, geo::half(), HALF]);";
+        assert_eq!(run(code, &geo).unwrap(), "[80, 80, 80, 40, 1]\n");
+        for (code, error) in [
+            ("use geo; geo::HALF;", "1:15: HALF is private in module geo"),
+            (
+                "use geo; geo::WIDTH = 1;",
+                "1:10: cannot change constant WIDTH",
+            ),
+            (
+                "use geo; match 5 { geo::WIDTH => 1, _ => 2 };",
+                "1:20: geo::WIDTH is a constant",
+            ),
+            (
+                "use geo::WIDTH; let WIDTH = 1;",
+                "1:21: WIDTH is a constant",
+            ),
+            (
+                "use geo::WIDTH; const WIDTH: int = 1;",
+                "1:10: WIDTH is already declared",
+            ),
+        ] {
+            assert_eq!(run(code, &geo).unwrap_err(), [error], "{code}");
+        }
+        assert_eq!(
+            run("use a; a::X;", &[("a.rk", "pub const X: int = 1 / 0;")]).unwrap_err(),
+            ["a.rk:1:22: division by zero"]
+        );
+    }
+
+    #[test]
+    fn variables_cannot_have_names_of_constants() {
+        for code in [
+            "let A = 1;",
+            "let mut A = 1;",
+            "let (A, _) = (1, 2);",
+            "fn f(A: int) {}",
+            "|A: int| 1;",
+            "for A in 0..3 {}",
+            "match 1 { A => 1 };",
+            "if let Some(A) = Some(1) {}",
+            "struct P { A: int } let P { A } = P { A: 1 };",
+        ] {
+            let found = errors(&format!("{code} const A: int = 5;"));
+            assert!(found.len() == 1 && found[0].ends_with(": A is a constant"));
+        }
+        let own = "const A: int = 1; { fn A() -> int { 7 } print(A()); }";
+        assert_eq!(output(own), "7\n");
+    }
+
+    #[test]
+    fn constants_in_repl() {
+        repl(&[
+            ("const A: int = 2;", &[], Ok("()")),
+            ("fn f() -> int { A }", &[], Ok("()")),
+            ("const B: int = 1 / 0;", &[], Err("1:18: division by zero")),
+            ("B", &[], Err("1:1: undefined variable: B")),
+            ("const A: int = 3;", &[], Ok("()")),
+            ("const B: int = A + 1;", &[], Ok("()")),
+            ("[f(), A, B]", &[], Ok("[2, 3, 4]")),
+            ("let A = 1;", &[], Err("1:5: A is a constant")),
+            ("let v = 1;", &[], Ok("()")),
+            ("const v: int = 9;", &[], Ok("()")),
+            ("v", &[], Ok("9")),
+            ("fn A() -> int { 6 }", &[], Ok("()")),
+            ("A()", &[], Ok("6")),
+        ]);
     }
 
     #[test]
