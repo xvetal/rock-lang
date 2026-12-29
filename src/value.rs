@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use crate::ast::written;
 use crate::chunk::Function;
-use crate::lexer::write_float;
+use crate::lexer::{Fill, Format, write_float};
 use crate::prelude::short_name;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -167,6 +167,48 @@ impl fmt::Display for Value {
             Value::Closure(_) => write!(f, "<closure>"),
             Value::Ref(_) => write!(f, "<ref>"),
         }
+    }
+}
+
+impl Value {
+    // The value as `{x:8.2}` in a string writes it.
+    pub fn formatted(&self, format: Format) -> String {
+        let text = match (self, format.decimals) {
+            (Value::Float(x), Some(decimals)) => fixed(*x, decimals),
+            _ => self.to_string(),
+        };
+        let missing = format.width.saturating_sub(text.chars().count());
+        let is_number = matches!(self, Value::Int(_) | Value::Float(_));
+        match format.fill {
+            Some(Fill::Zeros) => {
+                let digits = text.trim_start_matches('-');
+                let sign = &text[..text.len() - digits.len()];
+                format!("{sign}{}{digits}", "0".repeat(missing))
+            }
+            Some(Fill::Before) => " ".repeat(missing) + &text,
+            None if is_number => " ".repeat(missing) + &text,
+            Some(Fill::After) | None => text + &" ".repeat(missing),
+        }
+    }
+}
+
+// `x` with this many digits after the dot. A half goes away from zero, as in
+// `round`, and there is no minus before zeros.
+fn fixed(x: f64, decimals: usize) -> String {
+    // Whether `x` is exactly between two results. A float whose last digit is
+    // at place n after the dot in binary has it at place n in decimal too, so
+    // `x` is then odd in units of the next binary place.
+    let halves = x.abs() * 2f64.powi(decimals as i32 + 1);
+    // `format!` takes a half to the even digit, but the next float is above it.
+    let x = if halves % 2.0 == 1.0 {
+        f64::from_bits(x.to_bits() + 1)
+    } else {
+        x
+    };
+    let text = format!("{x:.decimals$}");
+    match text.strip_prefix('-') {
+        Some(zeros) if zeros.chars().all(|c| matches!(c, '0' | '.')) => zeros.to_string(),
+        _ => text,
     }
 }
 

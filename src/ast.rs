@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::lexer::Pos;
+use crate::lexer::{Format, Pos};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum BinaryOp {
@@ -69,6 +69,11 @@ pub enum ExprKind {
     // `"a{x}b"` as the parts `"a"`, `x` and `"b"`, each written as `print`
     // writes it.
     Interp(Vec<Expr>),
+    // `x:8.2` in `"{x:8.2}"`. The expression is at the colon.
+    Formatted {
+        value: Box<Expr>,
+        format: Format,
+    },
     // `["a": 1, "b": 2]`, or `[:]` without entries.
     Map(Vec<(Expr, Expr)>),
     // `start..end`, or `start..=end` with `inclusive`.
@@ -208,6 +213,7 @@ impl Expr {
                 target: operand, ..
             }
             | ExprKind::Deref(operand)
+            | ExprKind::Formatted { value: operand, .. }
             | ExprKind::Try(operand)
             | ExprKind::Return(Some(operand))
             | ExprKind::Break(Some(operand))

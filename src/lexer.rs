@@ -61,6 +61,8 @@ pub enum Token {
     Comma,
     Colon,
     ColonColon,
+    // `:8.2` before the `}` of `{x:8.2}` in a string.
+    Format(Format),
     Arrow,
     FatArrow,
     LParen,
@@ -100,6 +102,7 @@ impl fmt::Display for Token {
                 }
                 write!(f, "\"")
             }
+            Token::Format(format) => write!(f, "{format}"),
             Token::Char(c) => write!(f, "{c:?}"),
             Token::Ident(name) => write!(f, "{name}"),
             Token::Let => write!(f, "let"),
@@ -203,6 +206,46 @@ impl fmt::Display for Pos {
     }
 }
 
+// How `{x:<8.2}` in a string writes `x`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Format {
+    pub fill: Option<Fill>,
+    // At least this many characters, or any number for 0.
+    pub width: usize,
+    // How many digits a float has after the dot.
+    pub decimals: Option<usize>,
+}
+
+// What fills the width.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Fill {
+    // `<`, which has spaces after the value.
+    After,
+    // `>`, which has them before it.
+    Before,
+    // `0`, which has zeros between the sign and the digits.
+    Zeros,
+}
+
+impl fmt::Display for Format {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let fill = match self.fill {
+            Some(Fill::After) => "<",
+            Some(Fill::Before) => ">",
+            Some(Fill::Zeros) => "0",
+            None => "",
+        };
+        write!(f, ":{fill}")?;
+        if self.width > 0 {
+            write!(f, "{}", self.width)?;
+        }
+        match self.decimals {
+            Some(n) => write!(f, ".{n}"),
+            None => Ok(()),
+        }
+    }
+}
+
 // A part of an interpolated string. The tokens of `{expr}` are those of
 // `expr` followed by its closing `}`, so that the parser can tell
 // `"{a b}"` from `"{a}"`.
@@ -287,6 +330,15 @@ fn lex(
             ';' => Token::Semicolon,
             ',' => Token::Comma,
             ':' if eat(chars, pos, ':') => Token::ColonColon,
+            ':' if braces == 0 && string.is_some() => match format_text(chars) {
+                Some(text) => {
+                    for c in text.chars() {
+                        eat(chars, pos, c);
+                    }
+                    Token::Format(format(&text, start)?)
+                }
+                None => Token::Colon,
+            },
             ':' => Token::Colon,
             '(' => Token::LParen,
             ')' => Token::RParen,
@@ -456,6 +508,48 @@ fn prefixed_digits(
         _ if text.is_empty() => Err(format!("{pos}: expected digits after '0{letter}'")),
         _ => Ok(text),
     }
+}
+
+// The format that comes next if it is all that is left before `}`. It is read
+// at once, as `5.10` would be the number 5.1.
+fn format_text(chars: &Peekable<Chars>) -> Option<String> {
+    let text: String = chars.clone().take_while(|&c| c != '}').collect();
+    let size = text.strip_prefix(['<', '>', '0']);
+    let (width, decimals) = match size.unwrap_or(&text).split_once('.') {
+        Some((width, decimals)) => (width, Some(decimals)),
+        None => (size.unwrap_or(&text), None),
+    };
+    let is_number = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+    let has_width = is_number(width) && !width.starts_with('0');
+    let fits = match decimals {
+        Some(decimals) => is_number(decimals) && (has_width || width.is_empty() && size.is_none()),
+        None => has_width,
+    };
+    fits.then_some(text)
+}
+
+// The format of `text`, which `format_text` gave.
+fn format(text: &str, pos: Pos) -> Result<Format, String> {
+    let fill = match text.chars().next() {
+        Some('<') => Some(Fill::After),
+        Some('>') => Some(Fill::Before),
+        Some('0') => Some(Fill::Zeros),
+        _ => None,
+    };
+    let size = if fill.is_some() { &text[1..] } else { text };
+    let (width, decimals) = size.split_once('.').unwrap_or((size, ""));
+    let number = |digits: &str| match digits.parse() {
+        Ok(n) if n <= 100 => Ok(n),
+        _ => Err(format!(
+            "{pos}: a width or a number of digits can be at most 100"
+        )),
+    };
+    let some = |digits: &str| (!digits.is_empty()).then(|| number(digits)).transpose();
+    Ok(Format {
+        fill,
+        width: some(width)?.unwrap_or(0),
+        decimals: some(decimals)?,
+    })
 }
 
 // Whether a dot and a digit come next, unlike in `1..2` and `1.to_str()`.
@@ -1208,6 +1302,20 @@ mod tests {
     fn interpolation_counts_braces() {
         let token = &tokens(r#""{ {1} } }""#).unwrap()[0];
         assert_eq!(token.to_string(), r#""{{ 1 } } }""#);
+    }
+
+    #[test]
+    fn formats_in_strings() {
+        for code in ["\"{x:8}\"", "\"{x:<8.10}\"", "\"a{x:05}b{y:.0}\""] {
+            assert_eq!(
+                tokens(code).unwrap()[0].to_string(),
+                code.replace(':', " :").replace('}', " }")
+            );
+        }
+        for size in ["101", ".101", "99999999999999999999999"] {
+            let error = "1:4: a width or a number of digits can be at most 100";
+            assert_eq!(tokens(&format!("\"{{x:{size}}}\"")), Err(error.to_string()));
+        }
     }
 
     #[test]

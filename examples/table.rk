@@ -1,0 +1,11 @@
+// Prints a table, where a format after `:` gives each column its width.
+fn time(minutes: int) -> str { "{minutes / 60:02}:{minutes % 60:02}" }
+
+let items = [("tea", 3.5, 95), ("coffee", 12.0, 610), ("cocoa", 7.255, 1435)];
+let mut total = 0.0;
+print("{"name":8}|{"price":>8}|{"time":>6}");
+for (name, price, minutes) in items {
+    print("{name:8}|{price:8.2}|{time(minutes):>6}");
+    total += price;
+}
+print("{"total":8}|{total:8.2}|");

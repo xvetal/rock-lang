@@ -7,7 +7,7 @@ use crate::ast::{
     Type, UnaryOp, is_builtin_trait, is_call, name_id, part_of, qualified_name, written,
 };
 use crate::coverage::{Case, Cases, Pat, Search, Witness};
-use crate::lexer::Pos;
+use crate::lexer::{Fill, Pos};
 use crate::prelude::{
     ARGS, OPTION, PANIC, PRINT, READ_FILE, READ_LINE, RESULT, WRITE_FILE, short_name,
 };
@@ -35,6 +35,12 @@ pub enum CheckErrorKind {
     ConstantCycle(String),
     // What the value of a constant cannot do.
     ConstantValue(&'static str),
+    // The type of `x` in `{x:.2}` or `{x:08}`.
+    NotAFloat {
+        decimals: usize,
+        found: Type,
+    },
+    ZerosBefore(Type),
     CallImmutable(String),
     CaptureRef(String),
     NestedBorrowing(Type),
@@ -309,6 +315,12 @@ impl fmt::Display for CheckErrorKind {
             }
             CheckErrorKind::ConstantValue(what) => {
                 write!(f, "the value of a constant cannot {what}")
+            }
+            CheckErrorKind::NotAFloat { decimals, found } => {
+                write!(f, "'.{decimals}' needs a float, found {found}")
+            }
+            CheckErrorKind::ZerosBefore(ty) => {
+                write!(f, "'0' before a width needs a number, found {ty}")
             }
             CheckErrorKind::AssignToSlice => write!(f, "cannot assign to a slice"),
             CheckErrorKind::NotIterable(ty) => {
@@ -2348,7 +2360,9 @@ impl<'a> Checker<'a> {
                 }
                 _ => "call functions",
             },
-            ExprKind::Unary { operand, .. } => return self.constant_value(operand),
+            ExprKind::Unary { operand, .. } | ExprKind::Formatted { value: operand, .. } => {
+                return self.constant_value(operand);
+            }
             ExprKind::Binary { left, rest } => {
                 self.constant_value(left);
                 rest.iter().for_each(|(_, _, e)| self.constant_value(e));
@@ -3251,6 +3265,21 @@ impl<'a> Checker<'a> {
             ExprKind::Interp(parts) => {
                 for part in parts {
                     self.expr(part);
+                }
+                Type::Str
+            }
+            ExprKind::Formatted { value, format } => {
+                let found = self.expr(value);
+                match (format.decimals, &found) {
+                    (_, Type::Float | Type::Error | Type::Never) => {}
+                    (Some(decimals), _) => {
+                        self.error(CheckErrorKind::NotAFloat { decimals, found }, pos);
+                    }
+                    (None, Type::Int) => {}
+                    (None, _) if format.fill == Some(Fill::Zeros) => {
+                        self.error(CheckErrorKind::ZerosBefore(found), pos);
+                    }
+                    _ => {}
                 }
                 Type::Str
             }
@@ -5520,6 +5549,33 @@ fn g() -> Option<bool> {{ let x: str = \"1\".to_int()?; Option::None }}"
                 "8:51: expected str, found int",
             ]
         );
+    }
+
+    #[test]
+    fn formats() {
+        let vars = "let n = 1; let x = 1.5; let s = \"a\";\n";
+        for code in [
+            "\"{n:5}{n:05}{x:.2}{x:08.2}{s:5}{[x]:>9}{Some(s):<9}\"",
+            "fn f(x: &float) -> str { \"{*x:.1}\" } f(&x) + s + \"{n}\"",
+            "const S: str = \"{1.5:.2}\"; S + s + \"{n}{x}\"",
+        ] {
+            assert_eq!(warnings(&format!("{vars}{code}")), [""; 0], "{code}");
+        }
+        for (code, error) in [
+            ("\"{n:.2}\"", "2:4: '.2' needs a float, found int"),
+            ("\"{[x]:5.1}\"", "2:6: '.1' needs a float, found [float]"),
+            (
+                "\"{s:05}\"",
+                "2:4: '0' before a width needs a number, found str",
+            ),
+            (
+                "fn f<T>(t: T) -> str { \"{t:05}\" }",
+                "2:27: '0' before a width needs a number, found T",
+            ),
+            ("\"{y:.2}\"", "2:3: undefined variable: y"),
+        ] {
+            assert_eq!(errors(&format!("{vars}{code}")), [error], "{code}");
+        }
     }
 
     #[test]

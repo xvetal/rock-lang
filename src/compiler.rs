@@ -524,6 +524,10 @@ impl<'a> Compiler<'a> {
                 };
                 self.chunk.emit(op, pos);
             }
+            ExprKind::Formatted { value, format } => {
+                self.expr(value);
+                self.chunk.emit(Op::Write(*format), pos);
+            }
             ExprKind::Map(entries) => {
                 for (key, value) in entries {
                     self.expr(key);
@@ -1710,7 +1714,7 @@ mod tests {
     use super::*;
     use crate::ast::BinaryOp::{Add, Lt, Mul};
     use crate::checker::{Env, check};
-    use crate::lexer::tokenize;
+    use crate::lexer::{Format, tokenize};
     use crate::parser::Parser;
 
     fn code(input: &str) -> Vec<Op> {
@@ -2335,6 +2339,15 @@ mod tests {
             ]
         );
         assert_eq!(code(r#""a\{1}""#), [Op::Str("a{1}".into())]);
+        let format = Format {
+            fill: None,
+            width: 5,
+            decimals: None,
+        };
+        assert_eq!(
+            code(r#""{1:5}""#),
+            [Op::Int(1), Op::Write(format), Op::Format(1)]
+        );
     }
 
     #[test]

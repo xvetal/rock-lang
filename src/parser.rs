@@ -54,6 +54,8 @@ pub enum ParseErrorKind {
     OrWithLet,
     // A variable with the name of a constant.
     IsConstant(String),
+    // What comes after the colon in `{x:abc}` in a string.
+    NotAFormat,
     // `geo` in `geo::Point` without `use geo;`.
     UnknownModule(String),
     // A name in `use` that the file already has, or a function or a variable
@@ -132,6 +134,10 @@ impl fmt::Display for ParseErrorKind {
             ParseErrorKind::ConstInBlock => write!(f, "'const' cannot be used in a block"),
             ParseErrorKind::OrWithLet => write!(f, "'||' next to 'let' needs parentheses"),
             ParseErrorKind::IsConstant(name) => write!(f, "{name} is a constant"),
+            ParseErrorKind::NotAFormat => write!(
+                f,
+                "expected a format such as '8', '<8', '08' or '.2' after ':'"
+            ),
             ParseErrorKind::UnknownModule(name) => write!(f, "unknown module: {name}"),
             ParseErrorKind::AlreadyDeclared(name) => write!(f, "{name} is already declared"),
             ParseErrorKind::BreakOutsideLoop => write!(f, "'break' outside of a loop"),
@@ -2732,7 +2738,16 @@ impl Parser {
         let pos = mem::replace(&mut self.pos, 0);
         let struct_literals = mem::replace(&mut self.struct_literals, true);
         let expr = self.expr();
-        let result = expr.and_then(|expr| {
+        let result = expr.and_then(|mut expr| {
+            let pos = self.peek_pos();
+            if self.peek() == &Token::Colon {
+                return Err(ParseErrorKind::NotAFormat.at(pos));
+            }
+            if let &Token::Format(format) = self.peek() {
+                self.advance();
+                let value = Box::new(expr);
+                expr = ExprKind::Formatted { value, format }.at(pos);
+            }
             self.expect(Token::RBrace, "'}' after the expression in the string")?;
             Ok(expr)
         });
@@ -3101,6 +3116,7 @@ fn track_bracket(open: &mut Vec<Token>, token: &Token) {
 
 #[cfg(test)]
 mod tests {
+    use crate::lexer::{Fill, Format};
     use std::thread;
 
     use super::*;
@@ -3194,6 +3210,7 @@ mod tests {
                 strip(end);
             }
             ExprKind::Unary { operand, .. }
+            | ExprKind::Formatted { value: operand, .. }
             | ExprKind::Ref {
                 target: operand, ..
             }
@@ -3823,6 +3840,38 @@ mod tests {
                 col: 3
             }
         );
+    }
+
+    #[test]
+    fn formats() {
+        let formatted = |fill, width, decimals| {
+            let format = Format {
+                fill,
+                width,
+                decimals,
+            };
+            let value = Box::new(bin(Add, var("a"), var("b")));
+            Ok(ExprKind::Interp(vec![ExprKind::Formatted { value, format }.at(NO_POS)]).at(NO_POS))
+        };
+        for (format, tree) in [
+            ("8", formatted(None, 8, None)),
+            ("<8", formatted(Some(Fill::After), 8, None)),
+            (">10.0", formatted(Some(Fill::Before), 10, Some(0))),
+            ("05.10", formatted(Some(Fill::Zeros), 5, Some(10))),
+            (".100", formatted(None, 0, Some(100))),
+        ] {
+            assert_eq!(parse(&format!("\"{{a + b:{format}}}\"")), tree, "{format}");
+        }
+        let not_a_format = "1:4: expected a format such as '8', '<8', '08' or '.2' after ':'";
+        for format in [
+            "", "abc", " 5", "5 ", ".2f", "0", "00", "<", "<08", "5.", ".", "0.2", "<.2", "5.1.2",
+        ] {
+            let code = format!("\"{{x:{format}}}\"");
+            assert_eq!(errors(&code), [not_a_format], "{format}");
+        }
+        // Not a format in braces of the expression.
+        assert!(parse("\"{P { x:5}}\"").is_ok());
+        assert!(parse("\"{|x: int| x}{[1:5]}\"").is_ok());
     }
 
     #[test]

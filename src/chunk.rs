@@ -2,7 +2,7 @@ use std::rc::Rc;
 
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::compiler::Scope;
-use crate::lexer::Pos;
+use crate::lexer::{Format, Pos};
 use crate::value::{EnumDef, StructDef};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -106,6 +106,8 @@ pub enum Op {
     // Takes this many values and gives the string of them written one after
     // another as `print` writes each.
     Format(usize),
+    // Replaces a value with the string of it that `{x:8.2}` gives.
+    Write(Format),
     Array(usize),
     // Takes this many keys, each followed by its value.
     Map(usize),

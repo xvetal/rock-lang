@@ -440,6 +440,10 @@ impl<W: Write> Vm<W> {
                     let s: String = parts.iter().map(ToString::to_string).collect();
                     self.stack.push(Value::Str(s.into()));
                 }
+                Op::Write(format) => {
+                    let text = self.pop().formatted(format);
+                    self.stack.push(Value::Str(text.into()));
+                }
                 Op::Array(count) => {
                     let items = self.stack.split_off(self.stack.len() - count);
                     self.stack.push(Value::Array(Rc::new(items)));
@@ -3175,6 +3179,53 @@ Ok("y\n")
         assert_eq!(
             output(input),
             "[Some(3), None, None, Some(8), None]\n[Some(3), None]\n[Ok(2), Err(\"bad x\"), Ok(-1)]\n"
+        );
+    }
+
+    #[test]
+    fn formats() {
+        for (code, text) in [
+            ("3.14159:.2", "3.14"),
+            ("2.0:.3", "2.000"),
+            ("7:3", "  7"),
+            ("7:<3", "7  "),
+            ("7:03", "007"),
+            ("-5:04", "-005"),
+            ("-1.5:07.2", "-001.50"),
+            ("1234:2", "1234"),
+            ("1.5:6", "   1.5"),
+            ("\"ab\":4", "ab  "),
+            ("\"ab\":>4", "  ab"),
+            ("'c':2", "c "),
+            ("true:5", "true "),
+            ("[1, 2]:>8", "  [1, 2]"),
+            ("Some(1):8", "Some(1) "),
+            ("\"\u{436}\u{436}\":>3", " \u{436}\u{436}"),
+            // A half goes away from zero, but only a half.
+            ("0.5:.0", "1"),
+            ("2.5:.0", "3"),
+            ("-2.5:.0", "-3"),
+            ("0.125:.2", "0.13"),
+            ("0.375:.2", "0.38"),
+            ("0.625:.2", "0.63"),
+            ("1.005:.2", "1.00"),
+            ("0.49999999999999994:.0", "0"),
+            ("4503599627370497.5:.0", "4503599627370498"),
+            ("9007199254740993.0:.1", "9007199254740992.0"),
+            ("-0.001:.2", "0.00"),
+            ("-0.001:06.2", "000.00"),
+            ("0.1:.20", "0.10000000000000000555"),
+        ] {
+            let input = format!("print(\"{{{code}}}|\");");
+            assert_eq!(output(&input), format!("{text}|\n"), "{code}");
+        }
+        assert_eq!(
+            output(
+                "fn show<T>(t: T) -> str { \"{t:4}|\" } print(show(1) + show(\"a\"));
+                 fn half(x: &float) -> str { \"{*x / 2.0:.1}{*x:5}\" } let x = 3.0; print(half(&x));
+                 for i in 0..2 { print(\"{if i == 1 { break } else { i }:3}\"); } print(\"{1:2}{2:2}\");"
+            ),
+            "   1|a   |\n1.5  3.0\n  0\n 1 2\n"
         );
     }
 
