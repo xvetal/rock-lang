@@ -28,6 +28,8 @@ pub enum RuntimeErrorKind {
     DivisionByZero,
     IntegerOverflow,
     FloatOverflow,
+    // By how many bits.
+    ShiftOutOfRange(i64),
     NegativeSqrt,
     StackOverflow,
     IndexOutOfBounds { index: i64, len: usize },
@@ -54,6 +56,9 @@ impl fmt::Display for RuntimeErrorKind {
             RuntimeErrorKind::DivisionByZero => write!(f, "division by zero"),
             RuntimeErrorKind::IntegerOverflow => write!(f, "integer overflow"),
             RuntimeErrorKind::FloatOverflow => write!(f, "float overflow"),
+            RuntimeErrorKind::ShiftOutOfRange(n) => {
+                write!(f, "cannot shift by {n}, only by 0 to 63")
+            }
             RuntimeErrorKind::NegativeSqrt => write!(f, "square root of a negative number"),
             RuntimeErrorKind::StackOverflow => {
                 write!(f, "stack overflow: more than {MAX_CALL_DEPTH} nested calls")
@@ -82,6 +87,7 @@ pub fn unary(op: &UnaryOp, value: Value) -> Result<Value, RuntimeErrorKind> {
     match op {
         UnaryOp::Neg if let Value::Float(x) = value => Ok(Value::Float(-x)),
         UnaryOp::Neg => checked(value.as_int().checked_neg()),
+        UnaryOp::Flip => Ok(Value::Int(!value.as_int())),
         UnaryOp::Not => Ok(Value::Bool(!value.as_bool())),
     }
 }
@@ -109,6 +115,20 @@ pub fn binary(op: &BinaryOp, l: Value, r: Value) -> Result<Value, RuntimeErrorKi
         // `i64::MIN % -1` is 0. `checked_rem` reports an overflow there,
         // as the quotient does not fit, but the remainder does.
         BinaryOp::Rem => Ok(Value::Int(l.as_int().wrapping_rem(divisor(r)?))),
+        BinaryOp::BitAnd => Ok(Value::Int(l.as_int() & r.as_int())),
+        BinaryOp::BitOr => Ok(Value::Int(l.as_int() | r.as_int())),
+        BinaryOp::BitXor => Ok(Value::Int(l.as_int() ^ r.as_int())),
+        // The bits that do not fit are lost, which is no overflow.
+        BinaryOp::Shl => Ok(Value::Int(l.as_int() << shift(r)?)),
+        BinaryOp::Shr => Ok(Value::Int(l.as_int() >> shift(r)?)),
+    }
+}
+
+fn shift(value: Value) -> Result<u32, RuntimeErrorKind> {
+    let n = value.as_int();
+    match u32::try_from(n) {
+        Ok(bits) if bits < i64::BITS => Ok(bits),
+        _ => Err(RuntimeErrorKind::ShiftOutOfRange(n)),
     }
 }
 

@@ -9,6 +9,11 @@ pub enum BinaryOp {
     Mul,
     Div,
     Rem,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
     Eq,
     Ne,
     Lt,
@@ -21,6 +26,18 @@ pub enum BinaryOp {
 pub enum UnaryOp {
     Neg,
     Not,
+    // `~n`, which flips every bit.
+    Flip,
+}
+
+impl BinaryOp {
+    // Whether it works on the bits of ints.
+    pub fn is_bitwise(&self) -> bool {
+        matches!(
+            self,
+            BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor | BinaryOp::Shl | BinaryOp::Shr
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

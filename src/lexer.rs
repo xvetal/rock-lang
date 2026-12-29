@@ -43,6 +43,15 @@ pub enum Token {
     StarEq,
     SlashEq,
     PercentEq,
+    Caret,
+    Tilde,
+    // `>>` is two of `>`, as it also ends `Option<Option<int>>`.
+    Shl,
+    AmpEq,
+    PipeEq,
+    CaretEq,
+    ShlEq,
+    ShrEq,
     Eq,
     EqEq,
     NotEq,
@@ -139,6 +148,14 @@ impl fmt::Display for Token {
             Token::StarEq => write!(f, "*="),
             Token::SlashEq => write!(f, "/="),
             Token::PercentEq => write!(f, "%="),
+            Token::Caret => write!(f, "^"),
+            Token::Tilde => write!(f, "~"),
+            Token::Shl => write!(f, "<<"),
+            Token::AmpEq => write!(f, "&="),
+            Token::PipeEq => write!(f, "|="),
+            Token::CaretEq => write!(f, "^="),
+            Token::ShlEq => write!(f, "<<="),
+            Token::ShrEq => write!(f, ">>="),
             Token::Eq => write!(f, "="),
             Token::EqEq => write!(f, "=="),
             Token::NotEq => write!(f, "!="),
@@ -318,14 +335,31 @@ fn lex(
             '!' if eat(chars, pos, '=') => Token::NotEq,
             '!' => Token::Bang,
             '&' if eat(chars, pos, '&') => Token::AndAnd,
+            '&' if eat(chars, pos, '=') => Token::AmpEq,
             '&' => Token::Amp,
             '|' if eat(chars, pos, '|') => Token::OrOr,
+            '|' if eat(chars, pos, '=') => Token::PipeEq,
             '|' => Token::Pipe,
+            '^' if eat(chars, pos, '=') => Token::CaretEq,
+            '^' => Token::Caret,
+            '~' => Token::Tilde,
             '@' => Token::At,
             '?' => Token::Question,
+            '<' if eat(chars, pos, '<') => {
+                if eat(chars, pos, '=') {
+                    Token::ShlEq
+                } else {
+                    Token::Shl
+                }
+            }
             '<' if eat(chars, pos, '=') => Token::LtEq,
             '<' => Token::Lt,
             '>' if eat(chars, pos, '=') => Token::GtEq,
+            '>' if chars.clone().take(2).eq(['>', '=']) => {
+                eat(chars, pos, '>');
+                eat(chars, pos, '=');
+                Token::ShrEq
+            }
             '>' => Token::Gt,
             ';' => Token::Semicolon,
             ',' => Token::Comma,
@@ -1096,6 +1130,32 @@ mod tests {
                 Token::OrOr,
                 Token::Bang,
                 ident("x"),
+                Token::Eof
+            ])
+        );
+    }
+
+    #[test]
+    fn bitwise_tokens() {
+        assert_eq!(
+            tokens("& | ^ ~ << >> &= |= ^= <<= >>= << = > >="),
+            Ok(vec![
+                Token::Amp,
+                Token::Pipe,
+                Token::Caret,
+                Token::Tilde,
+                Token::Shl,
+                Token::Gt,
+                Token::Gt,
+                Token::AmpEq,
+                Token::PipeEq,
+                Token::CaretEq,
+                Token::ShlEq,
+                Token::ShrEq,
+                Token::Shl,
+                Token::Eq,
+                Token::Gt,
+                Token::GtEq,
                 Token::Eof
             ])
         );

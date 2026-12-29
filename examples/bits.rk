@@ -1,0 +1,29 @@
+// Flags in the bits of one number, and a color taken apart by shifts.
+const READ: int = 0b001;
+const WRITE: int = 0b010;
+const RUN: int = 1 << 2;
+
+fn describe(mode: int) -> str {
+    let mut names: [str] = [];
+    for (flag, name) in [(READ, "read"), (WRITE, "write"), (RUN, "run")] {
+        if mode & flag != 0 { names.push(name); }
+    }
+    names.join(" ")
+}
+
+// How many bits of `n` are 1.
+fn ones(n: int) -> int {
+    let mut count = 0;
+    for i in 0..64 { count += n >> i & 1; }
+    count
+}
+
+let mut mode = READ | WRITE;
+print(describe(mode));
+mode ^= RUN;
+mode &= ~WRITE;
+print(describe(mode));
+
+let color = 0x336699;
+print((color >> 16, color >> 8 & 0xff, color & 0xff));
+print("{ones(0b1011)} {ones(-1)}");

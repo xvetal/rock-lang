@@ -1,4 +1,4 @@
-// A color as 0xRRGGBB. Without bitwise operators, division picks its parts.
+// A color as 0xRRGGBB, taken apart by division; `bits.rk` does it by shifts.
 const RED: int = 0xff_00_00;
 
 fn parts(color: int) -> (int, int, int) {

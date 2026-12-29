@@ -1549,6 +1549,36 @@ mod tests {
     }
 
     #[test]
+    fn bitwise_operators() {
+        assert_eq!(
+            output(
+                "print([6 & 3, 6 | 3, 6 ^ 3, ~5, ~~5]);
+                 print([1 << 10, 1 << 63, 3 << 63, 5 << 0, -8 >> 1, -1 >> 63, 255 >> 4]);
+                 const RW: int = 1 | 1 << 1; print(RW & 2 != 0 && RW & 4 == 0);
+                 let mut a = [6]; a[0] &= 3; a[0] |= 8; a[0] ^= 1; a[0] <<= 4; a[0] >>= 1; print(a);
+                 fn set(n: &mut int) { if *n > 0 { } *n |= 1; } let mut n = 4; set(&mut n); print(n);
+                 fn last(a: &[int]) -> &int { if a.len() > 9 { print(0); } &a[a.len() - 1] }
+                 print(last(&a));
+                 let f = |x: int| x | 1; print(f(2));
+                 match 3 { 1 | 3 => print(\"y\"), _ => {} }
+                 let o: Option<Option<int>> = Some(None); print(o);"
+            ),
+            "[2, 7, 5, -6, 5]\n[1024, -9223372036854775808, -9223372036854775808, 5, -4, -1, 15]\n\
+             true\n[88]\n5\n88\n3\ny\nSome(None)\n"
+        );
+        for (code, text) in [
+            ("1 << 64", "1:3: cannot shift by 64, only by 0 to 63"),
+            ("1 >> -1", "1:3: cannot shift by -1, only by 0 to 63"),
+            (
+                "1 << 4294967296",
+                "1:3: cannot shift by 4294967296, only by 0 to 63",
+            ),
+        ] {
+            assert_eq!(error(code), text);
+        }
+    }
+
+    #[test]
     fn compound_assignment_reads_before_value() {
         assert_eq!(vm("let mut x = 1; x += { x = 5; 1 }; x"), Ok(Value::Int(2)));
         assert_eq!(

@@ -3243,7 +3243,7 @@ impl<'a> Checker<'a> {
                 let found = self.expr(operand);
                 let ty = match op {
                     UnaryOp::Neg if found == Type::Float => Type::Float,
-                    UnaryOp::Neg => Type::Int,
+                    UnaryOp::Neg | UnaryOp::Flip => Type::Int,
                     UnaryOp::Not => Type::Bool,
                 };
                 self.expect(&ty, &found, value_pos(operand));
@@ -4395,7 +4395,9 @@ impl<'a> Checker<'a> {
             return Type::Bool;
         }
         let either = |ty| left_ty == ty || right_ty == ty;
-        let operand = if *op == BinaryOp::Add && either(Type::Str) {
+        let operand = if op.is_bitwise() {
+            Type::Int
+        } else if *op == BinaryOp::Add && either(Type::Str) {
             Type::Str
         } else if either(Type::Float) {
             Type::Float
@@ -4412,7 +4414,8 @@ impl<'a> Checker<'a> {
     fn compound(&mut self, op: &BinaryOp, ty: Type, pos: Pos, value: &Expr) {
         let operand = match (op, ty) {
             (BinaryOp::Add, Type::Str) => Type::Str,
-            (_, ty @ (Type::Float | Type::Error)) => ty,
+            (_, Type::Error) => Type::Error,
+            (op, Type::Float) if !op.is_bitwise() => Type::Float,
             (_, ty) => {
                 self.expect(&Type::Int, &ty, pos);
                 Type::Int
@@ -7658,6 +7661,28 @@ impl S {{ fn m(&self) -> Result<int, str> {{ f() }} }}
     fn compound_assignment_to_an_error() {
         assert_eq!(error("y += \"a\";"), "1:1: undefined variable: y");
         assert_eq!(error("y -= 1.5;"), "1:1: undefined variable: y");
+    }
+
+    #[test]
+    fn bitwise_errors() {
+        for (code, error) in [
+            ("1.5 & 2;", "1:1: expected int, found float"),
+            ("1 << 2.0;", "1:6: expected int, found float"),
+            ("true ^ 1;", "1:1: expected int, found bool"),
+            ("1 | \"a\";", "1:5: expected int, found str"),
+            ("~true;", "1:2: expected int, found bool"),
+            ("!1;", "1:2: expected bool, found int"),
+            (
+                "let mut x = 1.5; x &= 1;",
+                "1:18: expected int, found float",
+            ),
+            (
+                "let mut x = 1; x >>= true;",
+                "1:22: expected int, found bool",
+            ),
+        ] {
+            assert_eq!(errors(code), [error], "{code}");
+        }
     }
 
     #[test]

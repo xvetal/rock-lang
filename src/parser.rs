@@ -1609,16 +1609,10 @@ impl Parser {
 
     fn expr(&mut self) -> Result<Expr, ParseError> {
         let target = self.range()?;
-        let op = match self.peek() {
-            Token::Eq => None,
-            Token::PlusEq => Some(BinaryOp::Add),
-            Token::MinusEq => Some(BinaryOp::Sub),
-            Token::StarEq => Some(BinaryOp::Mul),
-            Token::SlashEq => Some(BinaryOp::Div),
-            Token::PercentEq => Some(BinaryOp::Rem),
-            _ => return Ok(target),
-        };
-        self.assign(target, op)
+        match assignment_op(self.peek()) {
+            Some(op) => self.assign(target, op),
+            None => Ok(target),
+        }
     }
 
     // `start..end` or `start..=end`. In `a[i..]` the end is left out, which
@@ -1683,7 +1677,7 @@ impl Parser {
     }
 
     fn comparison(&mut self) -> Result<Expr, ParseError> {
-        let left = self.additive()?;
+        let left = self.bitwise(0)?;
         let op = match self.peek() {
             Token::EqEq => BinaryOp::Eq,
             Token::NotEq => BinaryOp::Ne,
@@ -1695,8 +1689,47 @@ impl Parser {
         };
         let pos = self.peek_pos();
         self.advance();
-        let rest = vec![(op, pos, self.additive()?)];
+        let rest = vec![(op, pos, self.bitwise(0)?)];
         Ok(binary_node(left, rest))
+    }
+
+    // The operators on bits, from `|` at level 0 through `^` and `&` to the
+    // shifts at level 3, which bind the tightest.
+    fn bitwise(&mut self, level: usize) -> Result<Expr, ParseError> {
+        if level > 3 {
+            return self.additive();
+        }
+        let starts_stmt = self.pos == self.stmt_start;
+        let left = self.bitwise(level + 1)?;
+        // In `if c { } &a[0]` and `if c { } |x| x` the statement ends at `}`.
+        if starts_stmt && is_block_like(&left) {
+            return Ok(left);
+        }
+        let mut rest = Vec::new();
+        loop {
+            let op = match (level, self.peek()) {
+                (0, Token::Pipe) => BinaryOp::BitOr,
+                (1, Token::Caret) => BinaryOp::BitXor,
+                (2, Token::Amp) => BinaryOp::BitAnd,
+                (3, Token::Shl) => BinaryOp::Shl,
+                (3, Token::Gt) if self.shr_ahead() => BinaryOp::Shr,
+                _ => break,
+            };
+            let pos = self.peek_pos();
+            if op == BinaryOp::Shr {
+                self.advance();
+            }
+            self.advance();
+            rest.push((op, pos, self.bitwise(level + 1)?));
+        }
+        Ok(binary_node(left, rest))
+    }
+
+    // Whether the next `>` is the first half of `>>`.
+    fn shr_ahead(&self) -> bool {
+        let mut second = self.peek_pos();
+        second.col += 1;
+        (self.tokens.get(self.pos + 1)).is_some_and(|t| t.token == Token::Gt && t.pos == second)
     }
 
     fn additive(&mut self) -> Result<Expr, ParseError> {
@@ -1752,12 +1785,7 @@ impl Parser {
                 Token::RParen | Token::RBrace | Token::RBracket if depth > 0 => depth -= 1,
                 _ if depth > 0 => {}
                 Token::Semicolon | Token::RParen | Token::RBrace | Token::RBracket => return false,
-                Token::Eq
-                | Token::PlusEq
-                | Token::MinusEq
-                | Token::StarEq
-                | Token::SlashEq
-                | Token::PercentEq => return true,
+                token if assignment_op(token).is_some() => return true,
                 _ => {}
             }
         }
@@ -1782,11 +1810,12 @@ impl Parser {
             let target = Box::new(self.unary()?);
             return Ok(ExprKind::Ref { target, mutable }.at(pos));
         }
-        if self.peek() == &Token::Bang {
+        let flips = self.peek() == &Token::Tilde;
+        if flips || self.peek() == &Token::Bang {
             self.advance();
             let operand = self.unary()?;
             return Ok(ExprKind::Unary {
-                op: UnaryOp::Not,
+                op: if flips { UnaryOp::Flip } else { UnaryOp::Not },
                 operand: Box::new(operand),
             }
             .at(pos));
@@ -2965,6 +2994,24 @@ fn binding_kind(name: String) -> PatternKind {
     }
 }
 
+// The operator of `=`, which has none, or of `+=`, if `token` is one of these.
+fn assignment_op(token: &Token) -> Option<Option<BinaryOp>> {
+    Some(match token {
+        Token::Eq => None,
+        Token::PlusEq => Some(BinaryOp::Add),
+        Token::MinusEq => Some(BinaryOp::Sub),
+        Token::StarEq => Some(BinaryOp::Mul),
+        Token::SlashEq => Some(BinaryOp::Div),
+        Token::PercentEq => Some(BinaryOp::Rem),
+        Token::AmpEq => Some(BinaryOp::BitAnd),
+        Token::PipeEq => Some(BinaryOp::BitOr),
+        Token::CaretEq => Some(BinaryOp::BitXor),
+        Token::ShlEq => Some(BinaryOp::Shl),
+        Token::ShrEq => Some(BinaryOp::Shr),
+        _ => return None,
+    })
+}
+
 // The assignment to `target` with the operator `token`, still without its
 // value, for which `PART` stands.
 fn assignment(
@@ -3763,6 +3810,54 @@ mod tests {
     #[test]
     fn double_unary_minus() {
         assert_eq!(parse("--5"), Ok(neg(neg(int(5)))));
+    }
+
+    #[test]
+    fn bitwise_operators() {
+        for (code, grouped) in [
+            ("a | b ^ c & d << e + f", "a | (b ^ (c & (d << (e + f))))"),
+            ("a + b >> c & d ^ e | f", "((((a + b) >> c) & d) ^ e) | f"),
+            ("a & b == c | d && e", "((a & b) == (c | d)) && e"),
+            ("~a & -b", "(~a) & (-b)"),
+            ("a & &b", "a & (&b)"),
+            ("|x| x | 1", "|x| (x | 1)"),
+            ("a << b > c >> d", "(a << b) > (c >> d)"),
+            (
+                "if c { a } else { b } & 1..5 | 2",
+                "if c { a } else { b } & 1..5 | 2",
+            ),
+        ] {
+            assert_eq!(
+                parse(&format!("y = {code}")),
+                parse(&format!("y = {grouped}")),
+                "{code}"
+            );
+        }
+        assert_ne!(parse("(a | b) & c"), parse("a | b & c"));
+        // A block at the start of a statement ends it.
+        for code in [
+            "if c { } &a",
+            "if c { } |x| x",
+            "{ } &a",
+            "match c { _ => 1 } |x| x",
+        ] {
+            let program = parse_program(code).unwrap();
+            assert_eq!(
+                (program.stmts.len(), program.expr.is_some()),
+                (1, true),
+                "{code}"
+            );
+        }
+        assert_eq!(parse_program("if c { } *r <<= 1;").unwrap().stmts.len(), 2);
+        for (code, error) in [
+            ("a > > b;", "1:5: expected expression, found '>'"),
+            ("5 &= 1;", "1:3: unexpected '&='"),
+            ("(a, b) >>= c;", "1:8: unexpected '>>='"),
+            ("a ^;", "1:4: expected expression, found ';'"),
+        ] {
+            assert_eq!(errors(code)[0], error, "{code}");
+        }
+        assert!(parse_program("let x: Option<Option<int>> = None;").is_ok());
     }
 
     #[test]
