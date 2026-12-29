@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.37.0] - 2026-12-29
+
 ### Added
 - `&&` after `if let` and `while let`, as in `if let Some(n) = x && n > 3 { ... }` and `if ready && let Some(n) = x && let Some(m) = f(n) { ... }`, where each part sees the variables of those before it and `else` runs if any of them fails; a part such as `let m = n * 2` can name a value for the next ones
 - Assignment of the parts of a tuple, as in `(a, b) = (b, a);`, `(a[i], a[j]) = (a[j], a[i]);` and `(p.x, _) = size();`, from left to right after the whole value is found
