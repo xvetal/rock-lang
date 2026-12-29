@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.36.0] - 2026-12-29
+
 ### Added
 - Constants such as `const WIDTH: int = 80;`, which functions see too, in the whole file and with `pub` in others, as `geo::WIDTH`; the value can have literals, operators, arrays, maps, tuples, structs, variants of enums and other constants, and is found once, before the program starts
 - Constants in patterns, where the name of an int, bool, char or str stands for its value, as in `WIDTH => "end"`, `Some(QUIT) => ...` and `0..WIDTH => "inside"`; a `match` does not count them as covering any values
