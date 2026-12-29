@@ -2,9 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::{fmt, mem};
 
 use crate::ast::{
-    ARRAY, Access, Arm, BUILTIN_TYPES, BinaryOp, Block, Bound, ConstDecl, Expr, ExprKind, FnDecl,
-    ImplDecl, MAP, Param, Pattern, PatternKind, Program, Stmt, Type, UnaryOp, is_builtin_trait,
-    is_call, name_id, qualified_name, written,
+    ARRAY, Access, Arm, BUILTIN_TYPES, BinaryOp, Block, Bound, Condition, ConstDecl, Expr,
+    ExprKind, FnDecl, ImplDecl, MAP, Param, Pattern, PatternKind, Program, Stmt, Type, UnaryOp,
+    is_builtin_trait, is_call, name_id, qualified_name, written,
 };
 use crate::coverage::{Case, Cases, Pat, Search, Witness};
 use crate::lexer::Pos;
@@ -3314,15 +3314,12 @@ impl<'a> Checker<'a> {
                 self.else_branch(then_branch, then_ty, else_branch, diverges, pos, hint)
             }
             ExprKind::IfLet {
-                pattern,
-                value,
+                conditions,
                 then_branch,
                 else_branch,
             } => {
-                let ty = self.scrutinee(value);
-                let diverges = self.diverges;
                 let outer = self.locals.len();
-                self.refutable(pattern, &ty, "if let");
+                let diverges = self.conditions(conditions, "if let");
                 let then_ty = self.block_for(then_branch, hint.clone());
                 self.end_scope(outer);
                 let else_branch = else_branch.as_deref();
@@ -3337,17 +3334,13 @@ impl<'a> Checker<'a> {
                 self.frames.pop();
                 Type::Unit
             }
-            ExprKind::WhileLet {
-                pattern,
-                value,
-                body,
-            } => {
-                let frame = self.frame_where(|name| value.mentions(name) || body.mentions(name));
+            ExprKind::WhileLet { conditions, body } => {
+                let frame = self.frame_where(|name| expr.mentions(name));
                 self.frames.push(frame);
-                let ty = self.scrutinee(value);
                 let outer = self.locals.len();
-                self.refutable(pattern, &ty, "while let");
+                let diverges = self.conditions(conditions, "while let");
                 self.loop_body(body, None, pos);
+                self.diverges = diverges;
                 self.end_scope(outer);
                 self.frames.pop();
                 Type::Unit
@@ -3540,6 +3533,27 @@ impl<'a> Checker<'a> {
         if let Some(Some(breaks)) = self.loops.last_mut() {
             breaks.ty = Some(ty);
         }
+    }
+
+    // Checks the conditions of `what` and declares the variables of their
+    // patterns. Gives whether the first condition never finishes, as the
+    // others may not be reached.
+    fn conditions(&mut self, conditions: &[Condition], what: &'static str) -> bool {
+        let mut diverges = None;
+        for condition in conditions {
+            match condition {
+                Condition::Expr(cond) => {
+                    let found = self.expr(cond);
+                    self.expect(&Type::Bool, &found, value_pos(cond));
+                }
+                Condition::Let(pattern, value) => {
+                    let ty = self.scrutinee(value);
+                    self.refutable(pattern, &ty, what);
+                }
+            }
+            diverges.get_or_insert(self.diverges);
+        }
+        diverges.expect("there is at least one condition")
     }
 
     // Checks what follows the first branch of `if` or `if let`, given the
@@ -5964,6 +5978,51 @@ const F: float = 1.5; const D: [str] = [];
             [
                 "1:19: the value of a constant cannot call functions",
                 "1:28: the value of a constant cannot call functions"
+            ]
+        );
+    }
+
+    #[test]
+    fn conditions_with_let() {
+        for code in [
+            "let x = Some(1); if let Some(n) = x && n > 0 && let Some(m) = Some(n) { m; }",
+            "let x = Some(1); if let Some(x) = x && x > 0 { x + 1; }",
+            "let x = Some(1); if true && let Some(n) = x { n } else { 2 };",
+            // A later condition may not be reached.
+            "fn f(x: Option<int>) -> int { if let Some(1) = x && return 1 { 2 } else { 3 } }",
+        ] {
+            assert_eq!(errors(code), [""; 0], "{code}");
+            assert_eq!(warnings(code), [""; 0], "{code}");
+        }
+        for (code, error) in [
+            ("if let 1 = 1 && 2 {}", "1:17: expected bool, found int"),
+            ("if 2 && let 1 = 1 {}", "1:4: expected bool, found int"),
+            (
+                "if let Some(n) = Some(1) && n > 0 {} else { n; }",
+                "1:45: undefined variable: n",
+            ),
+            (
+                "if let Some(n) = Some(1) && n > 0 {} n;",
+                "1:38: undefined variable: n",
+            ),
+            (
+                "if let 1 = n && let Some(n) = Some(1) && n > 0 {}",
+                "1:12: undefined variable: n",
+            ),
+            (
+                "fn f(x: Option<int>) -> int { while let Some(1) = x && return 1 {} }",
+                "1:31: expected int, found ()",
+            ),
+        ] {
+            assert_eq!(errors(code), [error], "{code}");
+        }
+        assert_eq!(
+            warnings("while let Some(n) = Some(1) && let m = 2 && let k = 3 { k; }"),
+            [
+                "1:36: the pattern of while let matches every value",
+                "1:49: the pattern of while let matches every value",
+                "1:16: unused variable: n",
+                "1:36: unused variable: m",
             ]
         );
     }

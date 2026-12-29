@@ -3,10 +3,10 @@ use std::ops::Range;
 use std::{fmt, mem};
 
 use crate::ast::{
-    Access, Arm, BUILTIN_TYPES, BinaryOp, Block, Bound, ConstDecl, EnumDecl, Expr, ExprKind, Field,
-    FnDecl, ImplDecl, LogicalOp, MAP, Param, Pattern, PatternKind, Program, Signature, Stmt,
-    StructDecl, TraitDecl, Type, UnaryOp, Variant, has_method, is_builtin_trait, is_call,
-    qualified_name, written,
+    Access, Arm, BUILTIN_TYPES, BinaryOp, Block, Bound, Condition, ConstDecl, EnumDecl, Expr,
+    ExprKind, Field, FnDecl, ImplDecl, LogicalOp, MAP, Param, Pattern, PatternKind, Program,
+    Signature, Stmt, StructDecl, TraitDecl, Type, UnaryOp, Variant, has_method, is_builtin_trait,
+    is_call, qualified_name, written,
 };
 use crate::lexer::{Located, Piece, Pos, Token};
 use crate::prelude::{OPTION, RESULT, long_name};
@@ -51,6 +51,7 @@ pub enum ParseErrorKind {
     PubInBlock,
     PubInTrait,
     ConstInBlock,
+    OrWithLet,
     // A variable with the name of a constant.
     IsConstant(String),
     // `geo` in `geo::Point` without `use geo;`.
@@ -129,6 +130,7 @@ impl fmt::Display for ParseErrorKind {
             ParseErrorKind::PubInBlock => write!(f, "'pub' cannot be used in a block"),
             ParseErrorKind::PubInTrait => write!(f, "methods of a trait cannot have 'pub'"),
             ParseErrorKind::ConstInBlock => write!(f, "'const' cannot be used in a block"),
+            ParseErrorKind::OrWithLet => write!(f, "'||' next to 'let' needs parentheses"),
             ParseErrorKind::IsConstant(name) => write!(f, "{name} is a constant"),
             ParseErrorKind::UnknownModule(name) => write!(f, "unknown module: {name}"),
             ParseErrorKind::AlreadyDeclared(name) => write!(f, "{name} is already declared"),
@@ -245,6 +247,9 @@ pub struct Parser {
     // False in the condition of `if` and `while` and after `in`, where
     // `x {` starts the body, not a struct literal.
     struct_literals: bool,
+    // Whether `let` can follow `&&`, as in the condition of `if` and `while`
+    // but not in parentheses there, which allow struct literals.
+    let_conditions: bool,
     // Where the last statement that is an expression starts.
     stmt_start: usize,
     type_names: Vec<(Type, Pos)>,
@@ -278,6 +283,7 @@ impl Parser {
             in_method: false,
             in_loop: false,
             struct_literals: true,
+            let_conditions: false,
             stmt_start: 0,
             type_names: Vec::new(),
             trait_names: Vec::new(),
@@ -1695,18 +1701,28 @@ impl Parser {
     fn or(&mut self) -> Result<Expr, ParseError> {
         let left = self.and()?;
         let mut rest = Vec::new();
-        while self.peek() == &Token::OrOr {
+        while self.peek() == &Token::OrOr && !self.let_after_operator() {
             let pos = self.peek_pos();
             self.advance();
             rest.push((LogicalOp::Or, pos, self.and()?));
+            if self.peek() == &Token::AndAnd && self.let_after_operator() {
+                self.errors.push(ParseErrorKind::OrWithLet.at(pos));
+            }
         }
         Ok(logical_node(left, rest))
+    }
+
+    // Whether `let` after the next token starts a condition of `if`, before
+    // which the expression ends.
+    fn let_after_operator(&self) -> bool {
+        let next = self.tokens.get(self.pos + 1).map(|next| &next.token);
+        self.let_conditions && !self.struct_literals && next == Some(&Token::Let)
     }
 
     fn and(&mut self) -> Result<Expr, ParseError> {
         let left = self.comparison()?;
         let mut rest = Vec::new();
-        while self.peek() == &Token::AndAnd {
+        while self.peek() == &Token::AndAnd && !self.let_after_operator() {
             let pos = self.peek_pos();
             self.advance();
             rest.push((LogicalOp::And, pos, self.comparison()?));
@@ -2054,10 +2070,11 @@ impl Parser {
     }
 
     fn if_expr(&mut self, pos: Pos) -> Result<Expr, ParseError> {
-        let pattern = self.let_pattern()?;
-        let cond = self.with_struct_literals(false, Self::expr)?;
-        self.expect(Token::LBrace, "'{'")?;
-        let then_branch = self.in_scope(pattern.as_ref(), Self::block)?;
+        let (conditions, then_branch) = self.in_scope(None, |p| {
+            let conditions = p.conditions()?;
+            p.expect(Token::LBrace, "'{'")?;
+            Ok((conditions, p.block()?))
+        })?;
         let else_branch = if self.peek() == &Token::Else {
             self.advance();
             let pos = self.peek_pos();
@@ -2076,15 +2093,14 @@ impl Parser {
         } else {
             None
         };
-        let kind = match pattern {
-            Some(pattern) => ExprKind::IfLet {
-                pattern,
-                value: Box::new(cond),
+        let kind = match plain(conditions) {
+            Ok(cond) => ExprKind::If {
+                cond: Box::new(cond),
                 then_branch,
                 else_branch,
             },
-            None => ExprKind::If {
-                cond: Box::new(cond),
+            Err(conditions) => ExprKind::IfLet {
+                conditions,
                 then_branch,
                 else_branch,
             },
@@ -2093,19 +2109,13 @@ impl Parser {
     }
 
     fn while_expr(&mut self, pos: Pos) -> Result<Expr, ParseError> {
-        let pattern = self.let_pattern()?;
-        let cond = self.with_struct_literals(false, Self::expr)?;
-        let body = self.in_scope(pattern.as_ref(), Self::loop_body)?;
-        let kind = match pattern {
-            Some(pattern) => ExprKind::WhileLet {
-                pattern,
-                value: Box::new(cond),
-                body,
-            },
-            None => ExprKind::While {
+        let (conditions, body) = self.in_scope(None, |p| Ok((p.conditions()?, p.loop_body()?)))?;
+        let kind = match plain(conditions) {
+            Ok(cond) => ExprKind::While {
                 cond: Box::new(cond),
                 body,
             },
+            Err(conditions) => ExprKind::WhileLet { conditions, body },
         };
         Ok(kind.at(pos))
     }
@@ -2125,15 +2135,39 @@ impl Parser {
         result
     }
 
-    // `let pattern =` after `if` or `while`, if it is there.
-    fn let_pattern(&mut self) -> Result<Option<Pattern>, ParseError> {
-        if self.peek() != &Token::Let {
-            return Ok(None);
-        }
-        self.advance();
-        let pattern = self.pattern()?;
-        self.expect(Token::Eq, "'='")?;
-        Ok(Some(pattern))
+    // The conditions of `if` or `while`, joined with `&&`. The variables of
+    // each `let` are in scope from the next one on. Without `let` it is one
+    // expression of any kind, as `&&` and `||` are parts of it.
+    fn conditions(&mut self) -> Result<Vec<Condition>, ParseError> {
+        self.with_struct_literals(false, |p| {
+            p.let_conditions = true;
+            let mut conditions = Vec::new();
+            let mut has_let = false;
+            loop {
+                if p.peek() == &Token::Let {
+                    p.advance();
+                    let pattern = p.pattern()?;
+                    p.expect(Token::Eq, "'='")?;
+                    let value = p.comparison()?;
+                    p.bind(&pattern);
+                    conditions.push(Condition::Let(pattern, value));
+                    has_let = true;
+                } else if has_let {
+                    conditions.push(Condition::Expr(p.comparison()?));
+                } else {
+                    conditions.push(Condition::Expr(p.expr()?));
+                }
+                match p.peek() {
+                    Token::AndAnd => {}
+                    Token::OrOr => {
+                        let error = ParseErrorKind::OrWithLet.at(p.peek_pos());
+                        p.errors.push(error);
+                    }
+                    _ => return Ok(conditions),
+                }
+                p.advance();
+            }
+        })
     }
 
     // `for (i, x) in a { body }` runs as `for item in a { let (i, x) = item;
@@ -2700,10 +2734,10 @@ impl Parser {
         allowed: bool,
         parse: impl FnOnce(&mut Self) -> Result<T, ParseError>,
     ) -> Result<T, ParseError> {
-        let outer = self.struct_literals;
-        self.struct_literals = allowed;
+        let outer = (self.struct_literals, self.let_conditions);
+        (self.struct_literals, self.let_conditions) = (allowed, false);
         let result = parse(self);
-        self.struct_literals = outer;
+        (self.struct_literals, self.let_conditions) = outer;
         result
     }
 
@@ -2970,6 +3004,17 @@ fn binding_kind(name: String) -> PatternKind {
     }
 }
 
+// The expression that `conditions` are if they have no `let`.
+fn plain(mut conditions: Vec<Condition>) -> Result<Expr, Vec<Condition>> {
+    match conditions.pop() {
+        Some(Condition::Expr(cond)) if conditions.is_empty() => Ok(cond),
+        last => {
+            conditions.extend(last);
+            Err(conditions)
+        }
+    }
+}
+
 // An expression that ends with `}` and is a statement without `;`.
 fn is_block_like(expr: &Expr) -> bool {
     matches!(
@@ -3126,13 +3171,11 @@ mod tests {
                 else_branch.iter_mut().for_each(|e| strip(e));
             }
             ExprKind::IfLet {
-                pattern,
-                value,
+                conditions,
                 then_branch,
                 else_branch,
             } => {
-                strip_pattern(pattern);
-                strip(value);
+                conditions.iter_mut().for_each(strip_condition);
                 strip_block(then_branch);
                 else_branch.iter_mut().for_each(|e| strip(e));
             }
@@ -3141,13 +3184,8 @@ mod tests {
                 strip(cond);
                 strip_block(body);
             }
-            ExprKind::WhileLet {
-                pattern,
-                value,
-                body,
-            } => {
-                strip_pattern(pattern);
-                strip(value);
+            ExprKind::WhileLet { conditions, body } => {
+                conditions.iter_mut().for_each(strip_condition);
                 strip_block(body);
             }
             ExprKind::For {
@@ -3188,6 +3226,16 @@ mod tests {
                 }
                 strip(call);
                 strip_path(path);
+                strip(value);
+            }
+        }
+    }
+
+    fn strip_condition(condition: &mut Condition) {
+        match condition {
+            Condition::Expr(value) => strip(value),
+            Condition::Let(pattern, value) => {
+                strip_pattern(pattern);
                 strip(value);
             }
         }
@@ -4230,8 +4278,7 @@ mod tests {
             unreachable!();
         };
         let if_let = |else_branch| ExprKind::IfLet {
-            pattern: pattern(circle.clone()),
-            value: Box::new(var("s")),
+            conditions: vec![Condition::Let(pattern(circle.clone()), var("s"))],
             then_branch: then_branch.clone(),
             else_branch,
         };
@@ -4263,12 +4310,59 @@ mod tests {
         assert_eq!(
             parse("while let 0 | 1 = n { break; }"),
             Ok(ExprKind::WhileLet {
-                pattern: pattern(or),
-                value: Box::new(var("n")),
+                conditions: vec![Condition::Let(pattern(or), var("n"))],
                 body,
             }
             .at(NO_POS))
         );
+    }
+
+    #[test]
+    fn conditions_with_let() {
+        let bind = |name: &str| pattern(binding_kind(name.to_string()));
+        let some = |code: &str| match parse(code).unwrap().kind {
+            ExprKind::IfLet { conditions, .. } | ExprKind::WhileLet { conditions, .. } => {
+                conditions
+            }
+            other => panic!("{code}: {other:?}"),
+        };
+        let expected = [
+            Condition::Expr(logical(LogicalOp::And, var("a"), var("b"))),
+            Condition::Let(bind("n"), var("x")),
+            Condition::Expr(bin(Gt, var("n"), int(3))),
+            Condition::Let(bind("m"), var("n")),
+        ];
+        for word in ["if", "while"] {
+            let code = format!("{word} a && b && let n = x && n > 3 && let m = n {{}}");
+            assert_eq!(some(&code), expected, "{code}");
+        }
+        // In parentheses `||` and `&&` are parts of a value.
+        assert_eq!(some("if (a || b) && let n = (a && b) {}").len(), 2);
+        // Without `let` it is still one expression.
+        assert!(matches!(
+            parse("if a && b || c {}").unwrap().kind,
+            ExprKind::If { .. }
+        ));
+        for (code, column) in [
+            ("if let n = x || a {}", 14),
+            ("if let n = x && a || b {}", 19),
+            ("if a || let n = x {}", 6),
+            ("if a || b && let n = x {}", 6),
+            ("while a || b || c && let n = x {}", 14),
+        ] {
+            let error = format!("1:{column}: '||' next to 'let' needs parentheses");
+            assert_eq!(errors(code), [error], "{code}");
+        }
+        for (code, column) in [
+            ("if (let n = x) {}", 5),
+            ("if (a && let n = x) {}", 10),
+            ("if f(a && let n = x) {}", 11),
+            ("let b = a && let n = x;", 14),
+            ("match x { n if a && let m = n => 1 }", 21),
+        ] {
+            let error = format!("1:{column}: expected expression, found 'let'");
+            assert_eq!(errors(code)[0], error, "{code}");
+        }
     }
 
     #[test]

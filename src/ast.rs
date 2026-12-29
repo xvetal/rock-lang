@@ -115,11 +115,10 @@ pub enum ExprKind {
         then_branch: Block,
         else_branch: Option<Box<Expr>>,
     },
-    // `if let pattern = value { ... } else ...`, whose first branch runs
-    // when the value matches the pattern.
+    // `if let pattern = value && ... { ... } else ...`, whose first branch
+    // runs when every condition holds. At least one of them has `let`.
     IfLet {
-        pattern: Pattern,
-        value: Box<Expr>,
+        conditions: Vec<Condition>,
         then_branch: Block,
         else_branch: Option<Box<Expr>>,
     },
@@ -127,11 +126,10 @@ pub enum ExprKind {
         cond: Box<Expr>,
         body: Block,
     },
-    // `while let pattern = value { ... }`, which runs the body as long as
-    // the value matches the pattern.
+    // `while let pattern = value && ... { ... }`, which runs the body as
+    // long as every condition holds.
     WhileLet {
-        pattern: Pattern,
-        value: Box<Expr>,
+        conditions: Vec<Condition>,
         body: Block,
     },
     // `loop { ... }`, which runs the body until `break` and has its value.
@@ -230,17 +228,18 @@ impl Expr {
                     || else_branch.as_ref().is_some_and(|e| e.mentions(name))
             }
             ExprKind::IfLet {
-                value,
+                conditions,
                 then_branch,
                 else_branch,
-                ..
             } => {
-                value.mentions(name)
+                conditions.iter().any(|c| c.mentions(name))
                     || then_branch.mentions(name)
                     || else_branch.as_ref().is_some_and(|e| e.mentions(name))
             }
             ExprKind::While { cond, body } => cond.mentions(name) || body.mentions(name),
-            ExprKind::WhileLet { value, body, .. } => value.mentions(name) || body.mentions(name),
+            ExprKind::WhileLet { conditions, body } => {
+                conditions.iter().any(|c| c.mentions(name)) || body.mentions(name)
+            }
             ExprKind::For { iter, body, .. } => iter.mentions(name) || body.mentions(name),
             ExprKind::Range { start, end, .. } => start.mentions(name) || end.mentions(name),
             ExprKind::Match { scrutinee, arms } => {
@@ -329,6 +328,23 @@ pub enum PatternKind {
     Tuple(Vec<Pattern>),
     // `a | b`, which matches what any of the alternatives does.
     Or(Vec<Pattern>),
+}
+
+// A part of `a && let pattern = value && b` after `if` or `while`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Condition {
+    Expr(Expr),
+    // It holds when the value matches the pattern, whose variables the next
+    // conditions see too.
+    Let(Pattern, Expr),
+}
+
+impl Condition {
+    fn mentions(&self, name: &str) -> bool {
+        match self {
+            Condition::Expr(value) | Condition::Let(_, value) => value.mentions(name),
+        }
+    }
 }
 
 // One step of `a[i][j..].x`.

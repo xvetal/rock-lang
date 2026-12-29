@@ -1,0 +1,22 @@
+// `if` and `while` can join conditions with patterns.
+fn kind(s: str) -> str {
+    if let Some(n) = s.to_int() && n >= 18 {
+        "adult of {n}"
+    } else if s.len() > 0 && let Some(n) = s.to_int() {
+        "child of {n}"
+    } else {
+        "not an age"
+    }
+}
+
+for s in ["42", "7", "x"] {
+    print("{s}: {kind(s)}");
+}
+
+// Adds the numbers on top of the stack, down to the first 0.
+let mut stack = [5, 0, 2, 3];
+let mut sum = 0;
+while let Some(n) = stack.pop() && n != 0 {
+    sum += n;
+}
+print("{sum}, left {stack}");

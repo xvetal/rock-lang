@@ -3422,6 +3422,43 @@ Ok("y\n")
     }
 
     #[test]
+    fn conditions_with_let() {
+        assert_eq!(
+            output(
+                "fn f(x: Option<int>, ready: bool) -> str {
+                     if ready && let Some(n) = x && n > 3 && let 0..10 = n { \"yes {n}\" }
+                     else if let Some(n) = x && let Some(m) = Some(n + 1) && m == 3 { \"m {m}\" }
+                     else { \"no\" }
+                 }
+                 print([f(Some(5), true), f(Some(5), false), f(Some(2), true)]);
+                 print([f(None, true), f(Some(50), true)]);
+                 fn show(s: str) -> bool { print(s); false }
+                 if let Some(1) = Some(1) && show(\"one\") && show(\"two\") { print(1); }
+                 let mut stack = [1, 0, 2, 3];
+                 let mut sum = 0;
+                 while let Some(x) = stack.pop() && x != 0 {
+                     if x == 2 { continue; }
+                     sum += x;
+                 }
+                 print((sum, stack));
+                 let mut i = 0;
+                 while i < 10 && let Some(n) = Some(i) {
+                     i += 1;
+                     if n > 2 && let 5 = n { break; }
+                 }
+                 let after = 9;
+                 print([i, after]);
+                 let last = loop { if let Some(n) = Some(i) && n > 3 { break n * 2; } };
+                 print(last);
+                 struct P { x: int }
+                 if let P { x } = (P { x: 3 }) && x == 3 { let c = || x + i; print(c()); }
+                 if (true || false) && let true = (false || true) { print(\"or\"); }"
+            ),
+            "[\"yes 5\", \"no\", \"m 3\"]\n[\"no\", \"no\"]\none\n(3, [1])\n[6, 9]\n12\n9\nor\n"
+        );
+    }
+
+    #[test]
     fn loop_with_values() {
         assert_eq!(
             output(

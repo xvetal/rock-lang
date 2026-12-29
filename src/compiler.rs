@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::ast::{
-    Access, Arm, BinaryOp, Block, Expr, ExprKind, FnDecl, LogicalOp, Param, Pattern, PatternKind,
-    Program, Stmt, Type, qualified_name,
+    Access, Arm, BinaryOp, Block, Condition, Expr, ExprKind, FnDecl, LogicalOp, Param, Pattern,
+    PatternKind, Program, Stmt, Type, qualified_name,
 };
 use crate::checker::{Iteration, Method, Resolved};
 use crate::chunk::{Bytecode, Chunk, Function, Op, Step, indexes};
@@ -590,11 +590,10 @@ impl<'a> Compiler<'a> {
                 self.chunk.patch_jump(to_end);
             }
             ExprKind::IfLet {
-                pattern,
-                value,
+                conditions,
                 then_branch,
                 else_branch,
-            } => self.if_let(pattern, value, then_branch, else_branch.as_deref(), pos),
+            } => self.if_let(conditions, then_branch, else_branch.as_deref(), pos),
             ExprKind::While { cond, body } => {
                 let start = self.chunk.code.len();
                 self.expr(cond);
@@ -616,11 +615,7 @@ impl<'a> Compiler<'a> {
                 }
                 self.chunk.emit(Op::Unit, pos);
             }
-            ExprKind::WhileLet {
-                pattern,
-                value,
-                body,
-            } => self.while_let(pattern, value, body, pos),
+            ExprKind::WhileLet { conditions, body } => self.while_let(conditions, body, pos),
             ExprKind::Loop(body) => {
                 let start = self.chunk.code.len();
                 self.loops.push(Loop {
@@ -687,49 +682,69 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    // Keeps the value in a local without a name, as `match` does, and runs
-    // the first branch with the names of the pattern bound if it matches.
+    // Tests `conditions` in turn. The value of each `let` goes into a local
+    // without a name, as in `match`, followed by the names of its pattern.
+    // Gives the jumps of each condition that fails, with the number of locals
+    // there, to pass to `failed`.
+    fn conditions(&mut self, conditions: &[Condition]) -> Vec<(usize, Vec<usize>)> {
+        let tests = conditions.iter().map(|condition| match condition {
+            Condition::Expr(cond) => {
+                self.expr(cond);
+                let jump = self.chunk.emit(Op::JumpIfFalse(0), cond.pos);
+                (self.locals.len(), vec![jump])
+            }
+            Condition::Let(pattern, value) => {
+                self.expr(value);
+                self.chunk.emit(Op::DefineLocal, value.pos);
+                let slot = self.locals.len();
+                self.locals.push(String::new());
+                (slot + 1, self.pattern(slot, pattern, false))
+            }
+        });
+        tests.collect()
+    }
+
+    // Goes where a condition fails and leaves only the first `outer` locals.
+    // The later a condition is, the more locals there are to drop, so each
+    // drops its own and runs into the code of the one before it.
+    fn failed(&mut self, tests: Vec<(usize, Vec<usize>)>, outer: usize, pos: Pos) {
+        let mut left: Vec<usize> = tests.iter().map(|(locals, _)| *locals).collect();
+        left.insert(0, outer);
+        for ((locals, jumps), left) in tests.into_iter().zip(left).rev() {
+            for jump in jumps {
+                self.chunk.patch_jump(jump);
+            }
+            if locals > left {
+                self.chunk.emit(Op::DropLocals(locals - left), pos);
+            }
+        }
+    }
+
     fn if_let(
         &mut self,
-        pattern: &Pattern,
-        value: &Expr,
+        conditions: &[Condition],
         then_branch: &Block,
         else_branch: Option<&Expr>,
         pos: Pos,
     ) {
-        self.expr(value);
-        self.chunk.emit(Op::DefineLocal, value.pos);
-        let slot = self.locals.len();
-        self.locals.push(String::new());
         let outer = self.locals.len();
-        let to_else = self.pattern(slot, pattern, false);
+        let tests = self.conditions(conditions);
         self.block(then_branch, pos);
-        let count = self.locals.len() - outer;
-        if count > 0 {
-            self.chunk.emit(Op::DropLocals(count), pos);
-        }
+        self.chunk
+            .emit(Op::DropLocals(self.locals.len() - outer), pos);
         self.locals.truncate(outer);
         let to_end = self.chunk.emit(Op::Jump(0), pos);
-        for jump in to_else {
-            self.chunk.patch_jump(jump);
-        }
+        self.failed(tests, outer, pos);
         self.else_branch(else_branch, pos);
         self.chunk.patch_jump(to_end);
-        self.chunk.emit(Op::DropLocals(1), pos);
-        self.locals.pop();
     }
 
-    // Keeps the value in a local without a name on each pass, as `if let`
-    // does. `break` and `continue` drop it along with the names of the
-    // pattern, as the loop starts below it.
-    fn while_let(&mut self, pattern: &Pattern, value: &Expr, body: &Block, pos: Pos) {
+    // `break` and `continue` drop the values and the names of the patterns,
+    // as the loop starts below them.
+    fn while_let(&mut self, conditions: &[Condition], body: &Block, pos: Pos) {
         let start = self.chunk.code.len();
         let outer = self.locals.len();
-        self.expr(value);
-        self.chunk.emit(Op::DefineLocal, value.pos);
-        let slot = self.locals.len();
-        self.locals.push(String::new());
-        let to_exit = self.pattern(slot, pattern, false);
+        let tests = self.conditions(conditions);
         self.loops.push(Loop {
             start,
             temps: self.temps,
@@ -744,10 +759,7 @@ impl<'a> Compiler<'a> {
         self.chunk.emit(Op::Jump(start), pos);
         let innermost = self.loops.pop().expect("pushed above");
         self.locals.truncate(outer);
-        for jump in to_exit {
-            self.chunk.patch_jump(jump);
-        }
-        self.chunk.emit(Op::DropLocals(1), pos);
+        self.failed(tests, outer, pos);
         for jump in innermost.breaks {
             self.chunk.patch_jump(jump);
         }
@@ -1816,11 +1828,12 @@ mod tests {
                 Op::GetLocal(0),
                 Op::Int(2),
                 Op::Binary(BinaryOp::Eq),
-                Op::JumpIfFalse(13),
+                Op::JumpIfFalse(14),
                 Op::Int(4),
-                Op::Jump(14),
-                Op::Int(5),
-                Op::DropLocals(1)
+                Op::DropLocals(1),
+                Op::Jump(16),
+                Op::DropLocals(1),
+                Op::Int(5)
             ]
         );
         assert_eq!(
@@ -1833,10 +1846,42 @@ mod tests {
                 Op::GetLocal(1),
                 Op::Pop,
                 Op::Unit,
+                Op::DropLocals(2),
+                Op::Jump(11),
                 Op::DropLocals(1),
-                Op::Jump(10),
+                Op::Unit
+            ]
+        );
+    }
+
+    #[test]
+    fn each_failed_condition_drops_the_locals_before_it() {
+        assert_eq!(
+            code("if true && let 1 = 2 && let n = 3 && false { n; }"),
+            [
+                Op::Bool(true),
+                Op::JumpIfFalse(22),
+                Op::Int(2),
+                Op::DefineLocal,
+                Op::GetLocal(0),
+                Op::Int(1),
+                Op::Binary(BinaryOp::Eq),
+                Op::JumpIfFalse(21),
+                Op::Int(3),
+                Op::DefineLocal,
+                Op::GetLocal(1),
+                Op::DefineLocal,
+                Op::Bool(false),
+                Op::JumpIfFalse(19),
+                Op::GetLocal(2),
+                Op::Pop,
                 Op::Unit,
-                Op::DropLocals(1)
+                Op::DropLocals(3),
+                Op::Jump(23),
+                Op::DropLocals(1),
+                Op::DropLocals(1),
+                Op::DropLocals(1),
+                Op::Unit
             ]
         );
     }
