@@ -31,6 +31,8 @@ pub enum RuntimeErrorKind {
     // By how many bits.
     ShiftOutOfRange(i64),
     NegativeSqrt,
+    // For `to_int`.
+    BadBase(i64),
     StackOverflow,
     IndexOutOfBounds { index: i64, len: usize },
     SliceOutOfBounds { index: i64, len: usize },
@@ -60,6 +62,9 @@ impl fmt::Display for RuntimeErrorKind {
                 write!(f, "cannot shift by {n}, only by 0 to 63")
             }
             RuntimeErrorKind::NegativeSqrt => write!(f, "square root of a negative number"),
+            RuntimeErrorKind::BadBase(base) => {
+                write!(f, "to_int needs a base from 2 to 36, got {base}")
+            }
             RuntimeErrorKind::StackOverflow => {
                 write!(f, "stack overflow: more than {MAX_CALL_DEPTH} nested calls")
             }

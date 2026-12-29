@@ -1388,7 +1388,7 @@ impl<'a> Compiler<'a> {
                     Method::ToInt => Op::ToInt,
                     Method::ToChar => Op::ToChar(self.option()),
                     Method::ToStr => Op::ToStr,
-                    Method::ParseInt => Op::ParseInt(self.option()),
+                    Method::ParseInt if args.is_empty() => Op::ParseInt(self.option()),
                     Method::ToFloat => Op::ToFloat,
                     Method::Truncate => Op::Truncate,
                     Method::Floor => Op::Floor,
@@ -1400,7 +1400,11 @@ impl<'a> Compiler<'a> {
                     Method::Trim => Op::Trim,
                     Method::Keys => Op::Keys,
                     Method::Values => Op::Values,
-                    Method::Contains | Method::Get | Method::Split | Method::Join => {
+                    Method::Contains
+                    | Method::Get
+                    | Method::Split
+                    | Method::Join
+                    | Method::ParseInt => {
                         let [value] = args else {
                             panic!("the checker gives {method:?} one argument");
                         };
@@ -1411,6 +1415,7 @@ impl<'a> Compiler<'a> {
                             Method::Contains => Op::Contains,
                             Method::Get => Op::MapGet(self.option()),
                             Method::Split => Op::Split,
+                            Method::ParseInt => Op::ParseIntIn(self.option()),
                             _ => Op::Join,
                         }
                     }
@@ -2343,6 +2348,7 @@ mod tests {
             fill: None,
             width: 5,
             decimals: None,
+            base: None,
         };
         assert_eq!(
             code(r#""{1:5}""#),

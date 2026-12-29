@@ -376,6 +376,17 @@ impl<W: Write> Vm<W> {
                     let n = s.parse().ok().map(Value::Int);
                     self.stack.push(option_value(option, n));
                 }
+                Op::ParseIntIn(option) => {
+                    let base = self.pop().as_int();
+                    let Value::Str(s) = self.pop() else {
+                        panic!("the checker only lets to_int take a string");
+                    };
+                    if !(2..=36).contains(&base) {
+                        return Err(at(RuntimeErrorKind::BadBase(base)));
+                    }
+                    let n = i64::from_str_radix(&s, base as u32).ok();
+                    self.stack.push(option_value(option, n.map(Value::Int)));
+                }
                 Op::ToFloat => {
                     let n = self.pop().as_int();
                     self.stack.push(Value::Float(n as f64));
@@ -3228,6 +3239,17 @@ Ok("y\n")
             ("\"ab\":>4", "  ab"),
             ("'c':2", "c "),
             ("true:5", "true "),
+            ("255:x", "ff"),
+            ("255:X", "FF"),
+            ("8:o", "10"),
+            ("5:b", "101"),
+            ("0:b", "0"),
+            ("255:4x", "  ff"),
+            ("255:<4X", "FF  "),
+            ("5 & 0b111:08b", "00000101"),
+            ("-255:x", "-ff"),
+            ("-255:06x", "-000ff"),
+            ("-9223372036854775808:x", "-8000000000000000"),
             ("[1, 2]:>8", "  [1, 2]"),
             ("Some(1):8", "Some(1) "),
             ("\"\u{436}\u{436}\":>3", " \u{436}\u{436}"),
@@ -3354,6 +3376,48 @@ Ok("y\n")
             "[1, 2, 3]\n[3, 2, 1]\n[true, false, true]\n[\"a, b, c\", \"\", \"x\"]\n\
              [(1, \"y\"), (2, \"a\"), (2, \"x\")]\n[1, 2]\n"
         );
+    }
+
+    #[test]
+    fn strings_to_ints_in_other_bases() {
+        for (code, text) in [
+            ("\"ff\".to_int(16)", "Some(255)"),
+            ("\"Ff\".to_int(16)", "Some(255)"),
+            ("\"-101\".to_int(2)", "Some(-5)"),
+            ("\"+zz\".to_int(36)", "Some(1295)"),
+            ("\"12\".to_int(10)", "Some(12)"),
+            (
+                "\"-8000000000000000\".to_int(16)",
+                "Some(-9223372036854775808)",
+            ),
+            ("\"8000000000000000\".to_int(16)", "None"),
+            ("\"2\".to_int(2)", "None"),
+            ("\"0xff\".to_int(16)", "None"),
+            ("\"f_f\".to_int(16)", "None"),
+            ("\" f\".to_int(16)", "None"),
+            ("\"\".to_int(16)", "None"),
+            ("\"-\".to_int(16)", "None"),
+            ("\"{-7:b}\".to_int(2)", "Some(-7)"),
+        ] {
+            assert_eq!(
+                output(&format!("print({code});")),
+                format!("{text}\n"),
+                "{code}"
+            );
+        }
+        assert_eq!(
+            output(
+                "let mut a = [\"7\", \"11\"]; let r = &a; let b = 8;
+                 print((r[1].to_int(b + 1), { let k = 3; a[1].to_int(k) }));"
+            ),
+            "(Some(10), Some(4))\n"
+        );
+        for base in ["1", "37", "-16", "4294967312"] {
+            assert_eq!(
+                error(&format!("\"1\".to_int({base});")),
+                format!("1:5: to_int needs a base from 2 to 36, got {base}")
+            );
+        }
     }
 
     #[test]

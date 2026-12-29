@@ -27,3 +27,13 @@ print(describe(mode));
 let color = 0x336699;
 print((color >> 16, color >> 8 & 0xff, color & 0xff));
 print("{ones(0b1011)} {ones(-1)}");
+
+// The same numbers in base 2 and 16, both ways.
+print("{mode:03b} {~WRITE & 0b111:03b}");
+print("#{color:06X} has {color & 0xff:x} at the end");
+for text in ["336699", "-ff", "red"] {
+    match text.to_int(16) {
+        Some(n) => print("{text:>6} is {n}"),
+        None => print("{text:>6} is not a number"),
+    }
+}

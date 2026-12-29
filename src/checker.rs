@@ -7,7 +7,7 @@ use crate::ast::{
     Type, UnaryOp, is_builtin_trait, is_call, name_id, part_of, qualified_name, written,
 };
 use crate::coverage::{Case, Cases, Pat, Search, Witness};
-use crate::lexer::{Fill, Pos};
+use crate::lexer::{Base, Fill, Pos};
 use crate::prelude::{
     ARGS, OPTION, PANIC, PRINT, READ_FILE, READ_LINE, RESULT, WRITE_FILE, short_name,
 };
@@ -41,6 +41,10 @@ pub enum CheckErrorKind {
         found: Type,
     },
     ZerosBefore(Type),
+    NotAnInt {
+        base: Base,
+        found: Type,
+    },
     CallImmutable(String),
     CaptureRef(String),
     NestedBorrowing(Type),
@@ -57,6 +61,11 @@ pub enum CheckErrorKind {
     ArgumentCount {
         name: String,
         expected: usize,
+        found: usize,
+    },
+    TooManyArguments {
+        name: String,
+        most: usize,
         found: usize,
     },
     CannotCompare(Type),
@@ -310,6 +319,10 @@ impl fmt::Display for CheckErrorKind {
                 let s = if *expected == 1 { "" } else { "s" };
                 write!(f, "{name} expects {expected} type argument{s}, got {found}")
             }
+            CheckErrorKind::TooManyArguments { name, most, found } => {
+                let s = if *most == 1 { "" } else { "s" };
+                write!(f, "{name} expects at most {most} argument{s}, got {found}")
+            }
             CheckErrorKind::CannotCompare(ty) => write!(f, "cannot compare values of type {ty}"),
             CheckErrorKind::CannotOrder(ty) => write!(f, "cannot order values of type {ty}"),
             CheckErrorKind::CannotInfer(ty) => write!(f, "type annotations needed for {ty}"),
@@ -332,6 +345,9 @@ impl fmt::Display for CheckErrorKind {
             }
             CheckErrorKind::NotAFloat { decimals, found } => {
                 write!(f, "'.{decimals}' needs a float, found {found}")
+            }
+            CheckErrorKind::NotAnInt { base, found } => {
+                write!(f, "'{base}' needs an int, found {found}")
             }
             CheckErrorKind::ZerosBefore(ty) => {
                 write!(f, "'0' before a width needs a number, found {ty}")
@@ -3489,6 +3505,12 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Formatted { value, format } => {
                 let found = self.value_behind(value);
+                if let Some(base) = format.base
+                    && !matches!(found, Type::Int | Type::Error | Type::Never)
+                {
+                    self.error(CheckErrorKind::NotAnInt { base, found }, pos);
+                    return Type::Str;
+                }
                 match (format.decimals, &found) {
                     (_, Type::Float | Type::Error | Type::Never) => {}
                     (Some(decimals), _) => {
@@ -5317,7 +5339,19 @@ impl<'a> Checker<'a> {
                     "contains" => (Method::Contains, vec![Type::Str], Type::Bool),
                     "to_int" => {
                         let ret = Type::Named(OPTION.to_string(), vec![Type::Int]);
-                        (Method::ParseInt, vec![], ret)
+                        if args.len() > 1 {
+                            self.args(args);
+                            let kind = CheckErrorKind::TooManyArguments {
+                                name: method.to_string(),
+                                most: 1,
+                                found: args.len(),
+                            };
+                            self.error(kind, pos);
+                            return ret;
+                        }
+                        // The base of the digits, if it is not 10.
+                        let params = args.iter().map(|_| Type::Int).collect();
+                        (Method::ParseInt, params, ret)
                     }
                     "to_float" => {
                         let ret = Type::Named(OPTION.to_string(), vec![Type::Float]);
@@ -5941,7 +5975,10 @@ fn g() -> Option<bool> {{ let x: str = \"1\".to_int()?; Option::None }}"
                 "fn f<T>(t: T) -> str { \"{t:05}\" }",
                 "2:27: '0' before a width needs a number, found T",
             ),
+            ("\"{x:x}\"", "2:4: 'x' needs an int, found float"),
+            ("\"{s:08b}\"", "2:4: 'b' needs an int, found str"),
             ("\"{y:.2}\"", "2:3: undefined variable: y"),
+            ("\"{y:x}\"", "2:3: undefined variable: y"),
         ] {
             assert_eq!(errors(&format!("{vars}{code}")), [error], "{code}");
         }
@@ -9014,6 +9051,18 @@ let mut s = S { xs: [] }; s.low(); s.xs.push(|| 1);"
         assert_eq!(
             error("let n: int = \"1\".to_int();"),
             "1:18: expected int, found Option<int>"
+        );
+        assert_eq!(
+            error("\"1\".to_int(\"a\");"),
+            "1:12: expected int, found str"
+        );
+        assert_eq!(
+            error("\"1\".to_int(1, 2);"),
+            "1:5: to_int expects at most 1 argument, got 2"
+        );
+        assert_eq!(
+            error("'1'.to_int(2);"),
+            "1:5: to_int expects 0 arguments, got 1"
         );
         assert_eq!(
             error("\"a\".contains('a');"),

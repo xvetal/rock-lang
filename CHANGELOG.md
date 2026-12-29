@@ -8,6 +8,8 @@
 - `for x in r` goes over the array, string, range or map that a reference `r` leads to, without `*r`
 - Operators on the bits of ints: `&`, `|`, `^`, `~`, `<<` and `>>`, as in `mode & WRITE != 0` and `color >> 16 & 0xff`, with `&=`, `|=`, `^=`, `<<=` and `>>=`; a shift by less than 0 or more than 63 bits stops the program
 - The type of `[]`, `[:]`, `None` and other values with unknown parts from later code, as in `let mut a = []; a.push(1);`, `let mut m = [:]; m["a"] = 1;` and `let mut x = None; x = Some(1);`; code that needs the type before that, as `for x in a` does, is an error that shows where it is
+- Ints in other bases in strings, as `{n:x}`, `{n:X}`, `{n:o}` and `{n:b}` in base 16, 8 and 2, also with a width, as in `{n:08b}`; a negative one has a `-` before its digits
+- A base for `to_int` of a string, as in `"ff".to_int(16)`; one that is not from 2 to 36 stops the program
 
 ### Fixed
 - A closure whose parameter gets a reference without its type written, as in `let f = |x| *x + 1; f(&4)`, no longer crashes or takes the wrong arm of a `match`

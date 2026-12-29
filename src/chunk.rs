@@ -82,6 +82,8 @@ pub enum Op {
     // Replaces a string with `Some` of the int it writes, or `None`, as
     // `ToChar` does.
     ParseInt(Rc<EnumDef>),
+    // As `ParseInt`, for a string below the base of its digits.
+    ParseIntIn(Rc<EnumDef>),
     // Replaces an int with the nearest float.
     ToFloat,
     // Replaces a float with the int left without its fraction.

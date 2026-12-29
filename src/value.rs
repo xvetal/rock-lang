@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use crate::ast::written;
 use crate::chunk::Function;
-use crate::lexer::{Fill, Format, write_float};
+use crate::lexer::{Base, Fill, Format, write_float};
 use crate::prelude::short_name;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -173,8 +173,9 @@ impl fmt::Display for Value {
 impl Value {
     // The value as `{x:8.2}` in a string writes it.
     pub fn formatted(&self, format: Format) -> String {
-        let text = match (self, format.decimals) {
-            (Value::Float(x), Some(decimals)) => fixed(*x, decimals),
+        let text = match (self, format.decimals, format.base) {
+            (Value::Float(x), Some(decimals), _) => fixed(*x, decimals),
+            (Value::Int(n), _, Some(base)) => in_base(*n, base),
             _ => self.to_string(),
         };
         let missing = format.width.saturating_sub(text.chars().count());
@@ -189,6 +190,17 @@ impl Value {
             None if is_number => " ".repeat(missing) + &text,
             Some(Fill::After) | None => text + &" ".repeat(missing),
         }
+    }
+}
+
+fn in_base(n: i64, base: Base) -> String {
+    let sign = if n < 0 { "-" } else { "" };
+    let n = n.unsigned_abs();
+    match base {
+        Base::Binary => format!("{sign}{n:b}"),
+        Base::Octal => format!("{sign}{n:o}"),
+        Base::Hex => format!("{sign}{n:x}"),
+        Base::UpperHex => format!("{sign}{n:X}"),
     }
 }
 

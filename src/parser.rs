@@ -8,7 +8,7 @@ use crate::ast::{
     Signature, Stmt, StructDecl, Target, TraitDecl, Type, UnaryOp, Variant, has_method,
     is_builtin_trait, is_call, part_of, qualified_name, written,
 };
-use crate::lexer::{Located, Piece, Pos, Token};
+use crate::lexer::{Located, NOT_A_FORMAT, Piece, Pos, Token};
 use crate::prelude::{OPTION, RESULT, long_name};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -134,10 +134,7 @@ impl fmt::Display for ParseErrorKind {
             ParseErrorKind::ConstInBlock => write!(f, "'const' cannot be used in a block"),
             ParseErrorKind::OrWithLet => write!(f, "'||' next to 'let' needs parentheses"),
             ParseErrorKind::IsConstant(name) => write!(f, "{name} is a constant"),
-            ParseErrorKind::NotAFormat => write!(
-                f,
-                "expected a format such as '8', '<8', '08' or '.2' after ':'"
-            ),
+            ParseErrorKind::NotAFormat => f.write_str(NOT_A_FORMAT),
             ParseErrorKind::UnknownModule(name) => write!(f, "unknown module: {name}"),
             ParseErrorKind::AlreadyDeclared(name) => write!(f, "{name} is already declared"),
             ParseErrorKind::BreakOutsideLoop => write!(f, "'break' outside of a loop"),
@@ -3940,7 +3937,9 @@ mod tests {
     #[test]
     fn formats() {
         let formatted = |fill, width, decimals| {
+            let base = None;
             let format = Format {
+                base,
                 fill,
                 width,
                 decimals,
@@ -3957,9 +3956,10 @@ mod tests {
         ] {
             assert_eq!(parse(&format!("\"{{a + b:{format}}}\"")), tree, "{format}");
         }
-        let not_a_format = "1:4: expected a format such as '8', '<8', '08' or '.2' after ':'";
+        let not_a_format = "1:4: expected a format such as '8', '<8', '08', '.2' or 'x' after ':'";
         for format in [
             "", "abc", " 5", "5 ", ".2f", "0", "00", "<", "<08", "5.", ".", "0.2", "<.2", "5.1.2",
+            ".2x", "0X", "<x", "d", "xx", "x8", "5 x",
         ] {
             let code = format!("\"{{x:{format}}}\"");
             assert_eq!(errors(&code), [not_a_format], "{format}");
