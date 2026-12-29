@@ -3,7 +3,7 @@
 ## [Unreleased]
 
 ### Added
-- `&&` after `if let` and `while let`, as in `if let Some(n) = x && n > 3 { ... }` and `if ready && let Some(n) = x && let Some(m) = f(n) { ... }`, where each part sees the variables of those before it and `else` runs if any of them fails
+- `&&` after `if let` and `while let`, as in `if let Some(n) = x && n > 3 { ... }` and `if ready && let Some(n) = x && let Some(m) = f(n) { ... }`, where each part sees the variables of those before it and `else` runs if any of them fails; a part such as `let m = n * 2` can name a value for the next ones
 
 ### Changed
 - `&&` ends the value of `if let` and `while let`, so `if let false = a && b` now means `(let false = a) && b`, and `||` there needs parentheses, as in `if let false = (a || b)`

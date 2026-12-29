@@ -3548,7 +3548,12 @@ impl<'a> Checker<'a> {
                 }
                 Condition::Let(pattern, value) => {
                     let ty = self.scrutinee(value);
-                    self.refutable(pattern, &ty, what);
+                    if conditions.len() == 1 {
+                        self.refutable(pattern, &ty, what);
+                    } else {
+                        // It may only name a value for the other conditions.
+                        self.pattern(pattern, &ty);
+                    }
                 }
             }
             diverges.get_or_insert(self.diverges);
@@ -5988,6 +5993,7 @@ const F: float = 1.5; const D: [str] = [];
             "let x = Some(1); if let Some(n) = x && n > 0 && let Some(m) = Some(n) { m; }",
             "let x = Some(1); if let Some(x) = x && x > 0 { x + 1; }",
             "let x = Some(1); if true && let Some(n) = x { n } else { 2 };",
+            "if let n = 1 && let m = n * 2 && m > 1 { m; }",
             // A later condition may not be reached.
             "fn f(x: Option<int>) -> int { if let Some(1) = x && return 1 { 2 } else { 3 } }",
         ] {
@@ -6018,12 +6024,7 @@ const F: float = 1.5; const D: [str] = [];
         }
         assert_eq!(
             warnings("while let Some(n) = Some(1) && let m = 2 && let k = 3 { k; }"),
-            [
-                "1:36: the pattern of while let matches every value",
-                "1:49: the pattern of while let matches every value",
-                "1:16: unused variable: n",
-                "1:36: unused variable: m",
-            ]
+            ["1:16: unused variable: n", "1:36: unused variable: m"]
         );
     }
 
