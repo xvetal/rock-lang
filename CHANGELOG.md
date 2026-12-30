@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.40.0] - 2026-12-31
+
 ### Added
 - The module `std::random` with `random::new()` and `random::seeded(42)`, which make a `Random` with methods `int`, as in `rng.int(1..=6)`, `float`, `pick` of an array and `shuffle`, as in `rng.shuffle(&mut a)`, and the built-in function `random_seed`, which returns another int each time
 - The built-in functions `now`, which returns the seconds from the start of 1970, and `clock`, which returns those from the start of the program as a float, and the module `std::time` with `date`, as in `time::date(now())`, which gives a `Date` in UTC with fields such as `year` and a method `to_str`
