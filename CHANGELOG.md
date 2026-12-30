@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.39.0] - 2026-12-30
+
 ### Added
 - `to_upper` and `to_lower` of a string and of a character, as in `"Rock".to_lower() == "rock"`, for any alphabet; a character stays as it is if its other case takes more than one, so `"ß".to_upper()` is `"SS"` but `'ß'.to_upper()` is `'ß'`
 - Floats with a power of 10, as in `1.5e3`, `1e-3` and `6.022e23`; such a number is a float without a dot too
