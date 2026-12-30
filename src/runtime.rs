@@ -103,6 +103,9 @@ pub fn binary(op: &BinaryOp, l: Value, r: Value) -> Result<Value, RuntimeErrorKi
     {
         return result.map(Value::Float);
     }
+    if let (Value::Int(l), Value::Int(r)) = (&l, &r) {
+        return int_binary(op, *l, *r);
+    }
     match op {
         BinaryOp::Eq => Ok(Value::Bool(l == r)),
         BinaryOp::Ne => Ok(Value::Bool(l != r)),
@@ -110,27 +113,38 @@ pub fn binary(op: &BinaryOp, l: Value, r: Value) -> Result<Value, RuntimeErrorKi
         BinaryOp::Le => Ok(Value::Bool(order(&l, &r).is_le())),
         BinaryOp::Gt => Ok(Value::Bool(order(&l, &r).is_gt())),
         BinaryOp::Ge => Ok(Value::Bool(order(&l, &r).is_ge())),
-        BinaryOp::Add => match (l, r) {
+        _ => match (l, r) {
             (Value::Str(l), Value::Str(r)) => Ok(Value::Str(format!("{l}{r}").into())),
-            (l, r) => checked(l.as_int().checked_add(r.as_int())),
+            (l, r) => panic!("the checker lets no {op:?} take {l} and {r}"),
         },
-        BinaryOp::Sub => checked(l.as_int().checked_sub(r.as_int())),
-        BinaryOp::Mul => checked(l.as_int().checked_mul(r.as_int())),
-        BinaryOp::Div => checked(l.as_int().checked_div(divisor(r)?)),
-        // `i64::MIN % -1` is 0. `checked_rem` reports an overflow there,
-        // as the quotient does not fit, but the remainder does.
-        BinaryOp::Rem => Ok(Value::Int(l.as_int().wrapping_rem(divisor(r)?))),
-        BinaryOp::BitAnd => Ok(Value::Int(l.as_int() & r.as_int())),
-        BinaryOp::BitOr => Ok(Value::Int(l.as_int() | r.as_int())),
-        BinaryOp::BitXor => Ok(Value::Int(l.as_int() ^ r.as_int())),
-        // The bits that do not fit are lost, which is no overflow.
-        BinaryOp::Shl => Ok(Value::Int(l.as_int() << shift(r)?)),
-        BinaryOp::Shr => Ok(Value::Int(l.as_int() >> shift(r)?)),
     }
 }
 
-fn shift(value: Value) -> Result<u32, RuntimeErrorKind> {
-    let n = value.as_int();
+fn int_binary(op: &BinaryOp, l: i64, r: i64) -> Result<Value, RuntimeErrorKind> {
+    match op {
+        BinaryOp::Eq => Ok(Value::Bool(l == r)),
+        BinaryOp::Ne => Ok(Value::Bool(l != r)),
+        BinaryOp::Lt => Ok(Value::Bool(l < r)),
+        BinaryOp::Le => Ok(Value::Bool(l <= r)),
+        BinaryOp::Gt => Ok(Value::Bool(l > r)),
+        BinaryOp::Ge => Ok(Value::Bool(l >= r)),
+        BinaryOp::Add => checked(l.checked_add(r)),
+        BinaryOp::Sub => checked(l.checked_sub(r)),
+        BinaryOp::Mul => checked(l.checked_mul(r)),
+        BinaryOp::Div => checked(l.checked_div(divisor(r)?)),
+        // `i64::MIN % -1` is 0. `checked_rem` reports an overflow there,
+        // as the quotient does not fit, but the remainder does.
+        BinaryOp::Rem => Ok(Value::Int(l.wrapping_rem(divisor(r)?))),
+        BinaryOp::BitAnd => Ok(Value::Int(l & r)),
+        BinaryOp::BitOr => Ok(Value::Int(l | r)),
+        BinaryOp::BitXor => Ok(Value::Int(l ^ r)),
+        // The bits that do not fit are lost, which is no overflow.
+        BinaryOp::Shl => Ok(Value::Int(l << shift(r)?)),
+        BinaryOp::Shr => Ok(Value::Int(l >> shift(r)?)),
+    }
+}
+
+fn shift(n: i64) -> Result<u32, RuntimeErrorKind> {
     match u32::try_from(n) {
         Ok(bits) if bits < i64::BITS => Ok(bits),
         _ => Err(RuntimeErrorKind::ShiftOutOfRange(n)),
@@ -276,8 +290,8 @@ fn slice_range(
     Ok(start..end)
 }
 
-fn divisor(value: Value) -> Result<i64, RuntimeErrorKind> {
-    match value.as_int() {
+fn divisor(n: i64) -> Result<i64, RuntimeErrorKind> {
+    match n {
         0 => Err(RuntimeErrorKind::DivisionByZero),
         n => Ok(n),
     }

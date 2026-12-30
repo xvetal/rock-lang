@@ -116,16 +116,16 @@ impl<W: Write> Vm<W> {
             stack: 0,
             keep: None,
         };
-        while let Some(op) = frame.function.chunk.code.get(frame.ip).cloned() {
+        while let Some(op) = frame.function.chunk.code.get(frame.ip) {
             let pos = frame.function.chunk.positions[frame.ip];
             let at = |kind: RuntimeErrorKind| kind.at(pos);
             frame.ip += 1;
             match op {
-                Op::Int(n) => self.stack.push(Value::Int(n)),
-                Op::Float(x) => self.stack.push(Value::Float(x)),
-                Op::Bool(b) => self.stack.push(Value::Bool(b)),
-                Op::Str(s) => self.stack.push(Value::Str(s)),
-                Op::Char(c) => self.stack.push(Value::Char(c)),
+                &Op::Int(n) => self.stack.push(Value::Int(n)),
+                &Op::Float(x) => self.stack.push(Value::Float(x)),
+                &Op::Bool(b) => self.stack.push(Value::Bool(b)),
+                Op::Str(s) => self.stack.push(Value::Str(Rc::clone(s))),
+                &Op::Char(c) => self.stack.push(Value::Char(c)),
                 Op::Unit => self.stack.push(Value::Unit),
                 Op::Pop => {
                     self.pop();
@@ -134,25 +134,25 @@ impl<W: Write> Vm<W> {
                     let value = self.pop();
                     self.locals.push(value);
                 }
-                Op::GetLocal(slot) => self.stack.push(self.locals[frame.locals + slot].clone()),
-                Op::SetLocal(slot) => self.locals[frame.locals + slot] = self.pop(),
-                Op::DropLocals(count) => self.locals.truncate(self.locals.len() - count),
+                &Op::GetLocal(slot) => self.stack.push(self.locals[frame.locals + slot].clone()),
+                &Op::SetLocal(slot) => self.locals[frame.locals + slot] = self.pop(),
+                &Op::DropLocals(count) => self.locals.truncate(self.locals.len() - count),
                 Op::DefineConstant => {
                     let value = self.pop();
                     self.constants.push(value);
                 }
-                Op::GetConstant(place) => self.stack.push(self.constants[place].clone()),
+                &Op::GetConstant(place) => self.stack.push(self.constants[place].clone()),
                 Op::Unary(op) => {
                     let value = self.pop();
-                    self.stack.push(unary(&op, value).map_err(at)?);
+                    self.stack.push(unary(op, value).map_err(at)?);
                 }
                 Op::Binary(op) => {
                     let r = self.pop();
                     let l = self.pop();
-                    self.stack.push(binary(&op, l, r).map_err(at)?);
+                    self.stack.push(binary(op, l, r).map_err(at)?);
                 }
-                Op::Jump(target) => frame.ip = target,
-                Op::Try { ok, target } => {
+                &Op::Jump(target) => frame.ip = target,
+                &Op::Try { ok, target } => {
                     let Some(Value::Enum(value)) = self.stack.last() else {
                         panic!("the checker only lets ? take an Option or a Result");
                     };
@@ -166,17 +166,18 @@ impl<W: Write> Vm<W> {
                         frame.ip = target;
                     }
                 }
-                Op::JumpIfFalse(target) => {
+                &Op::JumpIfFalse(target) => {
                     if !self.pop().as_bool() {
                         frame.ip = target;
                     }
                 }
-                Op::Function(index) => {
+                &Op::Function(index) => {
                     let function = Rc::clone(&self.functions[index]);
                     self.stack.push(Value::Function(function));
                 }
                 Op::Closure { function, captures } => {
                     let captures = self.stack.split_off(self.stack.len() - captures);
+                    let function = Rc::clone(function);
                     let closure = Closure { function, captures };
                     self.stack.push(Value::Closure(Rc::new(closure)));
                 }
@@ -200,12 +201,12 @@ impl<W: Write> Vm<W> {
                         Value::Map(_) => MAP,
                         _ => panic!("the checker lets no other type have traits"),
                     };
-                    let own = self.methods.get(ty).and_then(|m| m.get(&*name));
-                    let index = *own.unwrap_or_else(|| &self.methods[&*of][&*name]);
+                    let own = self.methods.get(ty).and_then(|m| m.get(&**name));
+                    let index = *own.unwrap_or_else(|| &self.methods[&**of][&**name]);
                     let function = Rc::clone(&self.functions[index]);
                     self.stack[args - 1] = Value::Function(function);
                 }
-                Op::Call(argc) => {
+                &Op::Call(argc) => {
                     let args = self.stack.len() - argc;
                     let mut place = None;
                     if let Value::Ref(callee) = &self.stack[args - 1] {
@@ -410,7 +411,7 @@ impl<W: Write> Vm<W> {
                     let c = u32::try_from(n).ok().and_then(char::from_u32);
                     self.stack.push(option_value(option, c.map(Value::Char)));
                 }
-                Op::Range(inclusive) => {
+                &Op::Range(inclusive) => {
                     let end = self.pop().as_int();
                     let start = self.pop().as_int();
                     self.stack.push(Value::Range {
@@ -542,20 +543,20 @@ impl<W: Write> Vm<W> {
                     let parts = s.split(&*separator).map(|part| Value::Str(part.into()));
                     self.stack.push(Value::Array(Rc::new(parts.collect())));
                 }
-                Op::Format(count) => {
+                &Op::Format(count) => {
                     let parts = self.stack.split_off(self.stack.len() - count);
                     let s: String = parts.iter().map(ToString::to_string).collect();
                     self.stack.push(Value::Str(s.into()));
                 }
-                Op::Write(format) => {
+                &Op::Write(format) => {
                     let text = self.pop().formatted(format);
                     self.stack.push(Value::Str(text.into()));
                 }
-                Op::Array(count) => {
+                &Op::Array(count) => {
                     let items = self.stack.split_off(self.stack.len() - count);
                     self.stack.push(Value::Array(Rc::new(items)));
                 }
-                Op::Map(count) => {
+                &Op::Map(count) => {
                     let values = self.stack.split_off(self.stack.len() - 2 * count);
                     self.stack.push(map(values));
                 }
@@ -578,12 +579,13 @@ impl<W: Write> Vm<W> {
                     });
                     self.stack.push(Value::Array(Rc::new(items.collect())));
                 }
-                Op::Tuple(count) => {
+                &Op::Tuple(count) => {
                     let items = self.stack.split_off(self.stack.len() - count);
                     self.stack.push(Value::Tuple(Rc::new(items)));
                 }
                 Op::Struct { def, fields } => {
-                    let fields = self.fields(&fields);
+                    let fields = self.fields(fields);
+                    let def = Rc::clone(def);
                     let value = Struct { def, fields };
                     self.stack.push(Value::Struct(Rc::new(value)));
                 }
@@ -593,7 +595,7 @@ impl<W: Write> Vm<W> {
                     };
                     let values = self.stack.split_off(self.stack.len() - fields.len());
                     let updated = Rc::make_mut(&mut base);
-                    for (value, place) in values.into_iter().zip(fields) {
+                    for (value, &place) in values.into_iter().zip(fields) {
                         updated.fields[place] = value;
                     }
                     self.stack.push(Value::Struct(base));
@@ -603,10 +605,10 @@ impl<W: Write> Vm<W> {
                     variant,
                     fields,
                 } => {
-                    let fields = self.fields(&fields);
+                    let fields = self.fields(fields);
                     let value = Enum {
-                        def,
-                        variant,
+                        def: Rc::clone(def),
+                        variant: *variant,
                         fields,
                     };
                     self.stack.push(Value::Enum(Rc::new(value)));
@@ -639,7 +641,7 @@ impl<W: Write> Vm<W> {
                     let slice = slice_by(value, start, end, inclusive).map_err(at)?;
                     self.stack.push(slice);
                 }
-                Op::Field(place) => {
+                &Op::Field(place) => {
                     let field = match self.pop() {
                         Value::Struct(value) => value.fields[place].clone(),
                         Value::Enum(value) => value.fields[place].clone(),
@@ -650,7 +652,7 @@ impl<W: Write> Vm<W> {
                     };
                     self.stack.push(field);
                 }
-                Op::IsVariant(variant) => {
+                &Op::IsVariant(variant) => {
                     let Value::Enum(value) = self.pop() else {
                         panic!("the checker only lets enums be matched against variants");
                     };
@@ -663,7 +665,10 @@ impl<W: Write> Vm<W> {
                     self.stack.push(slice(value, start, end).map_err(at)?);
                 }
                 Op::SetPlace { slot, path } => {
-                    let mut place = self.resolve(frame.locals + slot, &path);
+                    if self.set(frame.locals + slot, path) {
+                        continue;
+                    }
+                    let mut place = self.resolve(frame.locals + slot, path);
                     let value = self.pop();
                     if let Some(Key::Entry(_)) = place.path.last() {
                         let Some(Key::Entry(key)) = place.path.pop() else {
@@ -679,7 +684,7 @@ impl<W: Write> Vm<W> {
                 }
                 Op::Push { slot, path } => {
                     let value = self.pop();
-                    let place = self.resolve(frame.locals + slot, &path);
+                    let place = self.resolve(frame.locals + slot, path);
                     match (self.place(&place).map_err(at)?, value) {
                         (Value::Array(items), value) => Rc::make_mut(items).push(value),
                         (Value::Str(s), Value::Char(c)) => *s = format!("{s}{c}").into(),
@@ -688,7 +693,7 @@ impl<W: Write> Vm<W> {
                     self.stack.push(Value::Unit);
                 }
                 Op::ArrayPop { slot, path, option } => {
-                    let place = self.resolve(frame.locals + slot, &path);
+                    let place = self.resolve(frame.locals + slot, path);
                     let Value::Array(items) = self.place(&place).map_err(at)? else {
                         panic!("the checker only lets pop change an array");
                     };
@@ -698,7 +703,7 @@ impl<W: Write> Vm<W> {
                 Op::Insert { slot, path, option } => {
                     let value = self.pop();
                     let key = self.pop();
-                    let place = self.resolve(frame.locals + slot, &path);
+                    let place = self.resolve(frame.locals + slot, path);
                     let Value::Map(entries) = self.place(&place).map_err(at)? else {
                         panic!("the checker only lets insert change a map");
                     };
@@ -707,7 +712,7 @@ impl<W: Write> Vm<W> {
                 }
                 Op::Remove { slot, path, option } => {
                     let key = self.pop();
-                    let place = self.resolve(frame.locals + slot, &path);
+                    let place = self.resolve(frame.locals + slot, path);
                     let Value::Map(entries) = self.place(&place).map_err(at)? else {
                         panic!("the checker only lets remove change a map");
                     };
@@ -715,7 +720,7 @@ impl<W: Write> Vm<W> {
                     let old = old.map(|i| Rc::make_mut(entries).remove(i).1);
                     self.stack.push(option_value(option, old));
                 }
-                Op::Sort { slot, ref path } | Op::Reverse { slot, ref path } => {
+                Op::Sort { slot, path } | Op::Reverse { slot, path } => {
                     let sort = matches!(op, Op::Sort { .. });
                     let place = self.resolve(frame.locals + slot, path);
                     let Value::Array(items) = self.place(&place).map_err(at)? else {
@@ -730,7 +735,7 @@ impl<W: Write> Vm<W> {
                     self.stack.push(Value::Unit);
                 }
                 Op::Ref { slot, path } => {
-                    let place = self.resolve(frame.locals + slot, &path);
+                    let place = self.resolve(frame.locals + slot, path);
                     self.place(&place).map_err(at)?;
                     self.stack.push(Value::Ref(Rc::new(place)));
                 }
@@ -744,6 +749,26 @@ impl<W: Write> Vm<W> {
             }
         }
         Ok(self.stack.pop().unwrap_or(Value::Unit))
+    }
+
+    // Does what `SetPlace` does without a `Place`, which takes memory for each
+    // path. Changes nothing and gives false if the path leads through another
+    // reference than one in the local, or to nothing that is there.
+    fn set(&mut self, slot: usize, path: &[Step]) -> bool {
+        let first = self.stack.len() - indexes(path);
+        let start = match &self.locals[slot] {
+            Value::Ref(place) => {
+                let place = Rc::clone(place);
+                place_in(&mut self.locals, &place).ok()
+            }
+            _ => Some(&mut self.locals[slot]),
+        };
+        let Some(old) = start.and_then(|start| step_to(start, path, &self.stack[first..])) else {
+            return false;
+        };
+        *old = mem::replace(&mut self.stack[first - 1], Value::Unit);
+        self.stack.truncate(first - 1);
+        true
     }
 
     // The place that `path` leads to from the local in `slot`, taking the
@@ -802,41 +827,8 @@ impl<W: Write> Vm<W> {
         Some(value)
     }
 
-    // Copies every array, map and struct on the way that another value still
-    // shares, so a change through the result is not seen through that value.
-    // Each index is checked again, though no call can pass a `&mut` to an
-    // array together with a reference into it.
     fn place(&mut self, place: &Place) -> Result<&mut Value, RuntimeErrorKind> {
-        let mut value = &mut self.locals[place.slot];
-        for key in &place.path {
-            value = match *key {
-                Key::Entry(ref key) => {
-                    let Value::Map(entries) = value else {
-                        panic!("the checker only lets maps be indexed by a key");
-                    };
-                    let i = find(entries, key)
-                        .map_err(|_| RuntimeErrorKind::KeyNotFound(inner(key)))?;
-                    &mut Rc::make_mut(entries)[i].1
-                }
-                Key::Index(index) => {
-                    let Value::Array(items) = value else {
-                        panic!("the checker only lets arrays be indexed");
-                    };
-                    let items = Rc::make_mut(items);
-                    let len = items.len();
-                    usize::try_from(index)
-                        .ok()
-                        .and_then(|i| items.get_mut(i))
-                        .ok_or(RuntimeErrorKind::IndexOutOfBounds { index, len })?
-                }
-                Key::Field(field) => match value {
-                    Value::Struct(value) => &mut Rc::make_mut(value).fields[field],
-                    Value::Tuple(items) => &mut Rc::make_mut(items)[field],
-                    _ => panic!("the checker only lets structs and tuples have fields"),
-                },
-            };
-        }
-        Ok(value)
+        place_in(&mut self.locals, place)
     }
 
     fn pop(&mut self) -> Value {
@@ -857,14 +849,75 @@ impl<W: Write> Vm<W> {
     }
 }
 
+// Copies every array, map and struct on the way that another value still
+// shares, so a change through the result is not seen through that value.
+// Each index is checked again, though no call can pass a `&mut` to an
+// array together with a reference into it.
+fn place_in<'a>(locals: &'a mut [Value], place: &Place) -> Result<&'a mut Value, RuntimeErrorKind> {
+    let mut value = &mut locals[place.slot];
+    for key in &place.path {
+        value = match *key {
+            Key::Entry(ref key) => {
+                let Value::Map(entries) = value else {
+                    panic!("the checker only lets maps be indexed by a key");
+                };
+                let i =
+                    find(entries, key).map_err(|_| RuntimeErrorKind::KeyNotFound(inner(key)))?;
+                &mut Rc::make_mut(entries)[i].1
+            }
+            Key::Index(index) => {
+                let Value::Array(items) = value else {
+                    panic!("the checker only lets arrays be indexed");
+                };
+                let items = Rc::make_mut(items);
+                let len = items.len();
+                usize::try_from(index)
+                    .ok()
+                    .and_then(|i| items.get_mut(i))
+                    .ok_or(RuntimeErrorKind::IndexOutOfBounds { index, len })?
+            }
+            Key::Field(field) => match value {
+                Value::Struct(value) => &mut Rc::make_mut(value).fields[field],
+                Value::Tuple(items) => &mut Rc::make_mut(items)[field],
+                _ => panic!("the checker only lets structs and tuples have fields"),
+            },
+        };
+    }
+    Ok(value)
+}
+
+// The value that `path` with these indexes and keys leads to from `value`, or
+// `None` if it is not there or a reference is on the way. It copies as
+// `place_in` does.
+fn step_to<'a>(value: &'a mut Value, path: &[Step], indexes: &[Value]) -> Option<&'a mut Value> {
+    let mut value = value;
+    let mut indexes = indexes.iter();
+    for step in path {
+        value = match (step, value) {
+            (Step::Index, Value::Array(items)) => {
+                let index = usize::try_from(indexes.next()?.as_int()).ok()?;
+                Rc::make_mut(items).get_mut(index)?
+            }
+            (Step::Key, Value::Map(entries)) => {
+                let i = find(entries, indexes.next()?).ok()?;
+                &mut Rc::make_mut(entries)[i].1
+            }
+            (Step::Field(field), Value::Struct(value)) => &mut Rc::make_mut(value).fields[*field],
+            (Step::Field(field), Value::Tuple(items)) => &mut Rc::make_mut(items)[*field],
+            _ => return None,
+        };
+    }
+    (!matches!(value, Value::Ref(_))).then_some(value)
+}
+
 // `Some(value)`, or `None` without a value, of the `Option` that `def` is.
-fn option_value(def: Rc<EnumDef>, value: Option<Value>) -> Value {
+fn option_value(def: &Rc<EnumDef>, value: Option<Value>) -> Value {
     let (variant, fields) = match value {
         Some(value) => (1, vec![value]),
         None => (0, Vec::new()),
     };
     let value = Enum {
-        def,
+        def: Rc::clone(def),
         variant,
         fields,
     };
@@ -892,13 +945,13 @@ fn names_in(path: &str) -> Result<Vec<String>, String> {
 }
 
 // `Ok` of the value, or `Err` of the message, of the `Result` that `def` is.
-fn result_value(def: Rc<EnumDef>, result: Result<Value, String>) -> Value {
+fn result_value(def: &Rc<EnumDef>, result: Result<Value, String>) -> Value {
     let (variant, field) = match result {
         Ok(value) => (0, value),
         Err(message) => (1, Value::Str(message.into())),
     };
     let value = Enum {
-        def,
+        def: Rc::clone(def),
         variant,
         fields: vec![field],
     };
@@ -1438,6 +1491,32 @@ mod tests {
         assert_eq!(output(input), "[\"x\": 2]\n");
         let input = "let mut a = [[1: 2]]; let n = a; a[0][1] = 0; print((a, n));";
         assert_eq!(output(input), "([[1: 0]], [[1: 2]])\n");
+    }
+
+    #[test]
+    fn writes_leave_copies_alone() {
+        let input = r#"struct C { items: &mut [int], at: int }
+            impl C {
+                fn put(mut self, x: int) {
+                    self.items[self.at] = x; self.at += 1; self.items[self.at] = x + 1;
+                }
+            }
+            fn f(r: &mut [[int]]) { r[0][1] = 6; let q = &mut r[1]; q[1] = 7; *q = [0]; }
+            let mut xs = [0, 0, 0]; C { items: &mut xs, at: 0 }.put(7); print(xs);
+            let mut g = [[1, 2], [3, 4]]; let old = g; let row = g[1];
+            g[1][0] = 9; print((g, old, row)); f(&mut g); print((g, old));
+            let mut m = ["a": [1, 2]]; let was = m;
+            m["a"][1] = 5; m["b"] = [0]; print((m, was));
+            let mut t = (1, [2, 3]); let first = t; t.1[0] += 10; t.0 = 4; print((t, first));
+            let mut z = [1]; z[0] = { z = [5, 6]; 3 }; print(z);"#;
+        let expected = r#"[7, 8, 0]
+([[1, 2], [9, 4]], [[1, 2], [3, 4]], [3, 4])
+([[1, 6], [0]], [[1, 2], [3, 4]])
+(["a": [1, 5], "b": [0]], ["a": [1, 2]])
+((4, [12, 3]), (1, [2, 3]))
+[3, 6]
+"#;
+        assert_eq!(output(input), expected);
     }
 
     #[test]

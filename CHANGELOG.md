@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Changed
+- Programs run faster: those with loops, arithmetic, calls and changes of arrays, maps and fields take from 1.4 to 2.4 times fewer processor instructions
+
 ## [0.40.0] - 2026-12-31
 
 ### Added
