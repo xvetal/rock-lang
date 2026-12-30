@@ -174,6 +174,7 @@ impl Value {
     // The value as `{x:8.2}` in a string writes it.
     pub fn formatted(&self, format: Format) -> String {
         let text = match (self, format.decimals, format.base) {
+            (Value::Float(x), decimals, _) if format.exponent => scientific(*x, decimals),
             (Value::Float(x), Some(decimals), _) => fixed(*x, decimals),
             (Value::Int(n), _, Some(base)) => in_base(*n, base),
             _ => self.to_string(),
@@ -215,6 +216,29 @@ fn away_from_zero(mut rounded: String, half: &str) -> String {
         rounded.push(char::from(digit as u8 + 1));
     }
     rounded
+}
+
+// `x` with a power of 10 after a digit from 1 to 9, and with this many digits
+// after the dot or as many as make it read back the same.
+fn scientific(x: f64, decimals: Option<usize>) -> String {
+    let Some(decimals) = decimals else {
+        return format!("{x:e}");
+    };
+    // No minus before zeros, as in `fixed`.
+    let x = if x == 0.0 { 0.0 } else { x };
+    let parts = |decimals: usize| {
+        let text = format!("{x:.decimals$e}");
+        let (digits, power) = text.split_once('e').expect("this format has an `e`");
+        (digits.to_string(), power.to_string())
+    };
+    let (rounded, power) = parts(decimals);
+    let (half, _) = parts(decimals + 1);
+    // No float has more digits than this, so these are all of them.
+    let is_half = || parts(800).0.trim_end_matches('0') == half;
+    if half.ends_with('5') && is_half() {
+        return format!("{}e{power}", away_from_zero(rounded, &half));
+    }
+    format!("{rounded}e{power}")
 }
 
 // `x` with this many digits after the dot. A half goes away from zero, as in

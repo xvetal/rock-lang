@@ -2378,6 +2378,7 @@ mod tests {
             fill: None,
             width: 5,
             decimals: None,
+            exponent: false,
             base: None,
         };
         assert_eq!(

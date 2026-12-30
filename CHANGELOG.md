@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- Floats with a power of 10 in strings, as `{x:e}`, which gives `6.022e23`, `{x:.2e}` with 2 digits after the dot and `{x:12.2e}` with a width; `{x:e}` has as many digits as `to_float` needs to read the same number
+
 ### Fixed
 - `{x:.1}` and other numbers of digits after the dot round a half of a large float to the nearest result, so `1125899906842624.25` gives `1125899906842624.3` and not `1125899906842624.5`
 

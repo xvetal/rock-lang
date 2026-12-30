@@ -231,7 +231,9 @@ pub struct Format {
     pub width: usize,
     // How many digits a float has after the dot.
     pub decimals: Option<usize>,
-    // The letter at the end, for an int.
+    // Whether a float has a power of 10, for an `e` at the end.
+    pub exponent: bool,
+    // Another letter at the end, for an int.
     pub base: Option<Base>,
 }
 
@@ -295,6 +297,9 @@ impl fmt::Display for Format {
         }
         if let Some(n) = self.decimals {
             write!(f, ".{n}")?;
+        }
+        if self.exponent {
+            f.write_str("e")?;
         }
         match self.base {
             Some(base) => write!(f, "{base}"),
@@ -412,7 +417,7 @@ fn lex(
                     Token::Format(format(&text, start)?)
                 }
                 // The parser would not see these, as they make no tokens.
-                None if ["#", "0x}", "0o}", "0b}"]
+                None if ["#", "0x}", "0o}", "0b}", "0e}"]
                     .iter()
                     .any(|start| chars.clone().take(start.len()).eq(start.chars())) =>
                 {
@@ -603,7 +608,7 @@ fn prefixed_digits(
 // at once, as `5.10` would be the number 5.1.
 fn format_text(chars: &Peekable<Chars>) -> Option<String> {
     let text: String = chars.clone().take_while(|&c| c != '}').collect();
-    let number = text.strip_suffix(|c| Base::of(c).is_some());
+    let number = text.strip_suffix(|c| c == 'e' || Base::of(c).is_some());
     let filled = number.unwrap_or(&text);
     let size = filled.strip_prefix(['<', '>', '0']);
     let (width, decimals) = match size.unwrap_or(filled).split_once('.') {
@@ -614,7 +619,7 @@ fn format_text(chars: &Peekable<Chars>) -> Option<String> {
     let has_width = is_number(width) && !width.starts_with('0');
     let fits = match decimals {
         Some(decimals) => {
-            number.is_none()
+            (number.is_none() || text.ends_with('e'))
                 && is_number(decimals)
                 && (has_width || width.is_empty() && size.is_none())
         }
@@ -626,7 +631,8 @@ fn format_text(chars: &Peekable<Chars>) -> Option<String> {
 // The format of `text`, which `format_text` gave.
 fn format(text: &str, pos: Pos) -> Result<Format, String> {
     let base = text.chars().last().and_then(Base::of);
-    let text = if base.is_some() {
+    let exponent = text.ends_with('e');
+    let text = if base.is_some() || exponent {
         &text[..text.len() - 1]
     } else {
         text
@@ -650,6 +656,7 @@ fn format(text: &str, pos: Pos) -> Result<Format, String> {
         fill,
         width: some(width)?.unwrap_or(0),
         decimals: some(decimals)?,
+        exponent,
         base,
     })
 }
@@ -1462,17 +1469,25 @@ mod tests {
             "\"{x:<8.10}\"",
             "\"a{x:05}b{y:.0}\"",
             "\"{x:x}{x:08b}{x:<5o}{x:X}\"",
+            "\"{x:e}{x:.2e}{x:<12e}{x:012.0e}\"",
         ] {
             assert_eq!(
                 tokens(code).unwrap()[0].to_string(),
                 code.replace(':', " :").replace('}', " }")
             );
         }
-        for size in ["#x", "#", "0x", "0b"] {
+        for size in ["#x", "#", "0x", "0b", "0e"] {
             let error = format!("1:4: {NOT_A_FORMAT}");
             assert_eq!(tokens(&format!("\"{{x:{size}}}\"")), Err(error));
         }
-        for size in ["101", "101x", ".101", "99999999999999999999999"] {
+        for size in [
+            "101",
+            "101x",
+            ".101",
+            ".101e",
+            "101e",
+            "99999999999999999999999",
+        ] {
             let error = "1:4: a width or a number of digits can be at most 100";
             assert_eq!(tokens(&format!("\"{{x:{size}}}\"")), Err(error.to_string()));
         }

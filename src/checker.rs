@@ -36,9 +36,9 @@ pub enum CheckErrorKind {
     ConstantCycle(String),
     // What the value of a constant cannot do.
     ConstantValue(&'static str),
-    // The type of `x` in `{x:.2}` or `{x:08}`.
+    // The type of `x` in `{x:.2}`, `{x:e}` or `{x:08}`.
     NotAFloat {
-        decimals: usize,
+        format: String,
         found: Type,
     },
     ZerosBefore(Type),
@@ -344,8 +344,8 @@ impl fmt::Display for CheckErrorKind {
             CheckErrorKind::ConstantValue(what) => {
                 write!(f, "the value of a constant cannot {what}")
             }
-            CheckErrorKind::NotAFloat { decimals, found } => {
-                write!(f, "'.{decimals}' needs a float, found {found}")
+            CheckErrorKind::NotAFloat { format, found } => {
+                write!(f, "'{format}' needs a float, found {found}")
             }
             CheckErrorKind::NotAnInt { base, found } => {
                 write!(f, "'{base}' needs an int, found {found}")
@@ -3530,10 +3530,14 @@ impl<'a> Checker<'a> {
                     self.error(CheckErrorKind::NotAnInt { base, found }, pos);
                     return Type::Str;
                 }
-                match (format.decimals, &found) {
+                let for_floats = match format.decimals {
+                    _ if format.exponent => Some("e".to_string()),
+                    decimals => decimals.map(|n| format!(".{n}")),
+                };
+                match (for_floats, &found) {
                     (_, Type::Float | Type::Error | Type::Never) => {}
-                    (Some(decimals), _) => {
-                        self.error(CheckErrorKind::NotAFloat { decimals, found }, pos);
+                    (Some(format), _) => {
+                        self.error(CheckErrorKind::NotAFloat { format, found }, pos);
                     }
                     (None, Type::Int) => {}
                     (None, _) if format.fill == Some(Fill::Zeros) => {
@@ -5986,7 +5990,7 @@ fn g() -> Option<bool> {{ let x: str = \"1\".to_int()?; Option::None }}"
     fn formats() {
         let vars = "let n = 1; let x = 1.5; let s = \"a\";\n";
         for code in [
-            "\"{n:5}{n:05}{x:.2}{x:08.2}{s:5}{[x]:>9}{Some(s):<9}\"",
+            "\"{n:5}{n:05}{x:.2}{x:08.2}{x:e}{x:09.2e}{s:5}{[x]:>9}{Some(s):<9}\"",
             "fn f(x: &float) -> str { \"{*x:.1}\" } f(&x) + s + \"{n}\"",
             "const S: str = \"{1.5:.2}\"; S + s + \"{n}{x}\"",
         ] {
@@ -6003,6 +6007,9 @@ fn g() -> Option<bool> {{ let x: str = \"1\".to_int()?; Option::None }}"
                 "fn f<T>(t: T) -> str { \"{t:05}\" }",
                 "2:27: '0' before a width needs a number, found T",
             ),
+            ("\"{n:e}\"", "2:4: 'e' needs a float, found int"),
+            ("\"{s:08.2e}\"", "2:4: 'e' needs a float, found str"),
+            ("\"{y:e}\"", "2:3: undefined variable: y"),
             ("\"{x:x}\"", "2:4: 'x' needs an int, found float"),
             ("\"{s:08b}\"", "2:4: 'b' needs an int, found str"),
             ("\"{y:.2}\"", "2:3: undefined variable: y"),

@@ -15,3 +15,5 @@ print(binary(0b1010_0101));
 print(0o755);
 print(1_000_000 * 60);
 print(2.998e8 * 1e-3); // the speed of light in km/s
+let year = 2.998e8 * 365.25 * 24.0 * 3600.0;
+print("{year:.3e} m in a light year");

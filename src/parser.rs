@@ -3943,6 +3943,7 @@ mod tests {
                 fill,
                 width,
                 decimals,
+                exponent: false,
             };
             let value = Box::new(bin(Add, var("a"), var("b")));
             Ok(ExprKind::Interp(vec![ExprKind::Formatted { value, format }.at(NO_POS)]).at(NO_POS))
@@ -3959,7 +3960,7 @@ mod tests {
         let not_a_format = "1:4: expected a format such as '8', '<8', '08', '.2' or 'x' after ':'";
         for format in [
             "", "abc", " 5", "5 ", ".2f", "0", "00", "<", "<08", "5.", ".", "0.2", "<.2", "5.1.2",
-            ".2x", "0X", "<x", "d", "xx", "x8", "5 x",
+            ".2x", "0X", "<x", "d", "xx", "x8", "5 x", "E", "e.2", "ee", "xe", ".e", "e5",
         ] {
             let code = format!("\"{{x:{format}}}\"");
             assert_eq!(errors(&code), [not_a_format], "{format}");
