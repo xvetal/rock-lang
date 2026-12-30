@@ -1194,7 +1194,9 @@ impl<'a> Compiler<'a> {
             }
             (WRITE_FILE, [path, text]) => {
                 self.expr(path);
+                self.temps += 1;
                 self.expr(text);
+                self.temps -= 1;
                 self.chunk
                     .emit(Op::WriteFile(self.builtin_enum(RESULT)), pos);
             }

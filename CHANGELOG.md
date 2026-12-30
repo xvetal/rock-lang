@@ -14,6 +14,7 @@
 ### Fixed
 - A closure whose parameter gets a reference without its type written, as in `let f = |x| *x + 1; f(&4)`, no longer crashes or takes the wrong arm of a `match`
 - `m["a"]` with an undefined variable `m` gives one error, without `expected int, found str` for the key
+- `break` and `continue` in the second argument of `write_file`, as in `write_file(path, if done { break } else { s })`, no longer crash the program or print an extra value at its end
 
 ## [0.37.0] - 2026-12-29
 

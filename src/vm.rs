@@ -3149,6 +3149,13 @@ mod tests {
     }
 
     #[test]
+    fn break_in_an_argument_of_a_file_function() {
+        let input =
+            "print(1 + loop { let _ = write_file(\"a\", if true { break 5 } else { \"\" }); });";
+        assert_eq!(output(input), "6\n");
+    }
+
+    #[test]
     fn files() {
         let dir = std::env::temp_dir().join(format!("rock-files-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
