@@ -204,6 +204,19 @@ fn in_base(n: i64, base: Base) -> String {
     }
 }
 
+// The digits of a half rounded away from zero, where `rounded` has them from
+// `format!` and `half` has one more, its 5.
+fn away_from_zero(mut rounded: String, half: &str) -> String {
+    // `format!` takes a half to the even digit. If that was toward zero, the
+    // digit is at most 8, so one more needs no carry.
+    if half[..half.len() - 1].trim_end_matches('.') == rounded
+        && let Some(digit) = rounded.pop()
+    {
+        rounded.push(char::from(digit as u8 + 1));
+    }
+    rounded
+}
+
 // `x` with this many digits after the dot. A half goes away from zero, as in
 // `round`, and there is no minus before zeros.
 fn fixed(x: f64, decimals: usize) -> String {
@@ -211,13 +224,10 @@ fn fixed(x: f64, decimals: usize) -> String {
     // at place n after the dot in binary has it at place n in decimal too, so
     // `x` is then odd in units of the next binary place.
     let halves = x.abs() * 2f64.powi(decimals as i32 + 1);
-    // `format!` takes a half to the even digit, but the next float is above it.
-    let x = if halves % 2.0 == 1.0 {
-        f64::from_bits(x.to_bits() + 1)
-    } else {
-        x
-    };
-    let text = format!("{x:.decimals$}");
+    let mut text = format!("{x:.decimals$}");
+    if halves % 2.0 == 1.0 {
+        text = away_from_zero(text, &format!("{x:.*}", decimals + 1));
+    }
     match text.strip_prefix('-') {
         Some(zeros) if zeros.chars().all(|c| matches!(c, '0' | '.')) => zeros.to_string(),
         _ => text,

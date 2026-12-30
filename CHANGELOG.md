@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- `{x:.1}` and other numbers of digits after the dot round a half of a large float to the nearest result, so `1125899906842624.25` gives `1125899906842624.3` and not `1125899906842624.5`
+
 ## [0.39.0] - 2026-12-30
 
 ### Added
