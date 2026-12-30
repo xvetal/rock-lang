@@ -451,6 +451,22 @@ impl<W: Write> Vm<W> {
                     };
                     self.stack.push(Value::Str(s.trim().into()));
                 }
+                Op::ToUpper => {
+                    let value = match self.pop() {
+                        Value::Str(s) => Value::Str(s.to_uppercase().into()),
+                        Value::Char(c) => Value::Char(only(c.to_uppercase()).unwrap_or(c)),
+                        _ => panic!("the checker only lets to_upper take a string or a char"),
+                    };
+                    self.stack.push(value);
+                }
+                Op::ToLower => {
+                    let value = match self.pop() {
+                        Value::Str(s) => Value::Str(s.to_lowercase().into()),
+                        Value::Char(c) => Value::Char(only(c.to_lowercase()).unwrap_or(c)),
+                        _ => panic!("the checker only lets to_lower take a string or a char"),
+                    };
+                    self.stack.push(value);
+                }
                 Op::Join => {
                     let (Value::Str(separator), Value::Array(items)) = (self.pop(), self.pop())
                     else {
@@ -798,6 +814,12 @@ fn option_value(def: Rc<EnumDef>, value: Option<Value>) -> Value {
         fields,
     };
     Value::Enum(Rc::new(value))
+}
+
+// The character, if there is just one.
+fn only(mut chars: impl Iterator<Item = char>) -> Option<char> {
+    let first = chars.next();
+    if chars.next().is_none() { first } else { None }
 }
 
 // The names of the files and folders in a folder. The system gives them in
@@ -3510,6 +3532,26 @@ Ok("y\n")
             "12, -3 ,x,+7\n[\"  12\", \" -3 \", \"x\", \"+7  \"]\n\
              [Some(12), Some(-3), None, Some(7)]\n[true, false, true]\n\
              [[\"a\", \"b\", \"\"], [\"\"]]\n[None, None, None]\n"
+        );
+    }
+
+    #[test]
+    fn upper_and_lower_case() {
+        assert_eq!(
+            output(
+                r#"let s = "Straße, ёж 1";
+                 print([s.to_upper(), s.to_lower(), s, "".to_upper()]);
+                 print("ΟΔΟΣ".to_lower());
+                 print(['ж'.to_upper(), 'Ж'.to_lower(), '1'.to_upper(), 'a'.to_lower()]);
+                 print(['ß'.to_upper(), 'İ'.to_lower(), 'Σ'.to_lower()]);
+                 let r = &s;
+                 print(r.to_upper());"#
+            ),
+            "[\"STRASSE, ЁЖ 1\", \"straße, ёж 1\", \"Straße, ёж 1\", \"\"]\n\
+             οδος\n\
+             ['Ж', 'ж', '1', 'a']\n\
+             ['ß', 'İ', 'σ']\n\
+             STRASSE, ЁЖ 1\n"
         );
     }
 

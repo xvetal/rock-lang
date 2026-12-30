@@ -958,6 +958,8 @@ pub enum Method {
     Abs,
     ParseFloat,
     Trim,
+    ToUpper,
+    ToLower,
     Split,
     Sort,
     Reverse,
@@ -1537,9 +1539,12 @@ fn is_builtin_method(ty: &Type, method: &str) -> bool {
         Type::Int => &["abs", "to_char", "to_float", "to_str"],
         Type::Float => &["abs", "ceil", "floor", "round", "sqrt", "to_int", "to_str"],
         Type::Bool => &["to_str"],
-        Type::Char => &["is_alpha", "is_digit", "is_space", "to_int", "to_str"],
+        Type::Char => &[
+            "is_alpha", "is_digit", "is_space", "to_int", "to_lower", "to_str", "to_upper",
+        ],
         Type::Str => &[
-            "bytes", "chars", "contains", "len", "push", "split", "to_float", "to_int", "trim",
+            "bytes", "chars", "contains", "len", "push", "split", "to_float", "to_int", "to_lower",
+            "to_upper", "trim",
         ],
         Type::Range => &["contains", "len"],
         Type::Array(_) => &["contains", "join", "len", "pop", "push", "reverse", "sort"],
@@ -5339,6 +5344,15 @@ impl<'a> Checker<'a> {
                     _ => (Method::ToInt, vec![], Type::Int),
                 }
             }
+            (Type::Char | Type::Str, "to_upper" | "to_lower") => {
+                self.use_receiver(receiver, Use::Read, pos);
+                let kind = if method == "to_upper" {
+                    Method::ToUpper
+                } else {
+                    Method::ToLower
+                };
+                (kind, vec![], ty.clone())
+            }
             (Type::Range, "contains") => {
                 self.use_receiver(receiver, Use::Read, pos);
                 (Method::Contains, vec![Type::Int], Type::Bool)
@@ -9071,6 +9085,15 @@ let mut s = S { xs: [] }; s.low(); s.xs.push(|| 1);"
             "1:5: trim expects 0 arguments, got 1"
         );
         assert_eq!(
+            error("\"a\".to_upper(1);"),
+            "1:5: to_upper expects 0 arguments, got 1"
+        );
+        assert_eq!(error("5.to_lower();"), "1:3: no method to_lower on int");
+        assert_eq!(
+            error("let s: str = 'a'.to_upper();"),
+            "1:18: expected str, found char"
+        );
+        assert_eq!(
             error("let n: int = \"1\".to_int();"),
             "1:18: expected int, found Option<int>"
         );
@@ -10025,12 +10048,12 @@ impl A for [int] { fn a(self) -> int { if let Self::B = self { 1 } else { 2 } } 
             (
                 "char",
                 "'a'",
-                "is_alpha() is_digit() is_space() to_int() to_str()",
+                "is_alpha() is_digit() is_space() to_int() to_lower() to_str() to_upper()",
             ),
             (
                 "str",
                 "\"\"",
-                "bytes() chars() contains(\"\") len() push('a') split(\"\") to_float() to_int() trim()",
+                "bytes() chars() contains(\"\") len() push('a') split(\"\") to_float() to_int() to_lower() to_upper() trim()",
             ),
             ("Range", "(0..1)", "contains(1) len()"),
             (

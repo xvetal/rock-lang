@@ -1416,6 +1416,8 @@ impl<'a> Compiler<'a> {
                     Method::Abs => Op::Abs,
                     Method::ParseFloat => Op::ParseFloat(self.option()),
                     Method::Trim => Op::Trim,
+                    Method::ToUpper => Op::ToUpper,
+                    Method::ToLower => Op::ToLower,
                     Method::Keys => Op::Keys,
                     Method::Values => Op::Values,
                     Method::Contains

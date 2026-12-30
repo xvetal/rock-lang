@@ -108,6 +108,10 @@ pub enum Op {
     ParseFloat(Rc<EnumDef>),
     // Replaces a string with it without white space at the start and the end.
     Trim,
+    // Replace a string or a character with it in upper or lower case. A
+    // character stays the same if that would take more than one.
+    ToUpper,
+    ToLower,
     // Takes a string and a separator and gives the array of the parts
     // between separators.
     Split,
