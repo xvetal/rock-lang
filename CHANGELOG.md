@@ -10,6 +10,7 @@
 - The type of `[]`, `[:]`, `None` and other values with unknown parts from later code, as in `let mut a = []; a.push(1);`, `let mut m = [:]; m["a"] = 1;` and `let mut x = None; x = Some(1);`; code that needs the type before that, as `for x in a` does, is an error that shows where it is
 - Ints in other bases in strings, as `{n:x}`, `{n:X}`, `{n:o}` and `{n:b}` in base 16, 8 and 2, also with a width, as in `{n:08b}`; a negative one has a `-` before its digits
 - A base for `to_int` of a string, as in `"ff".to_int(16)`; one that is not from 2 to 36 stops the program
+- The built-in functions `append_file`, as in `append_file("log.txt", "started\n")?;`, which adds to the end of a file or makes it, `list_dir`, as in `for name in list_dir("docs")? { ... }`, which returns the sorted names of the files and folders in a folder, and `is_dir`, which tells whether a path is a folder
 
 ### Fixed
 - A closure whose parameter gets a reference without its type written, as in `let f = |x| *x + 1; f(&4)`, no longer crashes or takes the wrong arm of a `match`

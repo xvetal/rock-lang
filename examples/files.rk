@@ -1,0 +1,27 @@
+// Prints the files in a folder and in those inside it, with their sizes, as
+// in `rock run examples/files.rk examples`.
+fn tree(dir: str, indent: str) -> Result<int, str> {
+    let mut total = 0;
+    for name in list_dir(dir)? {
+        let path = "{dir}/{name}";
+        if is_dir(path) {
+            print("{indent}{name}/");
+            total += tree(path, indent + "  ")?;
+        } else {
+            let size = read_file(path)?.len();
+            print("{indent}{name}: {size}");
+            total += size;
+        }
+    }
+    Ok(total)
+}
+
+let paths = args();
+if paths.len() == 1 {
+    match tree(paths[0], "") {
+        Ok(total) => print("{total} bytes"),
+        Err(e) => print(e),
+    }
+} else {
+    print("needs a folder");
+}

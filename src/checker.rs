@@ -9,7 +9,8 @@ use crate::ast::{
 use crate::coverage::{Case, Cases, Pat, Search, Witness};
 use crate::lexer::{Base, Fill, Pos};
 use crate::prelude::{
-    ARGS, OPTION, PANIC, PRINT, READ_FILE, READ_LINE, RESULT, WRITE_FILE, short_name,
+    APPEND_FILE, ARGS, IS_DIR, LIST_DIR, OPTION, PANIC, PRINT, READ_FILE, READ_LINE, RESULT,
+    WRITE_FILE, short_name,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -3439,9 +3440,18 @@ impl<'a> Checker<'a> {
                         self.str_args(READ_FILE, 1, args, pos);
                         return Type::Named(RESULT.to_string(), vec![Type::Str, Type::Str]);
                     }
-                    None if name == WRITE_FILE => {
-                        self.str_args(WRITE_FILE, 2, args, pos);
+                    None if name == WRITE_FILE || name == APPEND_FILE => {
+                        self.str_args(name, 2, args, pos);
                         return Type::Named(RESULT.to_string(), vec![Type::Unit, Type::Str]);
+                    }
+                    None if name == LIST_DIR => {
+                        self.str_args(LIST_DIR, 1, args, pos);
+                        let names = Type::Array(Box::new(Type::Str));
+                        return Type::Named(RESULT.to_string(), vec![names, Type::Str]);
+                    }
+                    None if name == IS_DIR => {
+                        self.str_args(IS_DIR, 1, args, pos);
+                        return Type::Bool;
                     }
                     None => {
                         let kind = CheckErrorKind::UndefinedFunction(name.clone());
@@ -7339,6 +7349,7 @@ impl S {{ fn m(&self) -> Result<int, str> {{ f() }} }}
         for (code, pos) in [
             ("f();", "4:1"),
             ("write_file(\"a\", \"b\");", "4:1"),
+            ("append_file(\"a\", \"b\");", "4:1"),
             ("let s = S {}; s.m();", "4:17"),
             ("f().map_err(|e| e.len());", "4:5"),
             ("fn g() { f(); }", "4:10"),
@@ -7378,6 +7389,17 @@ impl S {{ fn m(&self) -> Result<int, str> {{ f() }} }}
         for (input, error) in [
             ("read_file(5);", "1:11: expected str, found int"),
             ("write_file(\"a\", 5);", "1:17: expected str, found int"),
+            ("list_dir(5);", "1:10: expected str, found int"),
+            ("is_dir(5);", "1:8: expected str, found int"),
+            ("is_dir();", "1:1: is_dir expects 1 argument, got 0"),
+            (
+                "append_file(\"a\");",
+                "1:1: append_file expects 2 arguments, got 1",
+            ),
+            (
+                "let _n: int = list_dir(\"a\");",
+                "1:15: expected int, found Result<[str], str>",
+            ),
             (
                 "write_file(\"a\");",
                 "1:1: write_file expects 2 arguments, got 1",

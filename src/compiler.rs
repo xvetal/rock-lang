@@ -8,7 +8,10 @@ use crate::ast::{
 use crate::checker::{Iteration, Method, Resolved};
 use crate::chunk::{Bytecode, Chunk, Function, Op, Step, indexes};
 use crate::lexer::Pos;
-use crate::prelude::{ARGS, OPTION, PANIC, PRINT, READ_FILE, READ_LINE, RESULT, WRITE_FILE};
+use crate::prelude::{
+    APPEND_FILE, ARGS, IS_DIR, LIST_DIR, OPTION, PANIC, PRINT, READ_FILE, READ_LINE, RESULT,
+    WRITE_FILE,
+};
 use crate::value::{EnumDef, StructDef};
 
 #[derive(Debug, Clone, Default)]
@@ -1192,13 +1195,26 @@ impl<'a> Compiler<'a> {
                 self.chunk
                     .emit(Op::ReadFile(self.builtin_enum(RESULT)), pos);
             }
-            (WRITE_FILE, [path, text]) => {
+            (LIST_DIR, [path]) => {
+                self.expr(path);
+                self.chunk.emit(Op::ListDir(self.builtin_enum(RESULT)), pos);
+            }
+            (IS_DIR, [path]) => {
+                self.expr(path);
+                self.chunk.emit(Op::IsDir, pos);
+            }
+            (WRITE_FILE | APPEND_FILE, [path, text]) => {
                 self.expr(path);
                 self.temps += 1;
                 self.expr(text);
                 self.temps -= 1;
-                self.chunk
-                    .emit(Op::WriteFile(self.builtin_enum(RESULT)), pos);
+                let result = self.builtin_enum(RESULT);
+                let op = if name == WRITE_FILE {
+                    Op::WriteFile(result)
+                } else {
+                    Op::AppendFile(result)
+                };
+                self.chunk.emit(op, pos);
             }
             _ => panic!("the checker only lets built-in functions be called with their arguments"),
         }

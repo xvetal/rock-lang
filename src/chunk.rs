@@ -60,6 +60,12 @@ pub enum Op {
     // Replaces a path and a string with the `Result` of writing the string
     // to that file.
     WriteFile(Rc<EnumDef>),
+    // As `WriteFile`, but after what the file has.
+    AppendFile(Rc<EnumDef>),
+    // Replaces a path with the `Result` of the names in that folder.
+    ListDir(Rc<EnumDef>),
+    // Replaces a path with whether it is of a folder.
+    IsDir,
     // Stops the program with the string on the stack as the error.
     Panic,
     Len,

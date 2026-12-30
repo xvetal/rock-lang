@@ -1,7 +1,8 @@
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::mem;
+use std::path::Path;
 use std::rc::Rc;
 
 use crate::ast::{ARRAY, MAP};
@@ -282,6 +283,30 @@ impl<W: Write> Vm<W> {
                         .map(|()| Value::Unit)
                         .map_err(|e| format!("cannot write '{path}': {e}"));
                     self.stack.push(result_value(result, written));
+                }
+                Op::AppendFile(result) => {
+                    let text = self.pop().to_string();
+                    let path = self.pop().to_string();
+                    let file = OpenOptions::new().append(true).create(true).open(&path);
+                    let written = file
+                        .and_then(|mut file| file.write_all(text.as_bytes()))
+                        .map(|()| Value::Unit)
+                        .map_err(|e| format!("cannot write '{path}': {e}"));
+                    self.stack.push(result_value(result, written));
+                }
+                Op::ListDir(result) => {
+                    let path = self.pop().to_string();
+                    let names = names_in(&path)
+                        .map(|names| {
+                            let names = names.into_iter().map(|name| Value::Str(name.into()));
+                            Value::Array(Rc::new(names.collect()))
+                        })
+                        .map_err(|e| format!("cannot list '{path}': {e}"));
+                    self.stack.push(result_value(result, names));
+                }
+                Op::IsDir => {
+                    let path = self.pop().to_string();
+                    self.stack.push(Value::Bool(Path::new(&path).is_dir()));
                 }
                 Op::Args => self.stack.push(Value::Array(Rc::clone(&self.args))),
                 Op::Len => {
@@ -773,6 +798,20 @@ fn option_value(def: Rc<EnumDef>, value: Option<Value>) -> Value {
         fields,
     };
     Value::Enum(Rc::new(value))
+}
+
+// The names of the files and folders in a folder. The system gives them in
+// any order, so they are sorted for a program to do the same everywhere.
+fn names_in(path: &str) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(path).map_err(|e| e.to_string())? {
+        let name = entry.map_err(|e| e.to_string())?.file_name();
+        let name = (name.into_string())
+            .map_err(|name| format!("the name '{}' is not text", name.display()))?;
+        names.push(name);
+    }
+    names.sort();
+    Ok(names)
 }
 
 // `Ok` of the value, or `Err` of the message, of the `Result` that `def` is.
@@ -3150,9 +3189,11 @@ mod tests {
 
     #[test]
     fn break_in_an_argument_of_a_file_function() {
-        let input =
-            "print(1 + loop { let _ = write_file(\"a\", if true { break 5 } else { \"\" }); });";
-        assert_eq!(output(input), "6\n");
+        for name in ["write_file", "append_file"] {
+            let value = "if true { break 5 } else { \"\" }";
+            let input = format!("print(1 + loop {{ let _ = {name}(\"a\", {value}); }});");
+            assert_eq!(output(&input), "6\n", "{name}");
+        }
     }
 
     #[test]
@@ -3184,6 +3225,25 @@ Ok("")
 Ok("y\n")
 "#
         );
+        fs::create_dir_all(dir.join("sub/deep")).unwrap();
+        let input = r#"let log = "{dir}/sub/log";
+            for i in 1..3 { append_file(log, "{i}\n").unwrap(); }
+            print(read_file(log));
+            append_file(log, "").unwrap();
+            write_file(log, "x").unwrap();
+            append_file(log, "y").unwrap();
+            print(read_file(log));
+            write_file("{dir}/sub/B", "").unwrap();
+            write_file("{dir}/sub/.a", "").unwrap();
+            print(list_dir("{dir}/sub"));
+            print(list_dir("{dir}/sub/deep"));
+            print((is_dir(dir), is_dir("{dir}/sub/"), is_dir(log), is_dir("{dir}/no"), is_dir("")));"#;
+        assert_eq!(
+            output(&program(input)),
+            "Ok(\"1\\n2\\n\")\nOk(\"xy\")\n\
+             Ok([\".a\", \"B\", \"deep\", \"log\"])\nOk([])\n\
+             (true, true, false, false, false)\n"
+        );
         // What follows the path comes from the system.
         for (code, start) in [
             ("read_file(\"{dir}/no\")", "cannot read '{dir}/no': "),
@@ -3194,6 +3254,13 @@ Ok("y\n")
                 "cannot write '{dir}/no/a': ",
             ),
             ("write_file(dir, \"\")", "cannot write '{dir}': "),
+            ("append_file(dir, \"\")", "cannot write '{dir}': "),
+            (
+                "append_file(\"{dir}/no/a\", \"\")",
+                "cannot write '{dir}/no/a': ",
+            ),
+            ("list_dir(\"{dir}/no\")", "cannot list '{dir}/no': "),
+            ("list_dir(\"{dir}/a\")", "cannot list '{dir}/a': "),
         ] {
             let start = start.replace("{dir}", &shown.to_string());
             let check = format!("match {code} {{ Result::Ok(_) => \"\", Result::Err(e) => e }}");
@@ -3203,8 +3270,9 @@ Ok("y\n")
             let at = format!("2:{}: unwrap of Err: {start}", code.len() + 2);
             assert!(error.starts_with(&at), "{code}: {error}");
         }
-        let hidden = "fn read_file(n: int) -> int { n } print(read_file(3));";
-        assert_eq!(output(hidden), "3\n");
+        let hidden = "fn read_file(n: int) -> int { n } fn is_dir() -> int { 4 }
+            let list_dir = |n| n; print((read_file(3), is_dir(), list_dir(5)));";
+        assert_eq!(output(hidden), "(3, 4, 5)\n");
         fs::remove_dir_all(&dir).unwrap();
     }
 
