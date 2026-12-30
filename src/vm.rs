@@ -3242,6 +3242,25 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn links_to_folders() {
+        let dir = std::env::temp_dir().join(format!("rock-links-{}", std::process::id()));
+        fs::create_dir_all(dir.join("real")).unwrap();
+        fs::write(dir.join("real/kept"), "").unwrap();
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+        let input = r#"let link = "{dir}/link";
+            print((is_dir(link), list_dir(link)));
+            print((remove_dir(link).is_err(), is_dir(link)));
+            print((remove_file(link), is_dir(link), list_dir("{dir}/real")));"#;
+        let shown = dir.display().to_string();
+        assert_eq!(
+            output(&input.replace("{dir}", &shown)),
+            "(true, Ok([\"kept\"]))\n(true, true)\n(Ok(()), false, Ok([\"kept\"]))\n"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn files() {
         let dir = std::env::temp_dir().join(format!("rock-files-{}", std::process::id()));
