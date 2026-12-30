@@ -14,3 +14,4 @@ print(parts(0x33_66_99));
 print(binary(0b1010_0101));
 print(0o755);
 print(1_000_000 * 60);
+print(2.998e8 * 1e-3); // the speed of light in km/s

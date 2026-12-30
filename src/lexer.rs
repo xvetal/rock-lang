@@ -476,11 +476,19 @@ fn lex(
                 } else {
                     text = prefixed_digits(chars, pos, radix)?;
                 }
-                if !after_dot && radix == 10 && fraction_follows(chars) {
+                let decimal = !after_dot && radix == 10;
+                let has_fraction = decimal && fraction_follows(chars);
+                if has_fraction {
                     eat(chars, pos, '.');
                     text.push('.');
                     digits(chars, pos, 10, &mut text)?;
-                    let value: f64 = text.parse().expect("digits around a dot are a float");
+                }
+                let has_exponent = decimal && exponent_follows(chars);
+                if has_exponent {
+                    text += &exponent(chars, pos)?;
+                }
+                if has_fraction || has_exponent {
+                    let value: f64 = text.parse().expect("these digits are of a float");
                     if value.is_infinite() {
                         return Err(format!("{start}: float literal is too large"));
                     }
@@ -650,6 +658,29 @@ fn format(text: &str, pos: Pos) -> Result<Format, String> {
 fn fraction_follows(chars: &Peekable<Chars>) -> bool {
     let mut ahead = chars.clone();
     ahead.next() == Some('.') && ahead.next().is_some_and(|c| c.is_ascii_digit())
+}
+
+// Whether an `e` comes next that does not start a word, as `1else` has.
+fn exponent_follows(chars: &Peekable<Chars>) -> bool {
+    let mut ahead = chars.clone();
+    ahead.next() == Some('e') && !ahead.next().is_some_and(|c| c.is_ascii_alphabetic())
+}
+
+// The `e` that comes next, with the sign and the digits after it.
+fn exponent(chars: &mut Peekable<Chars>, pos: &mut Pos) -> Result<String, String> {
+    eat(chars, pos, 'e');
+    let sign = if eat(chars, pos, '-') {
+        "-"
+    } else {
+        eat(chars, pos, '+');
+        ""
+    };
+    let mut text = String::new();
+    digits(chars, pos, 10, &mut text)?;
+    if text.is_empty() {
+        return Err(format!("{pos}: expected digits after 'e'"));
+    }
+    Ok(format!("e{sign}{text}"))
 }
 
 // Writes a float as a literal, which always has a dot.
@@ -1545,6 +1576,60 @@ mod tests {
             tokens(&format!("1 {}.0", "9".repeat(400))),
             Err("1:3: float literal is too large".to_string())
         );
+    }
+
+    #[test]
+    fn floats_with_exponents() {
+        for (code, value) in [
+            ("1.5e3", 1500.0),
+            ("1e3", 1000.0),
+            ("1e+3", 1000.0),
+            ("25e-1", 2.5),
+            ("0e0", 0.0),
+            ("1_0.2_5e1_0", 10.25e10),
+            ("1.7976931348623157e308", f64::MAX),
+            ("1e-400", 0.0),
+        ] {
+            assert_eq!(
+                tokens(code),
+                Ok(vec![Token::Float(value), Token::Eof]),
+                "{code}"
+            );
+        }
+        assert_eq!(
+            tokens("0x1e3 t.1e3 1..2e0 1e3.x 1else 2.e3"),
+            Ok(vec![
+                Token::Int(0x1e3),
+                ident("t"),
+                Token::Dot,
+                Token::Int(1),
+                ident("e3"),
+                Token::Int(1),
+                Token::DotDot,
+                Token::Float(2.0),
+                Token::Float(1000.0),
+                Token::Dot,
+                ident("x"),
+                Token::Int(1),
+                Token::Else,
+                Token::Int(2),
+                Token::Dot,
+                ident("e3"),
+                Token::Eof
+            ])
+        );
+        for (code, error) in [
+            ("1.5e", "1:5: expected digits after 'e'"),
+            ("1e;", "1:3: expected digits after 'e'"),
+            ("1e+", "1:4: expected digits after 'e'"),
+            ("1e- 3", "1:4: expected digits after 'e'"),
+            ("1e_3", "1:3: '_' in a number must be between digits"),
+            ("1e3_", "1:4: '_' in a number must be between digits"),
+            ("1_e3", "1:2: '_' in a number must be between digits"),
+            ("1e400", "1:1: float literal is too large"),
+        ] {
+            assert_eq!(tokens(code), Err(error.to_string()), "{code}");
+        }
     }
 
     #[test]

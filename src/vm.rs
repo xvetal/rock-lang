@@ -3050,15 +3050,18 @@ mod tests {
             print([1.to_float(), 9007199254740993.to_float()]);
             print(3.0.to_str() + "|" + (-0.1).to_str());
             print((-9223372036854775808.0).to_int());
-            for s in ["1.5", "-2", "+0.5", "007.0"] { print(s.to_float()); }"#;
+            for s in ["1.5", "-2", "+0.5", "007.0"] { print(s.to_float()); }
+            for s in ["1.5e3", "-1E+2", "25e-1", "1e-400"] { print(s.to_float()); }"#;
         assert_eq!(
             output(input),
             "[2, -2, 0]\n[1.0, 9007199254740992.0]\n3.0|-0.1\n-9223372036854775808\n\
-             Some(1.5)\nSome(-2.0)\nSome(0.5)\nSome(7.0)\n"
+             Some(1.5)\nSome(-2.0)\nSome(0.5)\nSome(7.0)\n\
+             Some(1500.0)\nSome(-100.0)\nSome(2.5)\nSome(0.0)\n"
         );
         let huge = "9".repeat(400);
         for s in [
-            "", "-", ".", "1.", ".5", "1e5", "nan", "inf", " 1.5", "1.5.0", "--1", "1.-5", &huge,
+            "", "-", ".", "1.", ".5", "1e", "e5", "1.e5", "1e+-5", "1e5.0", "1e5e5", "1 e5",
+            "1e400", "nan", "inf", " 1.5", "1.5.0", "--1", "1.-5", &huge,
         ] {
             assert_eq!(
                 output(&format!("print(\"{s}\".to_float());")),

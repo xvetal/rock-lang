@@ -182,12 +182,15 @@ pub fn abs(value: Value) -> Result<Value, RuntimeErrorKind> {
 }
 
 // The float that `s` writes as a literal does, though the fraction may be
-// left out and a sign may come first, as in `to_int`.
+// left out, a sign may come first, as in `to_int`, and `E` may stand for `e`,
+// as other programs write it.
 pub fn parse_float(s: &str) -> Option<f64> {
     let unsigned = s.strip_prefix(['-', '+']).unwrap_or(s);
-    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, "0"));
+    let (number, power) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
+    let power = power.strip_prefix(['-', '+']).unwrap_or(power);
+    let (whole, fraction) = number.split_once('.').unwrap_or((number, "0"));
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    if !digits(whole) || !digits(fraction) {
+    if !digits(whole) || !digits(fraction) || !digits(power) {
         return None;
     }
     s.parse().ok().filter(|x: &f64| x.is_finite())
