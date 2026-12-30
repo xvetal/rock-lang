@@ -9,8 +9,8 @@ use crate::checker::{Iteration, Method, Resolved};
 use crate::chunk::{Bytecode, Chunk, Function, Op, Step, indexes};
 use crate::lexer::Pos;
 use crate::prelude::{
-    APPEND_FILE, ARGS, IS_DIR, LIST_DIR, MAKE_DIR, OPTION, PANIC, PRINT, READ_FILE, READ_LINE,
-    REMOVE_DIR, REMOVE_FILE, RESULT, WRITE_FILE,
+    APPEND_FILE, ARGS, EXISTS, IS_DIR, LIST_DIR, MAKE_DIR, OPTION, PANIC, PRINT, READ_FILE,
+    READ_LINE, REMOVE_DIR, REMOVE_FILE, RENAME, RESULT, WRITE_FILE,
 };
 use crate::value::{EnumDef, StructDef};
 
@@ -1213,16 +1213,20 @@ impl<'a> Compiler<'a> {
                 self.expr(path);
                 self.chunk.emit(Op::IsDir, pos);
             }
-            (WRITE_FILE | APPEND_FILE, [path, text]) => {
+            (EXISTS, [path]) => {
+                self.expr(path);
+                self.chunk.emit(Op::Exists, pos);
+            }
+            (WRITE_FILE | APPEND_FILE | RENAME, [path, second]) => {
                 self.expr(path);
                 self.temps += 1;
-                self.expr(text);
+                self.expr(second);
                 self.temps -= 1;
                 let result = self.builtin_enum(RESULT);
-                let op = if name == WRITE_FILE {
-                    Op::WriteFile(result)
-                } else {
-                    Op::AppendFile(result)
+                let op = match name {
+                    WRITE_FILE => Op::WriteFile(result),
+                    APPEND_FILE => Op::AppendFile(result),
+                    _ => Op::Rename(result),
                 };
                 self.chunk.emit(op, pos);
             }

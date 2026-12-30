@@ -325,6 +325,18 @@ impl<W: Write> Vm<W> {
                         .map_err(|e| format!("cannot remove '{path}': {e}"));
                     self.stack.push(result_value(result, removed));
                 }
+                Op::Rename(result) => {
+                    let to = self.pop().to_string();
+                    let from = self.pop().to_string();
+                    let renamed = fs::rename(&from, &to)
+                        .map(|()| Value::Unit)
+                        .map_err(|e| format!("cannot rename '{from}' to '{to}': {e}"));
+                    self.stack.push(result_value(result, renamed));
+                }
+                Op::Exists => {
+                    let path = self.pop().to_string();
+                    self.stack.push(Value::Bool(Path::new(&path).exists()));
+                }
                 Op::IsDir => {
                     let path = self.pop().to_string();
                     self.stack.push(Value::Bool(Path::new(&path).is_dir()));
@@ -3235,7 +3247,7 @@ mod tests {
 
     #[test]
     fn break_in_an_argument_of_a_file_function() {
-        for name in ["write_file", "append_file"] {
+        for name in ["write_file", "append_file", "rename"] {
             let value = "if true { break 5 } else { \"\" }";
             let input = format!("print(1 + loop {{ let _ = {name}(\"a\", {value}); }});");
             assert_eq!(output(&input), "6\n", "{name}");
@@ -3252,11 +3264,14 @@ mod tests {
         let input = r#"let link = "{dir}/link";
             print((is_dir(link), list_dir(link)));
             print((remove_dir(link).is_err(), is_dir(link)));
+            print((rename(link, "{dir}/l"), rename("{dir}/l", link), exists("{dir}/real")));
+            print((rename("{dir}/real", "{dir}/r"), exists(link), rename("{dir}/r", "{dir}/real")));
             print((remove_file(link), is_dir(link), list_dir("{dir}/real")));"#;
         let shown = dir.display().to_string();
         assert_eq!(
             output(&input.replace("{dir}", &shown)),
-            "(true, Ok([\"kept\"]))\n(true, true)\n(Ok(()), false, Ok([\"kept\"]))\n"
+            "(true, Ok([\"kept\"]))\n(true, true)\n(Ok(()), Ok(()), true)\n\
+             (Ok(()), false, Ok(()))\n(Ok(()), false, Ok([\"kept\"]))\n"
         );
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -3320,6 +3335,19 @@ Ok("y\n")
             "(Ok(()), Ok(()), true)\n(true, Ok([\"f\"]))\n\
              (Ok(()), Ok([]))\n(Ok(()), Ok([]))\n"
         );
+        let input = r#"let (old, new) = ("{dir}/new/old", "{dir}/new/new");
+            write_file(old, "1").unwrap();
+            write_file(new, "2").unwrap();
+            print((exists(old), rename(old, new), exists(old), read_file(new)));
+            make_dir("{dir}/moved/in").unwrap();
+            print((rename(new, "{dir}/moved/in/f"), rename("{dir}/moved", new)));
+            print((read_file("{new}/in/f"), exists(new), exists("{dir}/moved"), exists("")));
+            print((remove_file("{new}/in/f"), remove_dir("{new}/in"), remove_dir(new)));"#;
+        assert_eq!(
+            output(&program(input)),
+            "(true, Ok(()), false, Ok(\"1\"))\n(Ok(()), Ok(()))\n\
+             (Ok(\"1\"), true, false, false)\n(Ok(()), Ok(()), Ok(()))\n"
+        );
         // What follows the path comes from the system.
         for (code, start) in [
             ("read_file(\"{dir}/no\")", "cannot read '{dir}/no': "),
@@ -3334,6 +3362,18 @@ Ok("y\n")
             (
                 "append_file(\"{dir}/no/a\", \"\")",
                 "cannot write '{dir}/no/a': ",
+            ),
+            (
+                "rename(\"{dir}/no\", \"{dir}/b\")",
+                "cannot rename '{dir}/no' to '{dir}/b': ",
+            ),
+            (
+                "rename(\"{dir}/a\", \"{dir}/no/b\")",
+                "cannot rename '{dir}/a' to '{dir}/no/b': ",
+            ),
+            (
+                "rename(\"{dir}/a\", \"{dir}/new\")",
+                "cannot rename '{dir}/a' to '{dir}/new': ",
             ),
             ("make_dir(\"{dir}/a\")", "cannot make '{dir}/a': "),
             ("make_dir(\"{dir}/a/b\")", "cannot make '{dir}/a/b': "),

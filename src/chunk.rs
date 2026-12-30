@@ -70,8 +70,13 @@ pub enum Op {
     // Replace a path with the `Result` of removing that file or empty folder.
     RemoveFile(Rc<EnumDef>),
     RemoveDir(Rc<EnumDef>),
+    // Replaces two paths with the `Result` of moving what the first has to the
+    // second.
+    Rename(Rc<EnumDef>),
     // Replaces a path with whether it is of a folder.
     IsDir,
+    // Replaces a path with whether it is of a file or a folder.
+    Exists,
     // Stops the program with the string on the stack as the error.
     Panic,
     Len,

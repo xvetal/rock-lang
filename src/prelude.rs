@@ -31,6 +31,8 @@ pub const IS_DIR: &str = "is_dir";
 pub const MAKE_DIR: &str = "make_dir";
 pub const REMOVE_FILE: &str = "remove_file";
 pub const REMOVE_DIR: &str = "remove_dir";
+pub const RENAME: &str = "rename";
+pub const EXISTS: &str = "exists";
 
 // The declarations that every program starts with, as if an earlier line of
 // the REPL had made them. `None` comes first so that it is less than any

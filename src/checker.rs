@@ -9,8 +9,8 @@ use crate::ast::{
 use crate::coverage::{Case, Cases, Pat, Search, Witness};
 use crate::lexer::{Base, Fill, Pos};
 use crate::prelude::{
-    APPEND_FILE, ARGS, IS_DIR, LIST_DIR, MAKE_DIR, OPTION, PANIC, PRINT, READ_FILE, READ_LINE,
-    REMOVE_DIR, REMOVE_FILE, RESULT, WRITE_FILE, short_name,
+    APPEND_FILE, ARGS, EXISTS, IS_DIR, LIST_DIR, MAKE_DIR, OPTION, PANIC, PRINT, READ_FILE,
+    READ_LINE, REMOVE_DIR, REMOVE_FILE, RENAME, RESULT, WRITE_FILE, short_name,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -3445,7 +3445,7 @@ impl<'a> Checker<'a> {
                         self.str_args(READ_FILE, 1, args, pos);
                         return Type::Named(RESULT.to_string(), vec![Type::Str, Type::Str]);
                     }
-                    None if name == WRITE_FILE || name == APPEND_FILE => {
+                    None if [WRITE_FILE, APPEND_FILE, RENAME].contains(&name.as_str()) => {
                         self.str_args(name, 2, args, pos);
                         return Type::Named(RESULT.to_string(), vec![Type::Unit, Type::Str]);
                     }
@@ -3458,8 +3458,8 @@ impl<'a> Checker<'a> {
                         let names = Type::Array(Box::new(Type::Str));
                         return Type::Named(RESULT.to_string(), vec![names, Type::Str]);
                     }
-                    None if name == IS_DIR => {
-                        self.str_args(IS_DIR, 1, args, pos);
+                    None if name == IS_DIR || name == EXISTS => {
+                        self.str_args(name, 1, args, pos);
                         return Type::Bool;
                     }
                     None => {
@@ -7376,6 +7376,7 @@ impl S {{ fn m(&self) -> Result<int, str> {{ f() }} }}
             ("write_file(\"a\", \"b\");", "4:1"),
             ("append_file(\"a\", \"b\");", "4:1"),
             ("make_dir(\"a\");", "4:1"),
+            ("rename(\"a\", \"b\");", "4:1"),
             ("remove_file(\"a\");", "4:1"),
             ("remove_dir(\"a\");", "4:1"),
             ("let s = S {}; s.m();", "4:17"),
@@ -7421,6 +7422,9 @@ impl S {{ fn m(&self) -> Result<int, str> {{ f() }} }}
             ("is_dir(5);", "1:8: expected str, found int"),
             ("is_dir();", "1:1: is_dir expects 1 argument, got 0"),
             ("make_dir();", "1:1: make_dir expects 1 argument, got 0"),
+            ("rename(\"a\");", "1:1: rename expects 2 arguments, got 1"),
+            ("rename(\"a\", 5);", "1:13: expected str, found int"),
+            ("exists(5);", "1:8: expected str, found int"),
             ("remove_file(5);", "1:13: expected str, found int"),
             (
                 "remove_dir(\"a\", \"b\");",
