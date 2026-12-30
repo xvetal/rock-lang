@@ -195,11 +195,12 @@ fn find(
 }
 
 // The standard library, whose modules every program can use.
-const MODULES: [(&str, &str); 4] = [
+const MODULES: [(&str, &str); 5] = [
     ("std::list", include_str!("std/list.rk")),
     ("std::math", include_str!("std/math.rk")),
     ("std::random", include_str!("std/random.rk")),
     ("std::text", include_str!("std/text.rk")),
+    ("std::time", include_str!("std/time.rk")),
 ];
 
 fn library(module: &str) -> Option<&'static str> {
@@ -842,6 +843,39 @@ let none: [int] = [];\nprint(list::chunks(none, 1));";
         let expected =
             "false\nfalse\ntrue\n(6, true)\n(3000, true)\n(None, [], 7)\ntrue\nfalse\nfalse\n";
         assert_eq!(run(main, &[]), Ok(expected.to_string()));
+    }
+
+    #[test]
+    fn time() {
+        for (seconds, date) in [
+            ("0", "1970-01-01 00:00:00"),
+            ("-1", "1969-12-31 23:59:59"),
+            ("-86400", "1969-12-31 00:00:00"),
+            ("1798639509", "2026-12-30 14:05:09"),
+            ("951782399", "2000-02-28 23:59:59"),
+            ("951782400", "2000-02-29 00:00:00"),
+            ("951868800", "2000-03-01 00:00:00"),
+            ("1709164800", "2024-02-29 00:00:00"),
+            ("1735603200", "2024-12-31 00:00:00"),
+            ("4107456000", "2100-02-28 00:00:00"),
+            ("4107542400", "2100-03-01 00:00:00"),
+            ("-2203891200", "1900-03-01 00:00:00"),
+            ("-62135596800", "0001-01-01 00:00:00"),
+            ("-62167219201", "-001-12-31 23:59:59"),
+            ("9223372036854775807", "292277026596-12-04 15:30:07"),
+            ("-9223372036854775808", "-292277022657-01-27 08:29:52"),
+        ] {
+            let code = format!("use std::time;\nprint(time::date({seconds}).to_str());");
+            assert_eq!(run(&code, &[]), Ok(format!("{date}\n")), "{seconds}");
+        }
+        holds(&[
+            "time::date(5) == time::date(5) && time::date(5) != time::date(6)",
+            "time::date(3661).hour == 1 && time::date(3661).minute == 1",
+            "time::date(now()).year >= 2026",
+        ]);
+        let main = "let a = clock(); let b = clock(); print(a >= 0.0 && b >= a && b < 60.0);
+            fn now() -> str { \"mine\" } print(now());";
+        assert_eq!(run(main, &[]), Ok("true\nmine\n".to_string()));
     }
 
     #[test]

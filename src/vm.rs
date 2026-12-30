@@ -5,6 +5,7 @@ use std::io::{self, Write};
 use std::mem;
 use std::path::Path;
 use std::rc::Rc;
+use std::time::{Instant, SystemTime};
 
 use crate::ast::{ARRAY, MAP};
 use crate::chunk::{Bytecode, Function, Op, Step, indexes};
@@ -23,6 +24,7 @@ pub struct Vm<W: Write> {
     out: W,
     input: ReadLine,
     args: Rc<Vec<Value>>,
+    start: Instant,
     stack: Vec<Value>,
     locals: Vec<Value>,
     frames: Vec<Frame>,
@@ -49,6 +51,7 @@ impl<W: Write> Vm<W> {
             out,
             input: Box::new(|_| Ok(0)),
             args: Rc::new(Vec::new()),
+            start: Instant::now(),
             stack: Vec::new(),
             locals: Vec::new(),
             frames: Vec::new(),
@@ -347,6 +350,18 @@ impl<W: Write> Vm<W> {
                     // each `RandomState` hashes the same value differently.
                     let seed = RandomState::new().hash_one(0);
                     self.stack.push(Value::Int(seed as i64));
+                }
+                Op::Now => {
+                    let seconds = match SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) {
+                        Ok(after) => after.as_secs() as i64,
+                        // The clock of the system is set to a time before 1970.
+                        Err(e) => -(e.duration().as_secs() as i64),
+                    };
+                    self.stack.push(Value::Int(seconds));
+                }
+                Op::Clock => {
+                    let seconds = self.start.elapsed().as_secs_f64();
+                    self.stack.push(Value::Float(seconds));
                 }
                 Op::Args => self.stack.push(Value::Array(Rc::clone(&self.args))),
                 Op::Len => {

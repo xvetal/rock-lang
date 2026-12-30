@@ -9,8 +9,8 @@ use crate::checker::{Iteration, Method, Resolved};
 use crate::chunk::{Bytecode, Chunk, Function, Op, Step, indexes};
 use crate::lexer::Pos;
 use crate::prelude::{
-    APPEND_FILE, ARGS, EXISTS, IS_DIR, LIST_DIR, MAKE_DIR, OPTION, PANIC, PRINT, RANDOM_SEED,
-    READ_FILE, READ_LINE, REMOVE_DIR, REMOVE_FILE, RENAME, RESULT, WRITE_FILE,
+    APPEND_FILE, ARGS, CLOCK, EXISTS, IS_DIR, LIST_DIR, MAKE_DIR, NOW, OPTION, PANIC, PRINT,
+    RANDOM_SEED, READ_FILE, READ_LINE, REMOVE_DIR, REMOVE_FILE, RENAME, RESULT, WRITE_FILE,
 };
 use crate::value::{EnumDef, StructDef};
 
@@ -1188,6 +1188,12 @@ impl<'a> Compiler<'a> {
             }
             (RANDOM_SEED, []) => {
                 self.chunk.emit(Op::RandomSeed, pos);
+            }
+            (NOW, []) => {
+                self.chunk.emit(Op::Now, pos);
+            }
+            (CLOCK, []) => {
+                self.chunk.emit(Op::Clock, pos);
             }
             (PANIC, [message]) => {
                 self.expr(message);

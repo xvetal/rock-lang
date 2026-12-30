@@ -1,0 +1,42 @@
+pub struct Date {
+    pub year: int,
+    pub month: int,
+    pub day: int,
+    pub hour: int,
+    pub minute: int,
+    pub second: int,
+}
+
+impl Date {
+    // As in `2026-12-30 14:05:09`.
+    pub fn to_str(&self) -> str {
+        let day = "{self.year:04}-{self.month:02}-{self.day:02}";
+        "{day} {self.hour:02}:{self.minute:02}:{self.second:02}"
+    }
+}
+
+// The date in UTC, where `seconds` go from the start of 1970, as in `now`.
+pub fn date(seconds: int) -> Date {
+    let (days, rest) = split(seconds, 24 * 60 * 60);
+    // The calendar repeats after 400 years. Years start in March here, so that
+    // a leap day is the last one of its year. There are 719468 days from the
+    // March of year 0 to 1970.
+    let (cycle, day) = split(days + 719468, DAYS_IN_400_YEARS);
+    // Without the leap days before it, each year has 365 days.
+    let year = (day - day / 1460 + day / 36524 - day / (DAYS_IN_400_YEARS - 1)) / 365;
+    let day = day - (365 * year + year / 4 - year / 100);
+    // From March on, each 5 months have 153 days.
+    let month = (5 * day + 2) / 153;
+    let year = cycle * 400 + year;
+    let day = day - (153 * month + 2) / 5 + 1;
+    let (year, month) = if month < 10 { (year, month + 3) } else { (year + 1, month - 9) };
+    Date { year, month, day, hour: rest / 3600, minute: rest / 60 % 60, second: rest % 60 }
+}
+
+const DAYS_IN_400_YEARS: int = 146097;
+
+// How many times `size` fits in `n`, and what is left, which is not negative.
+fn split(n: int, size: int) -> (int, int) {
+    let rest = n % size;
+    if rest < 0 { (n / size - 1, rest + size) } else { (n / size, rest) }
+}

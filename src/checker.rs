@@ -9,8 +9,9 @@ use crate::ast::{
 use crate::coverage::{Case, Cases, Pat, Search, Witness};
 use crate::lexer::{Base, Fill, Pos};
 use crate::prelude::{
-    APPEND_FILE, ARGS, EXISTS, IS_DIR, LIST_DIR, MAKE_DIR, OPTION, PANIC, PRINT, RANDOM_SEED,
-    READ_FILE, READ_LINE, REMOVE_DIR, REMOVE_FILE, RENAME, RESULT, WRITE_FILE, short_name,
+    APPEND_FILE, ARGS, CLOCK, EXISTS, IS_DIR, LIST_DIR, MAKE_DIR, NOW, OPTION, PANIC, PRINT,
+    RANDOM_SEED, READ_FILE, READ_LINE, REMOVE_DIR, REMOVE_FILE, RENAME, RESULT, WRITE_FILE,
+    short_name,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -3456,6 +3457,14 @@ impl<'a> Checker<'a> {
                     None if name == RANDOM_SEED => {
                         self.str_args(RANDOM_SEED, 0, args, pos);
                         return Type::Int;
+                    }
+                    None if name == NOW => {
+                        self.str_args(NOW, 0, args, pos);
+                        return Type::Int;
+                    }
+                    None if name == CLOCK => {
+                        self.str_args(CLOCK, 0, args, pos);
+                        return Type::Float;
                     }
                     None if name == LIST_DIR => {
                         self.str_args(LIST_DIR, 1, args, pos);
@@ -7429,6 +7438,9 @@ impl S {{ fn m(&self) -> Result<int, str> {{ f() }} }}
             ("rename(\"a\");", "1:1: rename expects 2 arguments, got 1"),
             ("rename(\"a\", 5);", "1:13: expected str, found int"),
             ("exists(5);", "1:8: expected str, found int"),
+            ("now(1);", "1:1: now expects 0 arguments, got 1"),
+            ("clock(1);", "1:1: clock expects 0 arguments, got 1"),
+            ("let _t: int = clock();", "1:15: expected int, found float"),
             (
                 "random_seed(1);",
                 "1:1: random_seed expects 0 arguments, got 1",

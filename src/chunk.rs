@@ -57,6 +57,10 @@ pub enum Op {
     Args,
     // Gives any int, another one each time.
     RandomSeed,
+    // Gives the seconds from the start of 1970 in UTC as an int.
+    Now,
+    // Gives the seconds from the start of the program as a float.
+    Clock,
     // Replaces a path with the `Result` of reading that file.
     ReadFile(Rc<EnumDef>),
     // Replaces a path and a string with the `Result` of writing the string

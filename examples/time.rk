@@ -1,0 +1,12 @@
+use std::time;
+
+let start = clock();
+let mut sum = 0;
+for n in 0..10000 { sum += n; }
+print("{sum} in {clock() - start:.3} s");
+
+print("now: {time::date(now()).to_str()} UTC");
+
+let d = time::date(951782400);
+print(d.to_str()); // 2000-02-29 00:00:00
+print("{d.day}.{d.month}.{d.year}"); // 29.2.2000

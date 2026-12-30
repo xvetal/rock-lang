@@ -4,6 +4,7 @@
 
 ### Added
 - The module `std::random` with `random::new()` and `random::seeded(42)`, which make a `Random` with methods `int`, as in `rng.int(1..=6)`, `float`, `pick` of an array and `shuffle`, as in `rng.shuffle(&mut a)`, and the built-in function `random_seed`, which returns another int each time
+- The built-in functions `now`, which returns the seconds from the start of 1970, and `clock`, which returns those from the start of the program as a float, and the module `std::time` with `date`, as in `time::date(now())`, which gives a `Date` in UTC with fields such as `year` and a method `to_str`
 - Floats with a power of 10 in strings, as `{x:e}`, which gives `6.022e23`, `{x:.2e}` with 2 digits after the dot and `{x:12.2e}` with a width; `{x:e}` has as many digits as `to_float` needs to read the same number
 - The built-in functions `rename`, as in `rename("a.txt", "old/a.txt")?;`, which gives a file or a folder a new path and replaces a file that has it, and `exists`, which tells whether a path is of a file or a folder
 
