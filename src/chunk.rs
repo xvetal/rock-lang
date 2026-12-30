@@ -64,6 +64,12 @@ pub enum Op {
     AppendFile(Rc<EnumDef>),
     // Replaces a path with the `Result` of the names in that folder.
     ListDir(Rc<EnumDef>),
+    // Replaces a path with the `Result` of making that folder and those above
+    // it that are missing.
+    MakeDir(Rc<EnumDef>),
+    // Replace a path with the `Result` of removing that file or empty folder.
+    RemoveFile(Rc<EnumDef>),
+    RemoveDir(Rc<EnumDef>),
     // Replaces a path with whether it is of a folder.
     IsDir,
     // Stops the program with the string on the stack as the error.

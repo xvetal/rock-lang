@@ -304,6 +304,27 @@ impl<W: Write> Vm<W> {
                         .map_err(|e| format!("cannot list '{path}': {e}"));
                     self.stack.push(result_value(result, names));
                 }
+                Op::MakeDir(result) => {
+                    let path = self.pop().to_string();
+                    let made = fs::create_dir_all(&path)
+                        .map(|()| Value::Unit)
+                        .map_err(|e| format!("cannot make '{path}': {e}"));
+                    self.stack.push(result_value(result, made));
+                }
+                Op::RemoveFile(result) => {
+                    let path = self.pop().to_string();
+                    let removed = fs::remove_file(&path)
+                        .map(|()| Value::Unit)
+                        .map_err(|e| format!("cannot remove '{path}': {e}"));
+                    self.stack.push(result_value(result, removed));
+                }
+                Op::RemoveDir(result) => {
+                    let path = self.pop().to_string();
+                    let removed = fs::remove_dir(&path)
+                        .map(|()| Value::Unit)
+                        .map_err(|e| format!("cannot remove '{path}': {e}"));
+                    self.stack.push(result_value(result, removed));
+                }
                 Op::IsDir => {
                     let path = self.pop().to_string();
                     self.stack.push(Value::Bool(Path::new(&path).is_dir()));
@@ -3269,6 +3290,17 @@ Ok("y\n")
              Ok([\".a\", \"B\", \"deep\", \"log\"])\nOk([])\n\
              (true, true, false, false, false)\n"
         );
+        let input = r#"let made = "{dir}/new/in";
+            print((make_dir(made), make_dir(made), is_dir(made)));
+            write_file("{made}/f", "").unwrap();
+            print((remove_dir(made).is_err(), list_dir(made)));
+            print((remove_file("{made}/f"), list_dir(made)));
+            print((remove_dir(made), list_dir("{dir}/new")));"#;
+        assert_eq!(
+            output(&program(input)),
+            "(Ok(()), Ok(()), true)\n(true, Ok([\"f\"]))\n\
+             (Ok(()), Ok([]))\n(Ok(()), Ok([]))\n"
+        );
         // What follows the path comes from the system.
         for (code, start) in [
             ("read_file(\"{dir}/no\")", "cannot read '{dir}/no': "),
@@ -3284,6 +3316,12 @@ Ok("y\n")
                 "append_file(\"{dir}/no/a\", \"\")",
                 "cannot write '{dir}/no/a': ",
             ),
+            ("make_dir(\"{dir}/a\")", "cannot make '{dir}/a': "),
+            ("make_dir(\"{dir}/a/b\")", "cannot make '{dir}/a/b': "),
+            ("remove_file(\"{dir}/no\")", "cannot remove '{dir}/no': "),
+            ("remove_file(\"{dir}/new\")", "cannot remove '{dir}/new': "),
+            ("remove_dir(\"{dir}/no\")", "cannot remove '{dir}/no': "),
+            ("remove_dir(\"{dir}/a\")", "cannot remove '{dir}/a': "),
             ("list_dir(\"{dir}/no\")", "cannot list '{dir}/no': "),
             ("list_dir(\"{dir}/a\")", "cannot list '{dir}/a': "),
         ] {

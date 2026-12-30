@@ -5,6 +5,7 @@
 ### Added
 - `to_upper` and `to_lower` of a string and of a character, as in `"Rock".to_lower() == "rock"`, for any alphabet; a character stays as it is if its other case takes more than one, so `"ß".to_upper()` is `"SS"` but `'ß'.to_upper()` is `'ß'`
 - Floats with a power of 10, as in `1.5e3`, `1e-3` and `6.022e23`; such a number is a float without a dot too
+- The built-in functions `make_dir`, as in `make_dir("out/logs")?;`, which makes a folder with those above it and is fine if it is there, `remove_file`, and `remove_dir`, which removes only an empty folder
 
 ### Changed
 - `str` and `char` now have methods `to_upper` and `to_lower`, so a trait with a method of that name can no longer be implemented for them

@@ -9,8 +9,8 @@ use crate::ast::{
 use crate::coverage::{Case, Cases, Pat, Search, Witness};
 use crate::lexer::{Base, Fill, Pos};
 use crate::prelude::{
-    APPEND_FILE, ARGS, IS_DIR, LIST_DIR, OPTION, PANIC, PRINT, READ_FILE, READ_LINE, RESULT,
-    WRITE_FILE, short_name,
+    APPEND_FILE, ARGS, IS_DIR, LIST_DIR, MAKE_DIR, OPTION, PANIC, PRINT, READ_FILE, READ_LINE,
+    REMOVE_DIR, REMOVE_FILE, RESULT, WRITE_FILE, short_name,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -3447,6 +3447,10 @@ impl<'a> Checker<'a> {
                     }
                     None if name == WRITE_FILE || name == APPEND_FILE => {
                         self.str_args(name, 2, args, pos);
+                        return Type::Named(RESULT.to_string(), vec![Type::Unit, Type::Str]);
+                    }
+                    None if [MAKE_DIR, REMOVE_FILE, REMOVE_DIR].contains(&name.as_str()) => {
+                        self.str_args(name, 1, args, pos);
                         return Type::Named(RESULT.to_string(), vec![Type::Unit, Type::Str]);
                     }
                     None if name == LIST_DIR => {
@@ -7364,6 +7368,9 @@ impl S {{ fn m(&self) -> Result<int, str> {{ f() }} }}
             ("f();", "4:1"),
             ("write_file(\"a\", \"b\");", "4:1"),
             ("append_file(\"a\", \"b\");", "4:1"),
+            ("make_dir(\"a\");", "4:1"),
+            ("remove_file(\"a\");", "4:1"),
+            ("remove_dir(\"a\");", "4:1"),
             ("let s = S {}; s.m();", "4:17"),
             ("f().map_err(|e| e.len());", "4:5"),
             ("fn g() { f(); }", "4:10"),
@@ -7406,6 +7413,12 @@ impl S {{ fn m(&self) -> Result<int, str> {{ f() }} }}
             ("list_dir(5);", "1:10: expected str, found int"),
             ("is_dir(5);", "1:8: expected str, found int"),
             ("is_dir();", "1:1: is_dir expects 1 argument, got 0"),
+            ("make_dir();", "1:1: make_dir expects 1 argument, got 0"),
+            ("remove_file(5);", "1:13: expected str, found int"),
+            (
+                "remove_dir(\"a\", \"b\");",
+                "1:1: remove_dir expects 1 argument, got 2",
+            ),
             (
                 "append_file(\"a\");",
                 "1:1: append_file expects 2 arguments, got 1",

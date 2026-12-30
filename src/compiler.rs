@@ -9,8 +9,8 @@ use crate::checker::{Iteration, Method, Resolved};
 use crate::chunk::{Bytecode, Chunk, Function, Op, Step, indexes};
 use crate::lexer::Pos;
 use crate::prelude::{
-    APPEND_FILE, ARGS, IS_DIR, LIST_DIR, OPTION, PANIC, PRINT, READ_FILE, READ_LINE, RESULT,
-    WRITE_FILE,
+    APPEND_FILE, ARGS, IS_DIR, LIST_DIR, MAKE_DIR, OPTION, PANIC, PRINT, READ_FILE, READ_LINE,
+    REMOVE_DIR, REMOVE_FILE, RESULT, WRITE_FILE,
 };
 use crate::value::{EnumDef, StructDef};
 
@@ -1198,6 +1198,16 @@ impl<'a> Compiler<'a> {
             (LIST_DIR, [path]) => {
                 self.expr(path);
                 self.chunk.emit(Op::ListDir(self.builtin_enum(RESULT)), pos);
+            }
+            (MAKE_DIR | REMOVE_FILE | REMOVE_DIR, [path]) => {
+                self.expr(path);
+                let result = self.builtin_enum(RESULT);
+                let op = match name {
+                    MAKE_DIR => Op::MakeDir(result),
+                    REMOVE_FILE => Op::RemoveFile(result),
+                    _ => Op::RemoveDir(result),
+                };
+                self.chunk.emit(op, pos);
             }
             (IS_DIR, [path]) => {
                 self.expr(path);

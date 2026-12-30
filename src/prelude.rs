@@ -28,6 +28,9 @@ pub const WRITE_FILE: &str = "write_file";
 pub const APPEND_FILE: &str = "append_file";
 pub const LIST_DIR: &str = "list_dir";
 pub const IS_DIR: &str = "is_dir";
+pub const MAKE_DIR: &str = "make_dir";
+pub const REMOVE_FILE: &str = "remove_file";
+pub const REMOVE_DIR: &str = "remove_dir";
 
 // The declarations that every program starts with, as if an earlier line of
 // the REPL had made them. `None` comes first so that it is less than any
