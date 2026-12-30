@@ -33,6 +33,7 @@ pub const REMOVE_FILE: &str = "remove_file";
 pub const REMOVE_DIR: &str = "remove_dir";
 pub const RENAME: &str = "rename";
 pub const EXISTS: &str = "exists";
+pub const RANDOM_SEED: &str = "random_seed";
 
 // The declarations that every program starts with, as if an earlier line of
 // the REPL had made them. `None` comes first so that it is less than any

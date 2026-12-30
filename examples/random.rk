@@ -1,0 +1,15 @@
+use std::random;
+
+let mut rng = random::new(); // other numbers in each run
+print("dice: {rng.int(1..=6)} and {rng.int(1..=6)}");
+print("a float: {rng.float():.3}");
+if let Some(name) = rng.pick(["Ann", "Bo", "Clara"]) {
+    print("{name} starts");
+}
+
+let mut cards = [1, 2, 3, 4, 5];
+rng.shuffle(&mut cards);
+print(cards);
+
+let mut same = random::seeded(42); // the same numbers in each run
+print([same.int(0..100), same.int(0..100), same.int(0..100)]);

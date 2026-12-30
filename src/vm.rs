@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
+use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Write};
 use std::mem;
 use std::path::Path;
@@ -340,6 +341,12 @@ impl<W: Write> Vm<W> {
                 Op::IsDir => {
                     let path = self.pop().to_string();
                     self.stack.push(Value::Bool(Path::new(&path).is_dir()));
+                }
+                Op::RandomSeed => {
+                    // The only source of random numbers in the standard library:
+                    // each `RandomState` hashes the same value differently.
+                    let seed = RandomState::new().hash_one(0);
+                    self.stack.push(Value::Int(seed as i64));
                 }
                 Op::Args => self.stack.push(Value::Array(Rc::clone(&self.args))),
                 Op::Len => {

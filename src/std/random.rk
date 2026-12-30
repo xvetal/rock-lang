@@ -1,0 +1,69 @@
+// Random numbers that are good for games, but not for secrets: some of them
+// are enough to find the next ones.
+pub struct Random { state: int }
+
+pub fn new() -> Random { seeded(random_seed()) }
+
+// The same `seed` gives the same numbers.
+pub fn seeded(seed: int) -> Random {
+    // From 0 there would be only zeros.
+    let mut rng = Random { state: if seed == 0 { -1 } else { seed } };
+    // `next` alone only combines bits with `^`, so the numbers of seed 3 would
+    // be those of 1 and 2 combined. The product breaks this. It changes only
+    // the bits above the 31 that it is made of, so different states
+    // stay different and none becomes 0.
+    for _ in 0..20 {
+        let low = rng.next() & 0x7fff_ffff;
+        rng.state ^= low * 0x5bd1_e995 >> 31 << 31;
+    }
+    rng
+}
+
+impl Random {
+    pub fn int(&mut self, range: Range) -> int {
+        let n = range.len();
+        for first in range { return first + self.below(n); }
+        panic("int needs a range that is not empty, got {range}")
+    }
+
+    // From 0.0 up to 1.0, but never 1.0.
+    pub fn float(&mut self) -> float {
+        // A float holds 53 bits.
+        self.below(1 << 53).to_float() / (1 << 53).to_float()
+    }
+
+    pub fn pick<T>(&mut self, a: [T]) -> Option<T> {
+        if a.len() == 0 { None } else { Some(a[self.below(a.len())]) }
+    }
+
+    pub fn shuffle<T>(&mut self, a: &mut [T]) {
+        for i in 1..a.len() {
+            let j = self.below(i + 1);
+            (a[i], a[j]) = (a[j], a[i]);
+        }
+    }
+
+    // From 0 up to `n`, but never `n`.
+    fn below(&mut self, n: int) -> int {
+        // The numbers from `end` up are left out, as they would make the
+        // least results more likely.
+        let end = MOST - MOST % n;
+        loop {
+            let x = self.next() & MOST;
+            if x < end { break x % n; }
+        }
+    }
+
+    // Any int but 0. This is the generator `xorshift64`.
+    fn next(&mut self) -> int {
+        let mut x = self.state;
+        x ^= x << 13;
+        // `>>` copies the sign into the 7 bits that it frees.
+        x ^= x >> 7 & MOST >> 6;
+        x ^= x << 17;
+        self.state = x;
+        x
+    }
+}
+
+const MOST: int = 0x7fff_ffff_ffff_ffff;

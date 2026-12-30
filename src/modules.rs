@@ -195,9 +195,10 @@ fn find(
 }
 
 // The standard library, whose modules every program can use.
-const MODULES: [(&str, &str); 3] = [
+const MODULES: [(&str, &str); 4] = [
     ("std::list", include_str!("std/list.rk")),
     ("std::math", include_str!("std/math.rk")),
+    ("std::random", include_str!("std/random.rk")),
     ("std::text", include_str!("std/text.rk")),
 ];
 
@@ -783,6 +784,67 @@ let none: [int] = [];\nprint(list::chunks(none, 1));";
     }
 
     #[test]
+    fn random() {
+        let main = r#"use std::random;
+            use std::list::{all, sum};
+            fn ints(seed: int) -> [int] {
+                let mut rng = random::seeded(seed);
+                let mut a = [];
+                for _ in 0..6000 { a.push(rng.int(-2..=3)); }
+                a
+            }
+            for seed in [0, 1, 2, -1, 42, -9223372036854775808] {
+                let a = ints(seed);
+                let mut counts = [0, 0, 0, 0, 0, 0];
+                for n in a { counts[n + 2] += 1; }
+                if a != ints(seed) || !all(counts, |n| n > 850 && n < 1150) {
+                    print((seed, counts));
+                }
+            }
+            print(ints(1) == ints(2));
+            // Whether the last bits for seed 3 are those for 1 and 2 combined.
+            let mut combined = true;
+            let (mut a, mut b) = (random::seeded(1), random::seeded(2));
+            let mut c = random::seeded(3);
+            for _ in 0..64 {
+                if a.int(0..2) ^ b.int(0..2) != c.int(0..2) { combined = false; }
+            }
+            print(combined);
+
+            let mut rng = random::seeded(1);
+            let mut total = 0.0;
+            for _ in 0..10000 {
+                let x = rng.float();
+                if x < 0.0 || x >= 1.0 { print(x); }
+                total += x;
+            }
+            print(total > 4800.0 && total < 5200.0);
+
+            let mut orders: Map<str, int> = [:];
+            for _ in 0..6000 {
+                let mut a = ["a", "b", "c"];
+                rng.shuffle(&mut a);
+                let order = a.join("");
+                orders[order] = orders.get(order).unwrap_or(0) + 1;
+            }
+            print((orders.len(), all(orders.values(), |n| n > 850 && n < 1150)));
+
+            let mut picked = [0, 0, 0];
+            for _ in 0..3000 { picked[rng.pick([0, 1, 2]).unwrap()] += 1; }
+            print((sum(picked), all(picked, |n| n > 850 && n < 1150)));
+            let none: [int] = [];
+            let mut empty = none;
+            rng.shuffle(&mut empty);
+            print((rng.pick(none), empty, rng.int(7..8)));
+            print(rng.int(0..9223372036854775807) >= 0);
+            print(random_seed() == random_seed());
+            print(random::new() == random::new());"#;
+        let expected =
+            "false\nfalse\ntrue\n(6, true)\n(3000, true)\n(None, [], 7)\ntrue\nfalse\nfalse\n";
+        assert_eq!(run(main, &[]), Ok(expected.to_string()));
+    }
+
+    #[test]
     fn library_errors() {
         for (main, error) in [
             ("use std;", "1:5: std is not a module, but std::math is"),
@@ -790,6 +852,14 @@ let none: [int] = [];\nprint(list::chunks(none, 1));";
             ("use std::mth::max;", "1:5: no module std::mth"),
             ("use std::math::max::x;", "1:5: no module std::math::max"),
             ("use std::math::foo;", "1:16: no foo in module std::math"),
+            (
+                "use std::random;\nlet mut r = random::new();\nr.int(5..5);",
+                "3:3: int needs a range that is not empty, got 5..5",
+            ),
+            (
+                "use std::random;\nrandom::new().state;",
+                "2:15: field state of Random is private",
+            ),
             (
                 "use std::math;\nmath::pow(10, 100);",
                 "2:1: integer overflow",
