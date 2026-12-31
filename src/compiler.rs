@@ -965,68 +965,40 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    // A range runs as `let counter = first; let last = last;` and then
-    // `while counter <= last { let var = counter; body; counter = counter + 1; }`.
-    // An array goes into a local before them, the counter runs from 0 up to
-    // its length, but not to it, and `var` is `array[counter]`. A string
-    // runs as the array of its characters, and a map as that of its entries.
-    // These locals have no name, so no program can reach them. The increment
-    // comes before the condition and is skipped on entry, so `continue` jumps
-    // back to it, as in `while`. For a range it checks `counter < last`
-    // first, in case `last` is the greatest int; an array needs no check, as
-    // the increment runs only after `counter < len`.
+    // The int that a range gives next and its last one go into locals, or an
+    // array and the count of the items it gave. A string runs as the array of
+    // its characters, and a map as that of its entries. These locals have no
+    // name, so no program can reach them.
     fn for_loop(&mut self, var: &str, iter: &Expr, body: &Block, pos: Pos) {
         let outer = self.locals.len();
         self.expr(iter);
-        let (array, inclusive) = match self.declared.resolved.loops.get(&iter.pos).expect(RESOLVED)
-        {
+        let mut step = Op::NextItem {
+            items: outer,
+            target: 0,
+        };
+        match self.declared.resolved.loops.get(&iter.pos).expect(RESOLVED) {
             Iteration::Range => {
                 self.chunk.emit(Op::Bounds, iter.pos);
                 self.define_hidden(iter.pos);
-                self.define_hidden(iter.pos);
-                (None, true)
-            }
-            iteration @ (Iteration::Array | Iteration::Str | Iteration::Map) => {
-                let items = match iteration {
-                    Iteration::Str => Some(Op::Chars),
-                    Iteration::Map => Some(Op::Entries),
-                    _ => None,
+                step = Op::NextInt {
+                    counter: outer,
+                    target: 0,
                 };
-                if let Some(op) = items {
-                    self.chunk.emit(op, iter.pos);
-                }
-                self.define_hidden(iter.pos);
-                self.chunk.emit(Op::Int(0), pos);
-                self.define_hidden(pos);
-                self.chunk.emit(Op::GetLocal(outer), pos);
-                self.chunk.emit(Op::Len, pos);
-                self.define_hidden(pos);
-                (Some(outer), false)
             }
-        };
-        let counter = self.locals.len() - 2;
-        let to_cond = self.chunk.emit(Op::Jump(0), pos);
-        let next = self.chunk.code.len();
-        let to_last = inclusive.then(|| {
-            self.chunk.emit(Op::GetLocal(counter), pos);
-            self.chunk.emit(Op::GetLocal(counter + 1), pos);
-            self.chunk.emit(Op::Binary(BinaryOp::Lt), pos);
-            self.chunk.emit(Op::JumpIfFalse(0), pos)
-        });
-        self.chunk.emit(Op::GetLocal(counter), pos);
-        self.chunk.emit(Op::Int(1), pos);
-        self.chunk.emit(Op::Binary(BinaryOp::Add), pos);
-        self.chunk.emit(Op::SetLocal(counter), pos);
-        self.chunk.patch_jump(to_cond);
-        self.chunk.emit(Op::GetLocal(counter), pos);
-        self.chunk.emit(Op::GetLocal(counter + 1), pos);
-        let compare = if inclusive {
-            BinaryOp::Le
-        } else {
-            BinaryOp::Lt
-        };
-        self.chunk.emit(Op::Binary(compare), pos);
-        let to_exit = self.chunk.emit(Op::JumpIfFalse(0), pos);
+            Iteration::Array => {}
+            Iteration::Str => {
+                self.chunk.emit(Op::Chars, iter.pos);
+            }
+            Iteration::Map => {
+                self.chunk.emit(Op::Entries, iter.pos);
+            }
+        }
+        self.define_hidden(iter.pos);
+        if let Op::NextItem { .. } = step {
+            self.chunk.emit(Op::Int(0), pos);
+            self.define_hidden(pos);
+        }
+        let next = self.chunk.emit(step, pos);
         self.loops.push(Loop {
             start: next,
             temps: self.temps,
@@ -1034,17 +1006,6 @@ impl<'a> Compiler<'a> {
             gives_value: false,
             breaks: Vec::new(),
         });
-        match array {
-            Some(array) => {
-                self.chunk.emit(Op::GetLocal(array), pos);
-                self.chunk.emit(Op::GetLocal(counter), pos);
-                self.chunk.emit(Op::Index, pos);
-            }
-            None => {
-                self.chunk.emit(Op::GetLocal(counter), pos);
-            }
-        }
-        self.chunk.emit(Op::DefineLocal, pos);
         self.locals.push(var.to_string());
         self.block(body, pos);
         self.chunk.emit(Op::Pop, pos);
@@ -1052,15 +1013,11 @@ impl<'a> Compiler<'a> {
         self.locals.pop();
         self.chunk.emit(Op::Jump(next), pos);
         let innermost = self.loops.pop().expect("pushed above");
-        self.chunk.patch_jump(to_exit);
-        if let Some(jump) = to_last {
-            self.chunk.patch_jump(jump);
-        }
+        self.chunk.patch_jump(next);
         for jump in innermost.breaks {
             self.chunk.patch_jump(jump);
         }
-        let count = self.locals.len() - outer;
-        self.chunk.emit(Op::DropLocals(count), pos);
+        self.chunk.emit(Op::DropLocals(2), pos);
         self.locals.truncate(outer);
         self.chunk.emit(Op::Unit, pos);
     }
@@ -1770,7 +1727,7 @@ impl<'a> Compiler<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ast::BinaryOp::{Add, Lt, Mul};
+    use crate::ast::BinaryOp::{Add, Mul};
     use crate::checker::{Env, check};
     use crate::lexer::{Format, tokenize};
     use crate::parser::Parser;
@@ -2178,25 +2135,14 @@ mod tests {
                 Op::Bounds,
                 Op::DefineLocal,
                 Op::DefineLocal,
-                Op::Jump(15),
-                Op::GetLocal(0),
-                Op::GetLocal(1),
-                Op::Binary(Lt),
-                Op::JumpIfFalse(25),
-                Op::GetLocal(0),
-                Op::Int(1),
-                Op::Binary(Add),
-                Op::SetLocal(0),
-                Op::GetLocal(0),
-                Op::GetLocal(1),
-                Op::Binary(BinaryOp::Le),
-                Op::JumpIfFalse(25),
-                Op::GetLocal(0),
-                Op::DefineLocal,
+                Op::NextInt {
+                    counter: 0,
+                    target: 11
+                },
                 Op::Unit,
                 Op::Pop,
                 Op::DropLocals(1),
-                Op::Jump(7),
+                Op::Jump(6),
                 Op::DropLocals(2),
                 Op::Unit,
             ]
@@ -2207,7 +2153,7 @@ mod tests {
     }
 
     #[test]
-    fn continue_in_for_jumps_to_increment() {
+    fn continue_in_for_jumps_to_the_next_step() {
         assert_eq!(
             code("for _ in 0..3 { continue; }"),
             [
@@ -2217,28 +2163,17 @@ mod tests {
                 Op::Bounds,
                 Op::DefineLocal,
                 Op::DefineLocal,
-                Op::Jump(15),
-                Op::GetLocal(0),
-                Op::GetLocal(1),
-                Op::Binary(Lt),
-                Op::JumpIfFalse(28),
-                Op::GetLocal(0),
-                Op::Int(1),
-                Op::Binary(Add),
-                Op::SetLocal(0),
-                Op::GetLocal(0),
-                Op::GetLocal(1),
-                Op::Binary(BinaryOp::Le),
-                Op::JumpIfFalse(28),
-                Op::GetLocal(0),
-                Op::DefineLocal,
+                Op::NextInt {
+                    counter: 0,
+                    target: 14
+                },
                 Op::DropLocals(1),
-                Op::Jump(7),
+                Op::Jump(6),
                 Op::Pop,
                 Op::Unit,
                 Op::Pop,
                 Op::DropLocals(1),
-                Op::Jump(7),
+                Op::Jump(6),
                 Op::DropLocals(2),
                 Op::Unit,
             ]
@@ -2246,7 +2181,7 @@ mod tests {
     }
 
     #[test]
-    fn for_over_array_indexes_a_hidden_copy() {
+    fn for_over_array_keeps_a_hidden_copy() {
         assert_eq!(
             code("for _ in [7] {}"),
             [
@@ -2255,27 +2190,15 @@ mod tests {
                 Op::DefineLocal,
                 Op::Int(0),
                 Op::DefineLocal,
-                Op::GetLocal(0),
-                Op::Len,
-                Op::DefineLocal,
-                Op::Jump(13),
-                Op::GetLocal(1),
-                Op::Int(1),
-                Op::Binary(Add),
-                Op::SetLocal(1),
-                Op::GetLocal(1),
-                Op::GetLocal(2),
-                Op::Binary(Lt),
-                Op::JumpIfFalse(25),
-                Op::GetLocal(0),
-                Op::GetLocal(1),
-                Op::Index,
-                Op::DefineLocal,
+                Op::NextItem {
+                    items: 0,
+                    target: 10
+                },
                 Op::Unit,
                 Op::Pop,
                 Op::DropLocals(1),
-                Op::Jump(9),
-                Op::DropLocals(3),
+                Op::Jump(5),
+                Op::DropLocals(2),
                 Op::Unit,
             ]
         );

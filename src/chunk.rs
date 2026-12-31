@@ -32,6 +32,19 @@ pub enum Op {
         target: usize,
     },
     JumpIfFalse(usize),
+    // Puts the int in `counter` in a new local and moves on to the next one, or
+    // jumps to `target` if it is past the last one, which the local after
+    // `counter` holds.
+    NextInt {
+        counter: usize,
+        target: usize,
+    },
+    // Puts the next item of the array in the local `items` in a new local, or
+    // jumps to `target` if there is none. The local after `items` counts them.
+    NextItem {
+        items: usize,
+        target: usize,
+    },
     Function(usize),
     // Takes the values of the variables that the closure captures, which
     // become the first locals of each of its calls.
@@ -291,7 +304,11 @@ impl Chunk {
     pub fn patch_jump(&mut self, at: usize) {
         let here = self.code.len();
         match &mut self.code[at] {
-            Op::Jump(target) | Op::JumpIfFalse(target) | Op::Try { target, .. } => *target = here,
+            Op::Jump(target)
+            | Op::JumpIfFalse(target)
+            | Op::NextInt { target, .. }
+            | Op::NextItem { target, .. }
+            | Op::Try { target, .. } => *target = here,
             op => panic!("cannot patch {op:?}: not a jump"),
         }
     }

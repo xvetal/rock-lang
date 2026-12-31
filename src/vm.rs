@@ -173,6 +173,35 @@ impl<W: Write> Vm<W> {
                         frame.ip = target;
                     }
                 }
+                &Op::NextInt { counter, target } => {
+                    let [n, last] = &mut self.locals[frame.locals + counter..][..2] else {
+                        unreachable!("the slice has two locals");
+                    };
+                    let item = n.as_int();
+                    if item > last.as_int() {
+                        frame.ip = target;
+                        continue;
+                    }
+                    match item.checked_add(1) {
+                        Some(next) => *n = Value::Int(next),
+                        // No int is greater, so the range has to end below.
+                        None => *last = Value::Int(i64::MIN),
+                    }
+                    self.locals.push(Value::Int(item));
+                }
+                &Op::NextItem { items, target } => {
+                    let [Value::Array(items), Value::Int(count)] =
+                        &mut self.locals[frame.locals + items..][..2]
+                    else {
+                        panic!("the compiler keeps an array and a count for a loop");
+                    };
+                    let Some(item) = items.get(*count as usize).cloned() else {
+                        frame.ip = target;
+                        continue;
+                    };
+                    *count += 1;
+                    self.locals.push(item);
+                }
                 &Op::Function(index) => {
                     let function = Rc::clone(&self.functions[index]);
                     self.stack.push(Value::Function(function));
