@@ -10,8 +10,8 @@ use std::time::{Instant, SystemTime};
 use crate::ast::{ARRAY, BinaryOp, MAP};
 use crate::chunk::{Bytecode, Function, Op, Step, indexes};
 use crate::runtime::{
-    MAX_CALL_DEPTH, RuntimeError, RuntimeErrorKind, abs, binary, bounds, map, parse_float,
-    range_len, slice, slice_by, sqrt, truncate, unary,
+    MAX_CALL_DEPTH, RuntimeError, RuntimeErrorKind, abs, binary, bounds, int_binary, map,
+    parse_float, range_len, slice, slice_by, sqrt, truncate, unary,
 };
 use crate::value::{Closure, Enum, EnumDef, Key, Place, Struct, Value, inner};
 
@@ -119,8 +119,8 @@ impl<W: Write> Vm<W> {
             keep: None,
         };
         while let Some(op) = frame.function.chunk.code.get(frame.ip) {
-            let pos = frame.function.chunk.positions[frame.ip];
-            let at = |kind: RuntimeErrorKind| kind.at(pos);
+            let ip = frame.ip;
+            let at = |kind: RuntimeErrorKind| kind.at(frame.function.chunk.positions[ip]);
             frame.ip += 1;
             match op {
                 &Op::Int(n) => self.stack.push(Value::Int(n)),
@@ -160,6 +160,13 @@ impl<W: Write> Vm<W> {
                     self.stack.push(unary(op, value).map_err(at)?);
                 }
                 Op::Binary(op) => {
+                    if let [.., left, Value::Int(r)] = &mut self.stack[..]
+                        && let Value::Int(l) = left
+                    {
+                        *left = int_binary(op, *l, *r).map_err(at)?;
+                        self.stack.pop();
+                        continue;
+                    }
                     let r = self.pop();
                     let l = self.pop();
                     self.stack.push(binary(op, l, r).map_err(at)?);

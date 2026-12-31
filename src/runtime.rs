@@ -96,14 +96,12 @@ pub fn unary(op: &UnaryOp, value: Value) -> Result<Value, RuntimeErrorKind> {
     }
 }
 
+// For two ints there is `int_binary`.
 pub fn binary(op: &BinaryOp, l: Value, r: Value) -> Result<Value, RuntimeErrorKind> {
     if let (Value::Float(l), Value::Float(r)) = (&l, &r)
         && let Some(result) = float_arithmetic(op, *l, *r)
     {
         return result.map(Value::Float);
-    }
-    if let (Value::Int(l), Value::Int(r)) = (&l, &r) {
-        return int_binary(op, *l, *r);
     }
     match op {
         BinaryOp::Eq => Ok(Value::Bool(l == r)),
@@ -126,7 +124,8 @@ pub fn binary(op: &BinaryOp, l: Value, r: Value) -> Result<Value, RuntimeErrorKi
     }
 }
 
-fn int_binary(op: &BinaryOp, l: i64, r: i64) -> Result<Value, RuntimeErrorKind> {
+#[inline]
+pub fn int_binary(op: &BinaryOp, l: i64, r: i64) -> Result<Value, RuntimeErrorKind> {
     match op {
         BinaryOp::Eq => Ok(Value::Bool(l == r)),
         BinaryOp::Ne => Ok(Value::Bool(l != r)),
