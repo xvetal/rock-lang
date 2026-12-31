@@ -204,6 +204,15 @@ impl Value {
         Value::Str(Rc::new(text.into()))
     }
 
+    pub fn field(&self, place: usize) -> &Value {
+        match self {
+            Value::Struct(value) => &value.fields[place],
+            Value::Enum(value) => &value.fields[place],
+            Value::Tuple(items) => &items[place],
+            _ => panic!("the checker only lets structs, variants and tuples have fields"),
+        }
+    }
+
     // The value as `{x:8.2}` in a string writes it.
     pub fn formatted(&self, format: Format) -> String {
         let text = match (self, format.decimals, format.base) {

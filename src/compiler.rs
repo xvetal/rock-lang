@@ -1204,6 +1204,10 @@ impl<'a> Compiler<'a> {
     // follow the function on the stack, so the path is compiled from its
     // last method backwards.
     fn access(&mut self, target: &Expr, path: &[(Pos, Access)], keep_ref: bool) {
+        let slot = match &target.kind {
+            ExprKind::Var(name) => self.local(name),
+            _ => None,
+        };
         let last = path
             .iter()
             .rposition(|(_, step)| matches!(step, Access::Method { .. }));
@@ -1221,7 +1225,12 @@ impl<'a> Compiler<'a> {
                 rest
             }
             None => {
-                self.expr(target);
+                if let (Some(slot), Some((pos, Access::Field(_)))) = (slot, path.first()) {
+                    let field = self.field(*pos);
+                    self.chunk.emit(Op::GetField { slot, field }, target.pos);
+                } else {
+                    self.expr(target);
+                }
                 path
             }
         };
@@ -1248,15 +1257,25 @@ impl<'a> Compiler<'a> {
                         end: end.is_some(),
                     }
                 }
+                // Read together with the variable above.
+                Access::Field(_) if i == 0 && last.is_none() && slot.is_some() => {
+                    self.temps -= 1;
+                    self.load_field(*pos, keep_ref && rest.len() == 1);
+                    continue;
+                }
                 Access::Field(_) => Op::Field(self.field(*pos)),
                 Access::Method { .. } => unreachable!("the last method is called above"),
             };
             self.temps -= 1;
             self.chunk.emit(op, *pos);
-            let last = i + 1 == rest.len();
-            if self.declared.resolved.ref_fields.contains_key(pos) && !(keep_ref && last) {
-                self.chunk.emit(Op::Load, *pos);
-            }
+            self.load_field(*pos, keep_ref && i + 1 == rest.len());
+        }
+    }
+
+    // Reads through the reference that the field at `pos` holds, if it holds one.
+    fn load_field(&mut self, pos: Pos, keep_ref: bool) {
+        if self.declared.resolved.ref_fields.contains_key(&pos) && !keep_ref {
+            self.chunk.emit(Op::Load, pos);
         }
     }
 
@@ -1616,12 +1635,20 @@ impl<'a> Compiler<'a> {
         }
         let depth = indexes(&steps);
         let first = self.locals.len() - depth;
-        self.chunk.emit(Op::GetLocal(slot), pos);
-        if is_ref {
-            self.chunk.emit(Op::Load, pos);
+        let field = match steps.first() {
+            Some(&Step::Field(field)) => Some(field),
+            _ => None,
+        };
+        if let Some(field) = field {
+            self.chunk.emit(Op::GetField { slot, field }, pos);
+        } else {
+            self.chunk.emit(Op::GetLocal(slot), pos);
+            if is_ref {
+                self.chunk.emit(Op::Load, pos);
+            }
         }
         let mut next = first;
-        for ((step_pos, _), step) in path.iter().zip(&steps) {
+        for (i, ((step_pos, _), step)) in path.iter().zip(&steps).enumerate() {
             match step {
                 Step::Index | Step::Key => {
                     self.chunk.emit(Op::GetLocal(next), *step_pos);
@@ -1629,10 +1656,10 @@ impl<'a> Compiler<'a> {
                     next += 1;
                 }
                 Step::Field(place) => {
-                    self.chunk.emit(Op::Field(*place), *step_pos);
-                    if self.declared.resolved.ref_fields.contains_key(step_pos) {
-                        self.chunk.emit(Op::Load, *step_pos);
+                    if i > 0 {
+                        self.chunk.emit(Op::Field(*place), *step_pos);
                     }
+                    self.load_field(*step_pos, false);
                 }
             }
         }
@@ -2367,6 +2394,15 @@ mod tests {
     #[test]
     fn args_compiles_to_instruction() {
         assert_eq!(code("args()"), [Op::Args]);
+    }
+
+    #[test]
+    fn field_of_a_variable_is_read_at_once() {
+        let ops = code("let t = ((1, 2), 3); t.0.1");
+        assert_eq!(
+            ops[6..8],
+            [Op::GetField { slot: 0, field: 0 }, Op::Field(1)]
+        );
     }
 
     #[test]

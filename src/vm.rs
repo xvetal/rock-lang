@@ -137,6 +137,17 @@ impl<W: Write> Vm<W> {
                     self.locals.push(value);
                 }
                 &Op::GetLocal(slot) => self.stack.push(self.locals[frame.locals + slot].clone()),
+                &Op::GetField { slot, field } => {
+                    let value = match &self.locals[frame.locals + slot] {
+                        Value::Ref(place) => {
+                            let place = Rc::clone(place);
+                            self.place(&place).map_err(at)?
+                        }
+                        value => value,
+                    };
+                    let field = value.field(field).clone();
+                    self.stack.push(field);
+                }
                 &Op::SetLocal(slot) => self.locals[frame.locals + slot] = self.pop(),
                 &Op::DropLocals(count) => self.locals.truncate(self.locals.len() - count),
                 Op::DefineConstant => {
@@ -674,14 +685,7 @@ impl<W: Write> Vm<W> {
                     self.stack.push(slice);
                 }
                 &Op::Field(place) => {
-                    let field = match self.pop() {
-                        Value::Struct(value) => value.fields[place].clone(),
-                        Value::Enum(value) => value.fields[place].clone(),
-                        Value::Tuple(items) => items[place].clone(),
-                        _ => {
-                            panic!("the checker only lets structs, variants and tuples have fields")
-                        }
-                    };
+                    let field = self.pop().field(place).clone();
                     self.stack.push(field);
                 }
                 &Op::IsVariant(variant) => {

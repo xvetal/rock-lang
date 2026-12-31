@@ -16,6 +16,12 @@ pub enum Op {
     Pop,
     DefineLocal,
     GetLocal(usize),
+    // Gives a field of the value in a local or behind the reference there,
+    // without the rest of the value on the stack.
+    GetField {
+        slot: usize,
+        field: usize,
+    },
     SetLocal(usize),
     DropLocals(usize),
     // Makes the value on the stack the next constant.
