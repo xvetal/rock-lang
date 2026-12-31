@@ -43,6 +43,8 @@ pub enum RuntimeErrorKind {
     Input(io::ErrorKind),
     // The message that the program gives to `panic`.
     Panic(String),
+    // The comparison that does not hold, or none for another condition.
+    Assertion(Option<String>),
 }
 
 impl RuntimeErrorKind {
@@ -83,6 +85,8 @@ impl fmt::Display for RuntimeErrorKind {
             RuntimeErrorKind::Output(kind) => write!(f, "cannot write output: {kind}"),
             RuntimeErrorKind::Input(kind) => write!(f, "cannot read input: {kind}"),
             RuntimeErrorKind::Panic(message) => write!(f, "{message}"),
+            RuntimeErrorKind::Assertion(None) => write!(f, "assertion failed"),
+            RuntimeErrorKind::Assertion(Some(sides)) => write!(f, "assertion failed: {sides}"),
         }
     }
 }

@@ -9,8 +9,8 @@ use crate::ast::{
 use crate::coverage::{Case, Cases, Pat, Search, Witness};
 use crate::lexer::{Base, Fill, Pos};
 use crate::prelude::{
-    APPEND_FILE, ARGS, CLOCK, EXISTS, IS_DIR, LIST_DIR, MAKE_DIR, NOW, OPTION, PANIC, PRINT,
-    RANDOM_SEED, READ_FILE, READ_LINE, REMOVE_DIR, REMOVE_FILE, RENAME, RESULT, WRITE_FILE,
+    APPEND_FILE, ARGS, ASSERT, CLOCK, EXISTS, IS_DIR, LIST_DIR, MAKE_DIR, NOW, OPTION, PANIC,
+    PRINT, RANDOM_SEED, READ_FILE, READ_LINE, REMOVE_DIR, REMOVE_FILE, RENAME, RESULT, WRITE_FILE,
     short_name,
 };
 
@@ -55,6 +55,7 @@ pub enum CheckErrorKind {
     RepointField(String),
     CannotInferParam(String),
     DuplicateFunction(String),
+    DuplicateTest(String),
     Mismatch {
         expected: Type,
         found: Type,
@@ -300,6 +301,9 @@ impl fmt::Display for CheckErrorKind {
                 write!(f, "cannot point {name} at another place")
             }
             CheckErrorKind::DuplicateFunction(name) => write!(f, "duplicate function: {name}"),
+            CheckErrorKind::DuplicateTest(name) => {
+                write!(f, "test {name:?} is already defined")
+            }
             CheckErrorKind::Mismatch { expected, found } => {
                 write!(f, "expected {expected}, found {found}")
             }
@@ -1092,6 +1096,14 @@ pub fn check(program: &Program, env: &Env) -> Checked {
         (checker.resolved.inherited).push((name.clone(), of.clone()));
     }
     for (_, decl) in program.defaults() {
+        checker.function(decl);
+    }
+    let tests: Vec<&FnDecl> = program.tests().collect();
+    for (i, decl) in tests.iter().enumerate() {
+        let mut others = tests[..i].iter();
+        if others.any(|other| other.name == decl.name && other.pos.file == decl.pos.file) {
+            checker.error(CheckErrorKind::DuplicateTest(decl.name.clone()), decl.pos);
+        }
         checker.function(decl);
     }
     for (i, decl) in consts.iter().enumerate() {
@@ -2786,7 +2798,8 @@ impl<'a> Checker<'a> {
                 | Stmt::Struct(_)
                 | Stmt::Enum(_)
                 | Stmt::Impl(_)
-                | Stmt::Trait(_) => {}
+                | Stmt::Trait(_)
+                | Stmt::Test(_) => {}
             }
             self.frames.pop();
         }
@@ -3445,6 +3458,7 @@ impl<'a> Checker<'a> {
                     None if name == READ_LINE => return self.read_line(args, pos),
                     None if name == ARGS => return self.program_args(args, pos),
                     None if name == PANIC => return self.panic(args, pos),
+                    None if name == ASSERT => return self.assert(args, pos),
                     None if name == READ_FILE => {
                         self.str_args(READ_FILE, 1, args, pos);
                         return Type::Named(RESULT.to_string(), vec![Type::Str, Type::Str]);
@@ -5902,6 +5916,16 @@ impl<'a> Checker<'a> {
             self.builtin_args(ARGS, 0, args, pos);
         }
         Type::Array(Box::new(Type::Str))
+    }
+
+    fn assert(&mut self, args: &[Expr], pos: Pos) -> Type {
+        if let [condition] = args {
+            let found = self.expr(condition);
+            self.expect(&Type::Bool, &found, value_pos(condition));
+        } else {
+            self.builtin_args(ASSERT, 1, args, pos);
+        }
+        Type::Unit
     }
 
     // Nothing runs after it, as after `return`, so it fits any type.
@@ -10167,6 +10191,52 @@ impl A for [int] { fn a(self) -> int { if let Self::B = self { 1 } else { 2 } } 
         ] {
             let input = format!("trait A {{ fn a(&self) -> int; }} struct P {{ x: int }}\n{code}");
             assert_eq!(errors(&input), expected, "{code}");
+        }
+    }
+
+    #[test]
+    fn tests_are_checked() {
+        let f = "fn f() -> int { 1 }";
+        for (code, expected) in [
+            ("test \"a\" { assert(f() == 1); return; }", vec![]),
+            (
+                "let x = 1; test \"a\" { print(x); } x",
+                vec!["2:29: undefined variable: x"],
+            ),
+            ("test \"a\" { 5 }", vec!["2:12: expected (), found int"]),
+            (
+                "test \"a\" {} test \"b\" {} test \"a\" {}",
+                vec!["2:30: test \"a\" is already defined"],
+            ),
+            // A test has no name in the program.
+            ("test \"f\" {}", vec![]),
+            ("test \"a\" {} a()", vec!["2:13: undefined function: a"]),
+        ] {
+            assert_eq!(errors(&format!("{f}\n{code}")), expected, "{code}");
+        }
+        assert_eq!(
+            warnings("test \"a\" { let x = 1; }"),
+            ["1:16: unused variable: x"]
+        );
+    }
+
+    #[test]
+    fn assert_takes_a_bool() {
+        for (input, expected) in [
+            ("assert(1 < 2);", vec![]),
+            ("assert(5);", vec!["1:8: expected bool, found int"]),
+            ("assert();", vec!["1:1: assert expects 1 argument, got 0"]),
+            (
+                "assert(true, \"a\");",
+                vec!["1:1: assert expects 1 argument, got 2"],
+            ),
+            (
+                "let n: int = assert(true); n",
+                vec!["1:14: expected int, found ()"],
+            ),
+            ("fn assert(n: int) -> int { n } assert(1) + 1", vec![]),
+        ] {
+            assert_eq!(errors(input), expected, "{input}");
         }
     }
 }

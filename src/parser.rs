@@ -51,6 +51,7 @@ pub enum ParseErrorKind {
     PubInBlock,
     PubInTrait,
     ConstInBlock,
+    TestInBlock,
     OrWithLet,
     // A variable with the name of a constant.
     IsConstant(String),
@@ -132,6 +133,9 @@ impl fmt::Display for ParseErrorKind {
             ParseErrorKind::PubInBlock => write!(f, "'pub' cannot be used in a block"),
             ParseErrorKind::PubInTrait => write!(f, "methods of a trait cannot have 'pub'"),
             ParseErrorKind::ConstInBlock => write!(f, "'const' cannot be used in a block"),
+            ParseErrorKind::TestInBlock => {
+                write!(f, "a test can only be at the top level of a file")
+            }
             ParseErrorKind::OrWithLet => write!(f, "'||' next to 'let' needs parentheses"),
             ParseErrorKind::IsConstant(name) => write!(f, "{name} is a constant"),
             ParseErrorKind::NotAFormat => f.write_str(NOT_A_FORMAT),
@@ -538,6 +542,7 @@ impl Parser {
             let pos = self.peek_pos();
             if only_declarations
                 && !misplaced
+                && !self.at_test()
                 && !matches!(
                     self.peek(),
                     Token::Eof
@@ -566,6 +571,12 @@ impl Parser {
                 Token::Impl => self.declaration(top_level, Self::impl_decl),
                 Token::Trait => self.declaration(top_level, Self::trait_decl),
                 Token::Use => Err(ParseErrorKind::LateUse.at(pos)),
+                _ if self.at_test() => {
+                    if !top_level {
+                        self.errors.push(ParseErrorKind::TestInBlock.at(pos));
+                    }
+                    self.declaration(top_level, Self::test_decl)
+                }
                 _ => match self.expr() {
                     Ok(value) => {
                         let pos = self.peek_pos();
@@ -613,6 +624,12 @@ impl Parser {
                 Err(error) => self.recover(error, start),
             }
         }
+    }
+
+    // `test` is a word only before a string, so that programs can use it as a
+    // name.
+    fn at_test(&self) -> bool {
+        is_test(&self.tokens[self.pos..])
     }
 
     // A declaration in a block sees nothing of the code around it but other
@@ -819,7 +836,7 @@ impl Parser {
                 | Token::Enum
                 | Token::Impl
                 | Token::Trait
-        );
+        ) || is_test(&self.tokens[start..]);
         // If the statement fails on its first token, skip that token,
         // otherwise the same error would repeat forever.
         let mut skip = self.pos == start;
@@ -867,6 +884,7 @@ impl Parser {
                 }
                 // Without a name it is a function type or an anonymous function.
                 Token::Fn if can_stop && next != Some(&Token::LParen) => return,
+                _ if can_stop && self.at_test() => return,
                 _ => {}
             }
             skip = false;
@@ -1007,6 +1025,29 @@ impl Parser {
         self.check_free(&decl.name, decl.pos);
         decl.name = self.declared_name(decl.name);
         Ok(Stmt::Fn(decl))
+    }
+
+    fn test_decl(&mut self) -> Result<Stmt, ParseError> {
+        self.advance();
+        let pos = self.peek_pos();
+        let name = match self.peek() {
+            Token::Str(name) => name.clone(),
+            found => {
+                let what = "test name without '{}'";
+                let found = found.clone();
+                return Err(ParseErrorKind::Expected { what, found }.at(pos));
+            }
+        };
+        self.advance();
+        self.expect(Token::LBrace, "'{'")?;
+        let body = self.fn_body(&[], false)?;
+        Ok(Stmt::Test(FnDecl {
+            name,
+            pos,
+            params: Vec::new(),
+            ret: Type::Unit,
+            body,
+        }))
     }
 
     // `receiver` is the type of the `impl` block that declares the function.
@@ -3134,6 +3175,14 @@ fn is_block_like(expr: &Expr) -> bool {
     )
 }
 
+fn is_test(tokens: &[Located]) -> bool {
+    matches!(
+        tokens,
+        [first, second, ..] if matches!(&first.token, Token::Ident(word) if word == "test")
+            && matches!(second.token, Token::Str(_) | Token::Interp(_))
+    )
+}
+
 // Updates the unclosed brackets `open` with the next token. A `}` also closes
 // the unclosed `(` and `[` after its `{`; a bracket without a pair is ignored.
 fn track_bracket(open: &mut Vec<Token>, token: &Token) {
@@ -3422,7 +3471,7 @@ mod tests {
                 decl.pos = NO_POS;
                 strip(&mut decl.value);
             }
-            Stmt::Fn(decl) => strip_fn(decl),
+            Stmt::Fn(decl) | Stmt::Test(decl) => strip_fn(decl),
             Stmt::Impl(decl) => {
                 decl.pos = NO_POS;
                 decl.methods.iter_mut().for_each(strip_fn);
@@ -8098,5 +8147,64 @@ mod tests {
         // Not at the start of a statement.
         assert_eq!(errors("1 + { 2 } * r = 1;"), ["1:15: unexpected '='"]);
         assert_eq!(errors("{ 2 } / r = 1;"), ["1:11: unexpected '='"]);
+    }
+
+    #[test]
+    fn test_declaration() {
+        let program = parse_program("test \"a b\" { f(); } f(1)").unwrap();
+        let [Stmt::Test(decl)] = &program.stmts[..] else {
+            panic!("expected a test");
+        };
+        assert_eq!(decl.name, "a b");
+        assert_eq!((decl.params.len(), &decl.ret), (0, &Type::Unit));
+        assert_eq!(decl.body.stmts, [Stmt::Expr(call("f", vec![]))]);
+        assert_eq!(program.expr, Some(call("f", vec![int(1)])));
+    }
+
+    #[test]
+    fn test_is_a_name_elsewhere() {
+        for input in [
+            "let test = 1; test + 1",
+            "fn test(test: int) -> int { test } test(1)",
+            "struct P { test: int } P { test: 1 }.test",
+        ] {
+            assert!(parse_program(input).is_ok(), "{input}");
+        }
+    }
+
+    #[test]
+    fn test_errors() {
+        let in_block = "a test can only be at the top level of a file";
+        for (input, expected) in [
+            ("{ test \"a\" {} }", vec![format!("1:3: {in_block}")]),
+            (
+                "fn f() { test \"a\" {} }",
+                vec![format!("1:10: {in_block}")],
+            ),
+            (
+                "test \"a\" { test \"b\" {} }",
+                vec![format!("1:12: {in_block}")],
+            ),
+            (
+                "test \"{x}\" {} x",
+                vec!["1:6: expected test name without '{}', found '\"{x }\"'".to_string()],
+            ),
+            (
+                "test \"a\" f(); test \"b\" { ) }",
+                vec![
+                    "1:10: expected '{', found 'f'".to_string(),
+                    "1:26: expected expression, found ')'".to_string(),
+                ],
+            ),
+            (
+                "f(1 test \"b\" { ) }",
+                vec![
+                    "1:5: expected ',' or ')', found 'test'".to_string(),
+                    "1:16: expected expression, found ')'".to_string(),
+                ],
+            ),
+        ] {
+            assert_eq!(errors(input), expected, "{input}");
+        }
     }
 }

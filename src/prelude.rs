@@ -23,6 +23,7 @@ pub const PRINT: &str = "print";
 pub const READ_LINE: &str = "read_line";
 pub const ARGS: &str = "args";
 pub const PANIC: &str = "panic";
+pub const ASSERT: &str = "assert";
 pub const READ_FILE: &str = "read_file";
 pub const WRITE_FILE: &str = "write_file";
 pub const APPEND_FILE: &str = "append_file";

@@ -50,8 +50,13 @@ fn cli() -> ExitCode {
         [_, cmd, path] if cmd == "check" => {
             report(check_file(path, &prelude::env()).map(|_| Value::Unit))
         }
+        [_, cmd, path] if cmd == "test" => match test_file(path) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::FAILURE,
+            Err(errors) => report(Err(errors)),
+        },
         _ => {
-            eprintln!("usage: rock [run <file> [<arg>...] | check <file>]");
+            eprintln!("usage: rock [run <file> [<arg>...] | check <file> | test <file>]");
             ExitCode::from(2)
         }
     }
@@ -94,6 +99,35 @@ fn run_file(path: &str, args: &[String]) -> Result<Value, Errors> {
     let bytecode = compiler::compile(&program, &resolved, &scope);
     let value = (vm.run(&bytecode)).map_err(|e| files.located(e.pos, e))?;
     Ok(value)
+}
+
+// Whether all the tests in the file pass.
+fn test_file(path: &str) -> Result<bool, Errors> {
+    let mut vm = Vm::new(io::stdout()).input(|line| io::stdin().read_line(line));
+    let (env, scope) = prelude::load(&mut vm);
+    let (program, resolved, files) = check_file(path, &env)?;
+    let (setup, tests) = compiler::compile_tests(program, &resolved, &scope);
+    vm.run(&setup).map_err(|e| files.located(e.pos, e))?;
+    if tests.is_empty() {
+        println!("no tests");
+        return Ok(true);
+    }
+    let mut failed = 0;
+    for (name, test) in &tests {
+        match vm.run(test) {
+            Ok(_) => println!("ok      {name}"),
+            Err(error) => {
+                failed += 1;
+                let message = match error.pos.file {
+                    0 => format!("{path}:{error}"),
+                    _ => files.located(error.pos, error),
+                };
+                println!("FAILED  {name}\n        {message}");
+            }
+        }
+    }
+    println!("{} passed, {failed} failed", tests.len() - failed);
+    Ok(failed == 0)
 }
 
 // The whole file is known, so top-level variables get their warnings too.
@@ -165,6 +199,9 @@ fn run(
 ) -> Result<Value, Errors> {
     let (program, next, _) =
         modules::load("", line.to_string(), env.next_id(), session, modules::read)?;
+    if let Some(test) = program.tests().find(|test| test.pos.file == 0) {
+        return Err(format!("{}: tests can only be in a file", test.pos).into());
+    }
     let checked = checker::check(&program, env);
     diagnose(checked.errors, checked.warnings, &next.files)?;
     let bytecode = compiler::compile(&program, &checked.resolved, scope);

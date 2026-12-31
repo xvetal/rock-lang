@@ -325,6 +325,23 @@ impl<W: Write> Vm<W> {
                     let message = self.pop().to_string();
                     return Err(at(RuntimeErrorKind::Panic(message)));
                 }
+                Op::Assert(None) => {
+                    if !self.pop().as_bool() {
+                        return Err(at(RuntimeErrorKind::Assertion(None)));
+                    }
+                    self.stack.push(Value::Unit);
+                }
+                Op::Assert(Some(op)) => {
+                    let r = self.pop();
+                    let l = self.pop();
+                    let holds = binary(op, l.clone(), r.clone()).map_err(at)?;
+                    if !holds.as_bool() {
+                        let sign = op.comparison().expect("the compiler gives a comparison");
+                        let sides = format!("{} {sign} {}", inner(&l), inner(&r));
+                        return Err(at(RuntimeErrorKind::Assertion(Some(sides))));
+                    }
+                    self.stack.push(Value::Unit);
+                }
                 Op::ReadFile(result) => {
                     let path = self.pop().to_string();
                     let text = fs::read_to_string(&path)
@@ -4793,5 +4810,28 @@ Some(2) false\nSome(1) false\n(true, [Some(1)], 4)\n1\n"
             fn g(c: bool) -> int { if c { 3 } else { 4 } * 2 }
             let mut a = 0; f(&mut a); print((a, g(true)));";
         assert_eq!(output(input), "0\n1\n(5, 6)\n");
+    }
+
+    #[test]
+    fn assertions() {
+        assert_eq!(vm("assert(1 < 2)"), Ok(Value::Unit));
+        for (condition, expected) in [
+            ("1 + 1 == 3", ": 2 == 3"),
+            ("2 != 2", ": 2 != 2"),
+            ("1.5 >= 2.0", ": 1.5 >= 2.0"),
+            ("\"1\" == \"a\"", ": \"1\" == \"a\""),
+            ("'b' < 'a'", ": 'b' < 'a'"),
+            ("Some([1]) == None", ": Some([1]) == None"),
+            ("(1 > 2)", ": 1 > 2"),
+            ("!true", ""),
+            ("true && 1 > 2", ""),
+        ] {
+            let expected = format!("1:1: assertion failed{expected}");
+            assert_eq!(error(&format!("assert({condition})")), expected);
+        }
+        assert_eq!(error("assert(1 / 0 == 1)"), "1:10: division by zero");
+        let input = "let mut s = 0;
+            for i in 0..3 { s += { assert(i + { if i > 5 { break; } 0 } < 9); i }; } s";
+        assert_eq!(vm(input), Ok(Value::Int(3)));
     }
 }

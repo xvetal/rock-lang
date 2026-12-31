@@ -379,8 +379,8 @@ fn reaches(module: &str, uses: &HashMap<String, Vec<String>>, wanted: &HashSet<S
 mod tests {
     use super::*;
 
-    use crate::checker;
-    use crate::compiler::compile;
+    use crate::checker::{self, Env, Resolved};
+    use crate::compiler::{compile, compile_tests};
     use crate::prelude;
     use crate::vm::Vm;
 
@@ -403,6 +403,36 @@ pub fn half(a: int, b: int) -> int { a / b }",
         let mut out = Vec::new();
         let mut vm = Vm::new(&mut out);
         let (env, scope) = prelude::load(&mut vm);
+        let (program, resolved, files) = checked(main, modules, &env)?;
+        let bytecode = compile(&program, &resolved, &scope);
+        vm.run(&bytecode)
+            .map_err(|e| vec![files.located(e.pos, e)])?;
+        Ok(String::from_utf8(out).unwrap())
+    }
+
+    // The names of the tests in `main.rk`, each with its error if it fails, and
+    // what they print.
+    fn test(main: &str, modules: &[(&str, &str)]) -> (Vec<(String, String)>, String) {
+        let mut out = Vec::new();
+        let mut vm = Vm::new(&mut out);
+        let (env, scope) = prelude::load(&mut vm);
+        let (program, resolved, files) = checked(main, modules, &env).unwrap();
+        let (setup, tests) = compile_tests(program, &resolved, &scope);
+        vm.run(&setup).unwrap();
+        let results = tests.into_iter().map(|(name, test)| {
+            let error = vm.run(&test).err();
+            let error = error.map(|e| files.located(e.pos, e));
+            (name, error.unwrap_or_default())
+        });
+        let results = results.collect();
+        (results, String::from_utf8(out).unwrap())
+    }
+
+    fn checked(
+        main: &str,
+        modules: &[(&str, &str)],
+        env: &Env,
+    ) -> Result<(Program, Resolved, Files), Vec<String>> {
         let read = |_: &Path, path: &Path| {
             let mut files = [&[("main.rk", main)], modules].concat().into_iter();
             let found = files.find(|(file, _)| Path::new(file) == path);
@@ -412,7 +442,7 @@ pub fn half(a: int, b: int) -> int { a / b }",
         let earlier = Session::default();
         let (program, Session { files, .. }, mut warnings) =
             load("dir/main.rk", source, env.next_id(), &earlier, read)?;
-        let checked = checker::check(&program, &env);
+        let checked = checker::check(&program, env);
         warnings.extend(checked.warnings);
         warnings.sort_by_key(|w| w.pos);
         let mut messages: Vec<String> =
@@ -421,10 +451,7 @@ pub fn half(a: int, b: int) -> int { a / b }",
         if !messages.is_empty() {
             return Err(messages);
         }
-        let bytecode = compile(&program, &checked.resolved, &scope);
-        vm.run(&bytecode)
-            .map_err(|e| vec![files.located(e.pos, e)])?;
-        Ok(String::from_utf8(out).unwrap())
+        Ok((program, checked.resolved, files))
     }
 
     type Line<'a> = (&'a str, &'a [(&'a str, &'a str)], Result<&'a str, &'a str>);
@@ -1672,5 +1699,51 @@ impl Show for int { fn show(&self) -> int { *self } }",
         )];
         let main = "use a;     { let g = |x| x + 1;     print(g(1)); }\na::f();";
         assert_eq!(run(main, &module).unwrap(), "2\nab\n");
+    }
+
+    #[test]
+    fn tests_of_the_main_file() {
+        let geo = [(
+            "geo.rk",
+            "const N: int = 2;
+fn twice(n: int) -> int { n * N }
+pub fn area(n: int) -> int { if n < 0 { panic(\"negative\") } else { twice(n) } }
+test \"area\" { assert(area(1) == 3); }",
+        )];
+        let main = "use geo;
+const K: int = 4;
+fn f(n: int) -> int { n + K }
+print(\"main\");
+let x = 1 / 0;
+test \"first\" { print(\"in first\"); assert(f(1) == 6); }
+test \"module\" { assert(geo::area(2) == K); geo::area(-1); }
+test \"index\" { let a = [1]; print(a[f(0)]); }
+test \"area\" { fn g(n: int) -> int { f(n) } assert(g(1) == 5); }
+f(x)";
+        let (results, out) = test(main, &geo);
+        let expected = [
+            ("first", "6:35: assertion failed: 5 == 6"),
+            ("module", "geo.rk:3:41: negative"),
+            ("index", "8:36: index 4 out of bounds for length 1"),
+            ("area", ""),
+        ];
+        assert_eq!(
+            results,
+            expected.map(|(name, error)| (name.to_string(), error.to_string()))
+        );
+        assert_eq!(out, "in first\n");
+        assert_eq!(test("1", &geo), (vec![], String::new()));
+    }
+
+    #[test]
+    fn tests_of_modules_are_checked() {
+        let geo = [("geo.rk", "pub fn f() {} test \"a\" { g(); }")];
+        assert_eq!(
+            run("use geo; geo::f(); test \"a\" { 1 }", &geo).unwrap_err(),
+            [
+                "1:31: expected (), found int",
+                "geo.rk:1:26: undefined function: g",
+            ]
+        );
     }
 }

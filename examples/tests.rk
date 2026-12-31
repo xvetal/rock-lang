@@ -1,0 +1,31 @@
+// Run the tests at the end with `rock test examples/tests.rk`.
+fn is_leap(year: int) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+fn days_in(year: int, month: int) -> int {
+    match month {
+        2 => if is_leap(year) { 29 } else { 28 },
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => panic("no month {month}"),
+    }
+}
+
+print(days_in(2026, 12));
+
+test "every fourth year is leap" {
+    assert(is_leap(2028));
+    assert(!is_leap(2026));
+}
+
+test "a century is leap only if 400 divides it" {
+    assert(is_leap(2000));
+    assert(!is_leap(1900));
+}
+
+test "months of a year have 365 days" {
+    let mut days = 0;
+    for month in 1..=12 { days += days_in(2026, month); }
+    assert(days == 365);
+}

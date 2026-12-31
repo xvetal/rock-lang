@@ -104,6 +104,9 @@ pub enum Op {
     Exists,
     // Stops the program with the string on the stack as the error.
     Panic,
+    // Replaces a bool, or the two sides of a comparison, with `()`, or stops
+    // the program if it does not hold.
+    Assert(Option<BinaryOp>),
     Len,
     Bytes,
     // Replaces a string with the array of its characters.

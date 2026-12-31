@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::mem;
 use std::rc::Rc;
 
 use crate::ast::{
@@ -9,8 +10,8 @@ use crate::checker::{Iteration, Method, Resolved};
 use crate::chunk::{Bytecode, Chunk, Function, Op, Step, indexes};
 use crate::lexer::Pos;
 use crate::prelude::{
-    APPEND_FILE, ARGS, CLOCK, EXISTS, IS_DIR, LIST_DIR, MAKE_DIR, NOW, OPTION, PANIC, PRINT,
-    RANDOM_SEED, READ_FILE, READ_LINE, REMOVE_DIR, REMOVE_FILE, RENAME, RESULT, WRITE_FILE,
+    APPEND_FILE, ARGS, ASSERT, CLOCK, EXISTS, IS_DIR, LIST_DIR, MAKE_DIR, NOW, OPTION, PANIC,
+    PRINT, RANDOM_SEED, READ_FILE, READ_LINE, REMOVE_DIR, REMOVE_FILE, RENAME, RESULT, WRITE_FILE,
 };
 use crate::value::{EnumDef, StructDef};
 
@@ -117,6 +118,43 @@ pub fn compile(program: &Program, resolved: &Resolved, scope: &Scope) -> Bytecod
         functions,
         scope,
     }
+}
+
+// The tests of the file that is run, by their names, and what has to run
+// before them: the declarations of the program without its other code.
+pub fn compile_tests(
+    mut program: Program,
+    resolved: &Resolved,
+    scope: &Scope,
+) -> (Bytecode, Vec<(String, Bytecode)>) {
+    let mut names = Vec::new();
+    let mut stmts = Vec::new();
+    for stmt in program.stmts {
+        match stmt {
+            Stmt::Test(mut decl) if decl.pos.file == 0 => {
+                // No function in a program can have a space in its name.
+                let own = format!("test {}", names.len());
+                names.push((mem::replace(&mut decl.name, own), decl.pos));
+                stmts.push(Stmt::Fn(decl));
+            }
+            Stmt::Let { .. } | Stmt::LetPattern { .. } | Stmt::Expr(_) | Stmt::Test(_) => {}
+            declaration => stmts.push(declaration),
+        }
+    }
+    program.stmts = stmts;
+    program.expr = None;
+    let setup = compile(&program, resolved, scope);
+    let calls = names.into_iter().enumerate().map(|(i, (name, pos))| {
+        let callee = Box::new(ExprKind::Var(format!("test {i}")).at(pos));
+        let args = Vec::new();
+        let call = Program {
+            expr: Some(ExprKind::Call { callee, args }.at(pos)),
+            ..Program::default()
+        };
+        (name, compile(&call, &Resolved::default(), &setup.scope))
+    });
+    let calls = calls.collect();
+    (setup, calls)
 }
 
 fn function(name: &str, decl: &FnDecl, declared: Declarations) -> Rc<Function> {
@@ -359,7 +397,8 @@ impl<'a> Compiler<'a> {
                 | Stmt::Struct(_)
                 | Stmt::Enum(_)
                 | Stmt::Impl(_)
-                | Stmt::Trait(_) => {}
+                | Stmt::Trait(_)
+                | Stmt::Test(_) => {}
             }
         }
     }
@@ -419,7 +458,7 @@ impl<'a> Compiler<'a> {
 
     fn expr(&mut self, expr: &Expr) {
         let pos = expr.pos;
-        let keep_ref = std::mem::take(&mut self.keep_ref);
+        let keep_ref = mem::take(&mut self.keep_ref);
         match &expr.kind {
             ExprKind::Int(n) => {
                 self.chunk.emit(Op::Int(*n), pos);
@@ -488,15 +527,7 @@ impl<'a> Compiler<'a> {
                 self.expr(operand);
                 self.chunk.emit(Op::Unary(op.clone()), pos);
             }
-            ExprKind::Binary { left, rest } => {
-                self.expr(left);
-                for (op, pos, right) in rest {
-                    self.temps += 1;
-                    self.expr(right);
-                    self.temps -= 1;
-                    self.chunk.emit(Op::Binary(op.clone()), *pos);
-                }
-            }
+            ExprKind::Binary { left, rest } => self.binary(left, rest),
             ExprKind::Range {
                 start,
                 end,
@@ -1131,6 +1162,33 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    fn binary(&mut self, left: &Expr, rest: &[(BinaryOp, Pos, Expr)]) {
+        self.expr(left);
+        for (op, pos, right) in rest {
+            self.temps += 1;
+            self.expr(right);
+            self.temps -= 1;
+            self.chunk.emit(Op::Binary(op.clone()), *pos);
+        }
+    }
+
+    // Leaves both sides of a comparison on the stack and gives its operation,
+    // so that the error can show them, or leaves the bool of another condition.
+    fn assertion(&mut self, condition: &Expr) -> Option<BinaryOp> {
+        if let ExprKind::Binary { left, rest } = &condition.kind
+            && let Some(((op, _, right), rest)) = rest.split_last()
+            && op.comparison().is_some()
+        {
+            self.binary(left, rest);
+            self.temps += 1;
+            self.expr(right);
+            self.temps -= 1;
+            return Some(op.clone());
+        }
+        self.expr(condition);
+        None
+    }
+
     fn builtin(&mut self, name: &str, args: &[Expr], pos: Pos) {
         match (name, args) {
             (PRINT, [value]) => {
@@ -1155,6 +1213,10 @@ impl<'a> Compiler<'a> {
             (PANIC, [message]) => {
                 self.expr(message);
                 self.chunk.emit(Op::Panic, pos);
+            }
+            (ASSERT, [condition]) => {
+                let op = self.assertion(condition);
+                self.chunk.emit(Op::Assert(op), pos);
             }
             (READ_FILE, [path]) => {
                 self.expr(path);
@@ -3026,5 +3088,27 @@ mod tests {
         // The type of the value is known here.
         let find = |op: &Op| matches!(op, Op::FindMethod { .. });
         assert!(!bytecode.main.chunk.code.iter().any(find));
+    }
+
+    #[test]
+    fn assertions() {
+        let assert = |op| Op::Assert(op);
+        assert_eq!(
+            code("assert(1 + 2 < 3)"),
+            [
+                Op::Int(1),
+                Op::Int(2),
+                Op::Binary(Add),
+                Op::Int(3),
+                assert(Some(BinaryOp::Lt)),
+            ]
+        );
+        assert_eq!(code("assert(true)"), [Op::Bool(true), assert(None)]);
+    }
+
+    #[test]
+    fn tests_are_left_out_of_a_run() {
+        assert_eq!(code("test \"a\" { print(1); } 2"), [Op::Int(2)]);
+        assert_eq!(code("test \"a\" { print(1); }"), []);
     }
 }

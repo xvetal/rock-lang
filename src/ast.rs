@@ -31,6 +31,19 @@ pub enum UnaryOp {
 }
 
 impl BinaryOp {
+    // The sign of a comparison, or none for any other operation.
+    pub fn comparison(&self) -> Option<&'static str> {
+        match self {
+            BinaryOp::Eq => Some("=="),
+            BinaryOp::Ne => Some("!="),
+            BinaryOp::Lt => Some("<"),
+            BinaryOp::Le => Some("<="),
+            BinaryOp::Gt => Some(">"),
+            BinaryOp::Ge => Some(">="),
+            _ => None,
+        }
+    }
+
     // Whether it works on the bits of ints.
     pub fn is_bitwise(&self) -> bool {
         matches!(
@@ -829,6 +842,9 @@ pub enum Stmt {
     Enum(EnumDecl),
     Impl(ImplDecl),
     Trait(TraitDecl),
+    // `test "adds" { .. }`, a function without parameters whose name is any
+    // text.
+    Test(FnDecl),
     Expr(Expr),
 }
 
@@ -847,7 +863,8 @@ impl Stmt {
             | Stmt::Struct(_)
             | Stmt::Enum(_)
             | Stmt::Impl(_)
-            | Stmt::Trait(_) => false,
+            | Stmt::Trait(_)
+            | Stmt::Test(_) => false,
         }
     }
 }
@@ -890,6 +907,13 @@ impl Program {
             }
         }
         functions
+    }
+
+    pub fn tests(&self) -> impl Iterator<Item = &FnDecl> {
+        self.stmts.iter().filter_map(|stmt| match stmt {
+            Stmt::Test(decl) => Some(decl),
+            _ => None,
+        })
     }
 
     // The methods with a body in a trait, as `Shape::describe`.

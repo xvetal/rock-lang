@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+- Tests, as in `test "adds" { assert(add(1, 2) == 3); }` at the top level of a file, and `rock test math.rk`, which runs those of a file and shows which fail and why; `test` is still a name anywhere else
+- The built-in function `assert`, which stops the program if its condition is false and shows both sides of a comparison, as in `assertion failed: 5 == 6`
+
 ### Changed
 - Programs run faster: those with loops, arithmetic, calls and changes of arrays, maps and fields take about 2.4 to 5 times fewer processor instructions, and `for` loops gain the most
 - `s += "a"` and `s.push('a')` add to the end of the string without a copy of it, unless another variable holds the same string, so building a long string takes time in proportion to its length; `s = s + "a"` still copies
