@@ -216,24 +216,24 @@ impl<W: Write> Vm<W> {
                         self.stack[args - 1] = self.place(&callee).map_err(at)?.clone();
                         place = Some(callee);
                     }
-                    let (function, captures) = match &self.stack[args - 1] {
-                        Value::Function(function) => (Rc::clone(function), None),
-                        Value::Closure(closure) => {
-                            (Rc::clone(&closure.function), Some(Rc::clone(closure)))
-                        }
-                        _ => panic!("the checker only lets functions be called"),
-                    };
                     if self.frames.len() == MAX_CALL_DEPTH {
                         return Err(at(RuntimeErrorKind::StackOverflow));
                     }
                     let locals = self.locals.len();
                     let mut keep = None;
-                    if let Some(closure) = captures {
-                        self.locals.extend(closure.captures.iter().cloned());
-                        keep = place.map(|place| (place, closure.captures.len()));
+                    let function = match mem::replace(&mut self.stack[args - 1], Value::Unit) {
+                        Value::Function(function) => function,
+                        Value::Closure(closure) => {
+                            self.locals.extend(closure.captures.iter().cloned());
+                            keep = place.map(|place| (place, closure.captures.len()));
+                            Rc::clone(&closure.function)
+                        }
+                        _ => panic!("the checker only lets functions be called"),
+                    };
+                    for arg in &mut self.stack[args..] {
+                        self.locals.push(mem::replace(arg, Value::Unit));
                     }
-                    self.locals.extend(self.stack.drain(args..));
-                    self.pop();
+                    self.stack.truncate(args - 1);
                     let callee = Frame {
                         function,
                         ip: 0,
@@ -246,12 +246,14 @@ impl<W: Write> Vm<W> {
                 Op::Return => {
                     let value = self.pop();
                     self.stack.truncate(frame.stack);
-                    let copies = self.locals.split_off(frame.locals);
-                    if let Some((place, count)) = &frame.keep
-                        && let Value::Closure(closure) = self.place(place).map_err(at)?
-                    {
-                        Rc::make_mut(closure).captures = copies[..*count].to_vec();
+                    if let Some((place, count)) = &frame.keep {
+                        self.locals.truncate(frame.locals + count);
+                        let copies = self.locals.split_off(frame.locals);
+                        if let Value::Closure(closure) = self.place(place).map_err(at)? {
+                            Rc::make_mut(closure).captures = copies;
+                        }
                     }
+                    self.locals.truncate(frame.locals);
                     frame = self.frames.pop().expect("main never returns");
                     self.stack.push(value);
                 }
