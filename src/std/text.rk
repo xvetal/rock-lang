@@ -80,3 +80,75 @@ pub fn pad_end(s: str, width: int, c: char) -> str { s + padding(s, width, c) }
 fn padding(s: str, width: int, c: char) -> str {
     repeat(c.to_str(), width - s.chars().len())
 }
+
+test "starts_with and ends_with" {
+    assert(starts_with("abc", "ab"));
+    assert(starts_with("a", ""));
+    assert(!starts_with("abc", "b"));
+    assert(!starts_with("a", "ab"));
+    assert(!starts_with("é", "a"));
+    assert(ends_with("abc", "bc"));
+    assert(ends_with("a", ""));
+    assert(!ends_with("abc", "b"));
+    assert(!ends_with("a", "ba"));
+    assert(!ends_with("é", "a"));
+}
+
+test "find gives an index in bytes" {
+    assert(find("abcb", "b") == Some(1));
+    assert(find("éb", "b") == Some(2));
+    assert(find("abc", "") == Some(0));
+    assert(find("abc", "d") == None);
+}
+
+test "replace" {
+    assert(replace("a-b-c", "-", "+-") == "a+-b+-c");
+    assert(replace("aaa", "aa", "b") == "ba");
+    assert(replace("ab", "", "-") == "ab");
+}
+
+test "repeat" {
+    assert(repeat("ab", 3) == "ababab");
+    assert(repeat("a", -1) == "");
+}
+
+test "words" {
+    assert(words("  one\t two\n") == ["one", "two"]);
+    assert(words("") == []);
+    assert(words(" \n") == []);
+}
+
+test "lines" {
+    assert(lines("a\n\nb\n") == ["a", "", "b"]);
+    assert(lines("a") == ["a"]);
+    assert(lines("") == []);
+    assert(lines("\n") == [""]);
+}
+
+test "split_once" {
+    assert(split_once("k==v=w", "==") == Some(("k", "v=w")));
+    assert(split_once("é=", "=") == Some(("é", "")));
+    assert(split_once("k", "=") == None);
+    assert(split_once("k", "") == Some(("", "k")));
+}
+
+test "trim_start and trim_end" {
+    assert(trim_start(" \ta b ") == "a b ");
+    assert(trim_end(" a b\n ") == " a b");
+    assert(trim_start("  ") == "");
+    assert(trim_end("  ") == "");
+    assert(trim_start("") == "");
+    assert(trim_end("") == "");
+    // White space that takes more than one byte.
+    let space = 0xa0.to_char().unwrap();
+    assert(trim_start("{space}a") == "a");
+    assert(trim_end("a{space}") == "a");
+}
+
+test "pad_start and pad_end count characters" {
+    assert(pad_start("7", 3, '0') == "007");
+    assert(pad_end("7", 3, '.') == "7..");
+    assert(pad_start("é", 2, 'é') == "éé");
+    assert(pad_start("abc", 2, ' ') == "abc");
+    assert(pad_end("abc", -1, ' ') == "abc");
+}

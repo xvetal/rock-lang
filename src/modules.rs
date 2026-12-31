@@ -702,15 +702,6 @@ let _c: Circle = circle::Circle { r: 1 };",
         }
     }
 
-    // Whether each expression, which starts with a module of the library, is true.
-    fn holds(all: &[&str]) {
-        for code in all {
-            let (module, _) = code.trim_start_matches('!').split_once("::").unwrap();
-            let main = format!("use std::{module};\nprint({code});");
-            assert_eq!(run(&main, &[]), Ok("true\n".to_string()), "{code}");
-        }
-    }
-
     #[test]
     fn library_has_no_warnings() {
         for (module, source) in MODULES {
@@ -721,185 +712,51 @@ let _c: Circle = circle::Circle { r: 1 };",
     }
 
     #[test]
-    fn math() {
-        holds(&[
-            "math::min(2, 1) == 1 && math::min(1, 2) == 1",
-            "math::max(1.5, 2.5) == 2.5 && math::max(\"b\", \"a\") == \"b\"",
-            "math::clamp(-5, 0, 10) == 0",
-            "math::clamp(5, 0, 10) == 5 && math::clamp(15, 0, 10) == 10",
-            "math::pow(2, 10) == 1024 && math::pow(5, 0) == 1 && math::pow(0, 0) == 1",
-            "math::pow(2, 62) == 4611686018427387904",
-            "math::pow(-2, 63) == -9223372036854775808",
-            "math::pow(3, 39) == 4052555153018976267",
-            "math::pow(2, -1) == 0 && math::pow(-7, -9223372036854775808) == 0",
-            "math::pow(1, -5) == 1 && math::pow(-1, -5) == -1 && math::pow(-1, -4) == 1",
-            "math::gcd(12, 18) == 6 && math::gcd(-12, 18) == 6 && math::gcd(12, -18) == 6",
-            "math::gcd(0, 0) == 0 && math::gcd(0, -4) == 4 && math::gcd(7, 0) == 7",
-            "math::gcd(-9223372036854775808, -1) == 1",
-            "math::PI > 3.14159 && math::PI < 3.1416",
-            "math::E > 2.71828 && math::E < 2.71829",
-        ]);
-    }
-
-    #[test]
-    fn list() {
-        holds(&[
-            "list::sum([1, 2, 3]) == 6 && list::sum([]) == 0",
-            "list::min([2, 1, 3]) == Option::Some(1)",
-            "list::max([2.0, 3.5, 1.0]) == Option::Some(3.5)",
-            "list::find([1, 5, 8], |x| x > 3) == Option::Some(5)",
-            "list::find([1], |x| x > 3) == Option::None",
-            "list::any([1, 2], |x| x == 2) && !list::any([1], |x| x == 2)",
-            "!list::any([], |x: int| x == 2) && list::all([], |x: int| x == 2)",
-            "list::all([2, 2], |x| x == 2) && !list::all([1, 2], |x| x == 2)",
-            "list::fold([1, 2, 3], \"\", |s, x| s + x.to_str()) == \"123\"",
-            "list::zip([1, 2], [\"a\", \"b\", \"c\"]) == [(1, \"a\"), (2, \"b\")]",
-            "list::zip([1, 2], [true]) == [(1, true)]",
-            "list::position([1, 5, 8], |x| x > 3) == Option::Some(1)",
-            "list::position([1], |x| x > 3) == Option::None",
-            "list::count([1, 5, 8], |x| x > 3) == 2 && list::count([], |x: int| x > 3) == 0",
-            "list::sort_by([\"cc\", \"b\", \"aa\", \"a\"], |s| s.len()) == [\"b\", \"a\", \"cc\", \"aa\"]",
-            "list::sort_by([1, 3, 2], |x| -x) == [3, 2, 1]",
-            "list::sort_by([], |x: int| x).len() == 0",
-            "list::group_by([3, 1, 2, 5], |x| x % 2) == [0: [2], 1: [3, 1, 5]]",
-            "list::group_by([], |x: int| x).len() == 0",
-            "list::unique([3, 1, 3, 2, 1]) == [3, 1, 2] && list::unique([1.5, 1.5]) == [1.5]",
-            "list::flatten([[1], [], [2, 3]]) == [1, 2, 3]",
-            "list::chunks([1, 2, 3, 4, 5], 2) == [[1, 2], [3, 4], [5]]",
-            "list::chunks([1, 2], 2) == [[1, 2]] && list::chunks([\"a\"], 9) == [[\"a\"]]",
-            "list::chunks([1, 2], 9223372036854775807) == [[1, 2]]",
-        ]);
-        let main = "use std::list::{min, max};
-let none: [int] = [];\nprint((min(none), max(none)));";
-        assert_eq!(run(main, &[]).unwrap(), "(None, None)\n");
-        let main = "use std::list;
-let none: [int] = [];\nprint(list::chunks(none, 1));";
-        assert_eq!(run(main, &[]).unwrap(), "[]\n");
-    }
-
-    #[test]
-    fn text() {
-        holds(&[
-            "text::starts_with(\"abc\", \"ab\") && text::starts_with(\"a\", \"\")",
-            "!text::starts_with(\"abc\", \"b\") && !text::starts_with(\"a\", \"ab\")",
-            "text::ends_with(\"abc\", \"bc\") && text::ends_with(\"a\", \"\")",
-            "!text::ends_with(\"abc\", \"b\") && !text::ends_with(\"a\", \"ba\")",
-            "!text::starts_with(\"\u{e9}\", \"a\") && !text::ends_with(\"\u{e9}\", \"a\")",
-            "text::find(\"abcb\", \"b\") == Option::Some(1)",
-            "text::find(\"\u{e9}b\", \"b\") == Option::Some(2)",
-            "text::find(\"abc\", \"\") == Option::Some(0)",
-            "text::find(\"abc\", \"d\") == Option::None",
-            "text::replace(\"a-b-c\", \"-\", \"+-\") == \"a+-b+-c\"",
-            "text::replace(\"aaa\", \"aa\", \"b\") == \"ba\"",
-            "text::replace(\"ab\", \"\", \"-\") == \"ab\"",
-            "text::words(\"  one\\t two\\n\") == [\"one\", \"two\"]",
-            "text::words(\"\").len() == 0 && text::words(\" \\n\").len() == 0",
-            "text::lines(\"a\\n\\nb\\n\") == [\"a\", \"\", \"b\"] && text::lines(\"a\") == [\"a\"]",
-            "text::lines(\"\").len() == 0 && text::lines(\"\\n\") == [\"\"]",
-            "text::split_once(\"k==v=w\", \"==\") == Option::Some((\"k\", \"v=w\"))",
-            "text::split_once(\"\u{e9}=\", \"=\") == Option::Some((\"\u{e9}\", \"\"))",
-            "text::split_once(\"k\", \"=\") == Option::None",
-            "text::split_once(\"k\", \"\") == Option::Some((\"\", \"k\"))",
-            "text::trim_start(\" \\ta b \") == \"a b \" && text::trim_end(\" a b\\n \") == \" a b\"",
-            "text::trim_start(\"\u{a0}a\") == \"a\" && text::trim_end(\"a\u{a0}\") == \"a\"",
-            "text::trim_start(\"  \") == \"\" && text::trim_end(\"  \") == \"\"",
-            "text::trim_start(\"\") == \"\" && text::trim_end(\"\") == \"\"",
-            "text::pad_start(\"7\", 3, '0') == \"007\" && text::pad_end(\"7\", 3, '.') == \"7..\"",
-            "text::pad_start(\"\u{e9}\", 2, '\u{e9}') == \"\u{e9}\u{e9}\"",
-            "text::pad_start(\"abc\", 2, ' ') == \"abc\" && text::pad_end(\"abc\", -1, ' ') == \"abc\"",
-            "text::repeat(\"ab\", 3) == \"ababab\" && text::repeat(\"a\", -1) == \"\"",
-        ]);
-    }
-
-    #[test]
-    fn random() {
-        let main = r#"use std::random;
-            use std::list::{all, sum};
-            fn ints(seed: int) -> [int] {
-                let mut rng = random::seeded(seed);
-                let mut a = [];
-                for _ in 0..6000 { a.push(rng.int(-2..=3)); }
-                a
+    fn library_passes_its_tests() {
+        for (module, source) in MODULES {
+            let (results, _) = test(source, &[]);
+            assert!(!results.is_empty(), "{module} has no tests");
+            for (name, error) in results {
+                assert_eq!(error, "", "{module}: {name}");
             }
-            for seed in [0, 1, 2, -1, 42, -9223372036854775808] {
-                let a = ints(seed);
-                let mut counts = [0, 0, 0, 0, 0, 0];
-                for n in a { counts[n + 2] += 1; }
-                if a != ints(seed) || !all(counts, |n| n > 850 && n < 1150) {
-                    print((seed, counts));
-                }
-            }
-            print(ints(1) == ints(2));
-            // Whether the last bits for seed 3 are those for 1 and 2 combined.
-            let mut combined = true;
-            let (mut a, mut b) = (random::seeded(1), random::seeded(2));
-            let mut c = random::seeded(3);
-            for _ in 0..64 {
-                if a.int(0..2) ^ b.int(0..2) != c.int(0..2) { combined = false; }
-            }
-            print(combined);
-
-            let mut rng = random::seeded(1);
-            let mut total = 0.0;
-            for _ in 0..10000 {
-                let x = rng.float();
-                if x < 0.0 || x >= 1.0 { print(x); }
-                total += x;
-            }
-            print(total > 4800.0 && total < 5200.0);
-
-            let mut orders: Map<str, int> = [:];
-            for _ in 0..6000 {
-                let mut a = ["a", "b", "c"];
-                rng.shuffle(&mut a);
-                let order = a.join("");
-                orders[order] = orders.get(order).unwrap_or(0) + 1;
-            }
-            print((orders.len(), all(orders.values(), |n| n > 850 && n < 1150)));
-
-            let mut picked = [0, 0, 0];
-            for _ in 0..3000 { picked[rng.pick([0, 1, 2]).unwrap()] += 1; }
-            print((sum(picked), all(picked, |n| n > 850 && n < 1150)));
-            let none: [int] = [];
-            let mut empty = none;
-            rng.shuffle(&mut empty);
-            print((rng.pick(none), empty, rng.int(7..8)));
-            print(rng.int(0..9223372036854775807) >= 0);
-            print(random_seed() == random_seed());
-            print(random::new() == random::new());"#;
-        let expected =
-            "false\nfalse\ntrue\n(6, true)\n(3000, true)\n(None, [], 7)\ntrue\nfalse\nfalse\n";
-        assert_eq!(run(main, &[]), Ok(expected.to_string()));
-    }
-
-    #[test]
-    fn time() {
-        for (seconds, date) in [
-            ("0", "1970-01-01 00:00:00"),
-            ("-1", "1969-12-31 23:59:59"),
-            ("-86400", "1969-12-31 00:00:00"),
-            ("1798639509", "2026-12-30 14:05:09"),
-            ("951782399", "2000-02-28 23:59:59"),
-            ("951782400", "2000-02-29 00:00:00"),
-            ("951868800", "2000-03-01 00:00:00"),
-            ("1709164800", "2024-02-29 00:00:00"),
-            ("1735603200", "2024-12-31 00:00:00"),
-            ("4107456000", "2100-02-28 00:00:00"),
-            ("4107542400", "2100-03-01 00:00:00"),
-            ("-2203891200", "1900-03-01 00:00:00"),
-            ("-62135596800", "0001-01-01 00:00:00"),
-            ("-62167219201", "-001-12-31 23:59:59"),
-            ("9223372036854775807", "292277026596-12-04 15:30:07"),
-            ("-9223372036854775808", "-292277022657-01-27 08:29:52"),
-        ] {
-            let code = format!("use std::time;\nprint(time::date({seconds}).to_str());");
-            assert_eq!(run(&code, &[]), Ok(format!("{date}\n")), "{seconds}");
         }
-        holds(&[
-            "time::date(5) == time::date(5) && time::date(5) != time::date(6)",
-            "time::date(3661).hour == 1 && time::date(3661).minute == 1",
-            "time::date(now()).year >= 2026",
-        ]);
+    }
+
+    // The tests in a module also see what it has without `pub`.
+    #[test]
+    fn library_is_public() {
+        for (module, names) in [
+            ("list", "all any chunks count find flatten fold group_by"),
+            ("list", "max min position sort_by sum unique zip"),
+            ("math", "E PI clamp gcd max min pow"),
+            ("random", "Random new seeded"),
+            ("text", "ends_with find lines pad_end pad_start repeat"),
+            (
+                "text",
+                "replace split_once starts_with trim_end trim_start words",
+            ),
+            ("time", "Date date"),
+        ] {
+            for name in names.split(' ') {
+                let main = format!("use std::{module}::{name} as _x;");
+                assert_eq!(run(&main, &[]), Ok(String::new()), "{main}");
+            }
+        }
+        let main = "use std::{random, time};
+let mut rng = random::seeded(1);
+let mut a = [1];
+rng.shuffle(&mut a);
+print((rng.pick(a), rng.int(2..3), rng.float() < 1.0));
+let d = time::date(3661);
+print((d.year, d.month, d.day, d.hour, d.minute, d.second, d.to_str()));";
+        assert_eq!(
+            run(main, &[]).unwrap(),
+            "(Some(1), 2, true)\n(1970, 1, 1, 1, 1, 1, \"1970-01-01 01:01:01\")\n"
+        );
+    }
+
+    #[test]
+    fn clock() {
         let main = "let a = clock(); let b = clock(); print(a >= 0.0 && b >= a && b < 60.0);
             fn now() -> str { \"mine\" } print(now());";
         assert_eq!(run(main, &[]), Ok("true\nmine\n".to_string()));

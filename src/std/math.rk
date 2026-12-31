@@ -40,3 +40,50 @@ pub const PI: float = 3.141592653589793;
 
 // The base of natural logarithms.
 pub const E: float = 2.718281828459045;
+
+test "min, max and clamp" {
+    assert(min(2, 1) == 1);
+    assert(min(1, 2) == 1);
+    assert(max(1.5, 2.5) == 2.5);
+    assert(max("b", "a") == "b");
+    assert(clamp(-5, 0, 10) == 0);
+    assert(clamp(5, 0, 10) == 5);
+    assert(clamp(15, 0, 10) == 10);
+}
+
+test "pow" {
+    assert(pow(2, 10) == 1024);
+    assert(pow(5, 0) == 1);
+    assert(pow(0, 0) == 1);
+}
+
+test "pow up to the largest results" {
+    assert(pow(2, 62) == 4611686018427387904);
+    assert(pow(-2, 63) == -9223372036854775808);
+    assert(pow(3, 39) == 4052555153018976267);
+}
+
+test "pow with a negative exponent" {
+    assert(pow(2, -1) == 0);
+    assert(pow(-7, -9223372036854775808) == 0);
+    assert(pow(1, -5) == 1);
+    assert(pow(-1, -5) == -1);
+    assert(pow(-1, -4) == 1);
+}
+
+test "gcd" {
+    assert(gcd(12, 18) == 6);
+    assert(gcd(-12, 18) == 6);
+    assert(gcd(12, -18) == 6);
+    assert(gcd(0, 0) == 0);
+    assert(gcd(0, -4) == 4);
+    assert(gcd(7, 0) == 7);
+    assert(gcd(-9223372036854775808, -1) == 1);
+}
+
+test "constants" {
+    assert(PI > 3.14159);
+    assert(PI < 3.1416);
+    assert(E > 2.71828);
+    assert(E < 2.71829);
+}

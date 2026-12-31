@@ -40,3 +40,37 @@ fn split(n: int, size: int) -> (int, int) {
     let rest = n % size;
     if rest < 0 { (n / size - 1, rest + size) } else { (n / size, rest) }
 }
+
+test "dates before and after 1970" {
+    assert(date(0).to_str() == "1970-01-01 00:00:00");
+    assert(date(-1).to_str() == "1969-12-31 23:59:59");
+    assert(date(-86400).to_str() == "1969-12-31 00:00:00");
+    assert(date(1798639509).to_str() == "2026-12-30 14:05:09");
+    assert(date(now()).year >= 2026);
+}
+
+test "leap days" {
+    assert(date(951782399).to_str() == "2000-02-28 23:59:59");
+    assert(date(951782400).to_str() == "2000-02-29 00:00:00");
+    assert(date(951868800).to_str() == "2000-03-01 00:00:00");
+    assert(date(1709164800).to_str() == "2024-02-29 00:00:00");
+    assert(date(1735603200).to_str() == "2024-12-31 00:00:00");
+}
+
+test "no leap day in most centuries" {
+    assert(date(4107456000).to_str() == "2100-02-28 00:00:00");
+    assert(date(4107542400).to_str() == "2100-03-01 00:00:00");
+    assert(date(-2203891200).to_str() == "1900-03-01 00:00:00");
+}
+
+test "the first year and the farthest dates" {
+    assert(date(-62135596800).to_str() == "0001-01-01 00:00:00");
+    assert(date(-62167219201).to_str() == "-001-12-31 23:59:59");
+    assert(date(9223372036854775807).to_str() == "292277026596-12-04 15:30:07");
+    assert(date(-9223372036854775808).to_str() == "-292277022657-01-27 08:29:52");
+}
+
+test "parts of a date" {
+    assert(date(3661) == Date { year: 1970, month: 1, day: 1, hour: 1, minute: 1, second: 1 });
+    assert(date(5) != date(6));
+}

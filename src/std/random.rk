@@ -67,3 +67,89 @@ impl Random {
 }
 
 const MOST: int = 0x7fff_ffff_ffff_ffff;
+
+// Those of `counts` that are too far from 1000.
+fn uneven(counts: [int]) -> [int] { filter(counts, |n| n <= 850 || n >= 1150) }
+
+test "int gives each number of the range as often" {
+    for seed in [0, 1, 2, -1, 42, -9223372036854775808] {
+        let mut rng = seeded(seed);
+        let mut counts = [0, 0, 0, 0, 0, 0];
+        for _ in 0..6000 { counts[rng.int(-2..=3) + 2] += 1; }
+        assert(uneven(counts) == []);
+    }
+}
+
+test "int of a short and of the longest range" {
+    let mut rng = seeded(1);
+    assert(rng.int(7..8) == 7);
+    assert(rng.int(0..9223372036854775807) >= 0);
+}
+
+test "a seed gives the same numbers" {
+    fn ints(seed: int) -> [int] {
+        let mut rng = seeded(seed);
+        let mut a = [];
+        for _ in 0..20 { a.push(rng.int(0..1000)); }
+        a
+    }
+    for seed in [0, 1, 2, -1, 42] { assert(ints(seed) == ints(seed)); }
+    assert(ints(1) != ints(2));
+}
+
+test "seed 3 does not combine seeds 1 and 2" {
+    let mut a = seeded(1);
+    let mut b = seeded(2);
+    let mut c = seeded(3);
+    let mut combined = true;
+    for _ in 0..64 {
+        if a.int(0..2) ^ b.int(0..2) != c.int(0..2) { combined = false; }
+    }
+    assert(!combined);
+}
+
+test "float is from 0.0 up to 1.0" {
+    let mut rng = seeded(1);
+    let mut total = 0.0;
+    for _ in 0..10000 {
+        let x = rng.float();
+        assert(x >= 0.0);
+        assert(x < 1.0);
+        total += x;
+    }
+    assert(total > 4800.0);
+    assert(total < 5200.0);
+}
+
+test "shuffle gives each order as often" {
+    let mut rng = seeded(1);
+    let mut orders: Map<str, int> = [:];
+    for _ in 0..6000 {
+        let mut a = ["a", "b", "c"];
+        rng.shuffle(&mut a);
+        let order = a.join("");
+        orders[order] = orders.get(order).unwrap_or(0) + 1;
+    }
+    assert(orders.len() == 6);
+    assert(uneven(orders.values()) == []);
+}
+
+test "pick gives each item as often" {
+    let mut rng = seeded(1);
+    let mut counts = [0, 0, 0];
+    for _ in 0..3000 { counts[rng.pick([0, 1, 2]).unwrap()] += 1; }
+    assert(uneven(counts) == []);
+}
+
+test "shuffle and pick of an empty array" {
+    let mut rng = seeded(1);
+    let mut none: [int] = [];
+    rng.shuffle(&mut none);
+    assert(none == []);
+    assert(rng.pick(none) == None);
+}
+
+test "each new generator has another seed" {
+    assert(random_seed() != random_seed());
+    assert(new() != new());
+}
