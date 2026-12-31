@@ -10,8 +10,8 @@ use std::time::{Instant, SystemTime};
 use crate::ast::{ARRAY, BinaryOp, MAP};
 use crate::chunk::{Bytecode, Function, Op, Step, indexes};
 use crate::runtime::{
-    MAX_CALL_DEPTH, RuntimeError, RuntimeErrorKind, abs, binary, bounds, find, insert, map, order,
-    parse_float, range_len, slice, slice_by, sqrt, truncate, unary,
+    MAX_CALL_DEPTH, RuntimeError, RuntimeErrorKind, abs, binary, bounds, map, parse_float,
+    range_len, slice, slice_by, sqrt, truncate, unary,
 };
 use crate::value::{Closure, Enum, EnumDef, Key, Place, Struct, Value, inner};
 
@@ -432,7 +432,7 @@ impl<W: Write> Vm<W> {
                     let found = match (self.pop(), self.pop()) {
                         (Value::Str(part), Value::Str(s)) => s.contains(&*part),
                         (value, Value::Array(items)) => items.contains(&value),
-                        (key, Value::Map(entries)) => find(&entries, &key).is_ok(),
+                        (key, Value::Map(entries)) => entries.contains_key(&key),
                         (Value::Int(n), range) => {
                             let (start, end, inclusive) = range.as_range();
                             let below = if inclusive { n <= end } else { n < end };
@@ -567,7 +567,7 @@ impl<W: Write> Vm<W> {
                     let Value::Map(entries) = self.pop() else {
                         panic!("the checker only lets get take a map");
                     };
-                    let value = find(&entries, &key).ok().map(|i| entries[i].1.clone());
+                    let value = entries.get(&key).cloned();
                     self.stack.push(option_value(option, value));
                 }
                 Op::Keys | Op::Values | Op::Entries => {
@@ -619,9 +619,8 @@ impl<W: Write> Vm<W> {
                     let index = self.pop();
                     let item = match self.pop() {
                         Value::Map(entries) => {
-                            let i = find(&entries, &index)
-                                .map_err(|_| at(RuntimeErrorKind::KeyNotFound(inner(&index))))?;
-                            entries[i].1.clone()
+                            let value = entries.get(&index).cloned();
+                            value.ok_or_else(|| at(RuntimeErrorKind::KeyNotFound(inner(&index))))?
                         }
                         Value::Array(items) => {
                             let index = index.as_int();
@@ -697,7 +696,7 @@ impl<W: Write> Vm<W> {
                     let Value::Map(entries) = self.place(&place).map_err(at)? else {
                         panic!("the checker only lets insert change a map");
                     };
-                    let old = insert(Rc::make_mut(entries), key, value);
+                    let old = Rc::make_mut(entries).insert(key, value);
                     self.stack.push(option_value(option, old));
                 }
                 Op::Remove { slot, path, option } => {
@@ -706,8 +705,12 @@ impl<W: Write> Vm<W> {
                     let Value::Map(entries) = self.place(&place).map_err(at)? else {
                         panic!("the checker only lets remove change a map");
                     };
-                    let old = find(entries, &key).ok();
-                    let old = old.map(|i| Rc::make_mut(entries).remove(i).1);
+                    // A missing key does not need a copy of a shared map.
+                    let old = if entries.contains_key(&key) {
+                        Rc::make_mut(entries).remove(&key)
+                    } else {
+                        None
+                    };
                     self.stack.push(option_value(option, old));
                 }
                 Op::Sort { slot, path } | Op::Reverse { slot, path } => {
@@ -718,7 +721,7 @@ impl<W: Write> Vm<W> {
                     };
                     let items = Rc::make_mut(items);
                     if sort {
-                        items.sort_by(order);
+                        items.sort();
                     } else {
                         items.reverse();
                     }
@@ -785,7 +788,7 @@ impl<W: Write> Vm<W> {
             let Value::Map(entries) = self.place(&place)? else {
                 panic!("the checker only lets maps be indexed by a key");
             };
-            insert(Rc::make_mut(entries), key, value);
+            Rc::make_mut(entries).insert(key, value);
         } else {
             *self.place(&place)? = value;
         }
@@ -839,7 +842,7 @@ impl<W: Write> Vm<W> {
                 (Value::Array(items), Key::Index(index)) => {
                     items.get(usize::try_from(*index).ok()?)?
                 }
-                (Value::Map(entries), Key::Entry(key)) => &entries[find(entries, key).ok()?].1,
+                (Value::Map(entries), Key::Entry(key)) => entries.get(key)?,
                 (Value::Struct(value), Key::Field(field)) => &value.fields[*field],
                 (Value::Tuple(items), Key::Field(field)) => &items[*field],
                 _ => return None,
@@ -880,9 +883,8 @@ fn place_in<'a>(locals: &'a mut [Value], place: &Place) -> Result<&'a mut Value,
                 let Value::Map(entries) = value else {
                     panic!("the checker only lets maps be indexed by a key");
                 };
-                let i =
-                    find(entries, key).map_err(|_| RuntimeErrorKind::KeyNotFound(inner(key)))?;
-                &mut Rc::make_mut(entries)[i].1
+                let value = Rc::make_mut(entries).get_mut(key);
+                value.ok_or_else(|| RuntimeErrorKind::KeyNotFound(inner(key)))?
             }
             Key::Index(index) => {
                 let Value::Array(items) = value else {
@@ -936,10 +938,7 @@ fn step_to<'a>(value: &'a mut Value, path: &[Step], indexes: &[Value]) -> Option
                 let index = usize::try_from(indexes.next()?.as_int()).ok()?;
                 Rc::make_mut(items).get_mut(index)?
             }
-            (Step::Key, Value::Map(entries)) => {
-                let i = find(entries, indexes.next()?).ok()?;
-                &mut Rc::make_mut(entries)[i].1
-            }
+            (Step::Key, Value::Map(entries)) => Rc::make_mut(entries).get_mut(indexes.next()?)?,
             (Step::Field(field), Value::Struct(value)) => &mut Rc::make_mut(value).fields[*field],
             (Step::Field(field), Value::Tuple(items)) => &mut Rc::make_mut(items)[*field],
             _ => return None,
@@ -1599,6 +1598,34 @@ mod tests {
             error("let mut m = [1: 2]; let r = &mut m[7]; *r = 1;"),
             "1:29: key not found: 7"
         );
+    }
+
+    #[test]
+    fn map_keys_stay_in_order() {
+        let input = r#"enum E { B(int), A }
+            struct P { x: int, y: str }
+            print([3: 0, -1: 0, 2: 0]); print([2.5: 0, -1e3: 0, 0.0: 0]);
+            print(["b": 0, "ab": 0, "": 0, "a": 0]); print([true: 0, false: 0]);
+            print([(1, 'b'): 0, (1, 'a'): 0, (0, 'z'): 0]); print([[2]: 0, [1, 5]: 0, [1]: 0]);
+            print([E::A: 0, E::B(2): 0, E::B(1): 0]);
+            print([P { x: 1, y: "b" }: 0, P { x: 1, y: "a" }: 0].keys());
+            let mut m: Map<int, int> = [:];
+            for i in 0..1000 { m[i * 379 % 1000] = i; }
+            for i in 0..1000 { if i % 250 != 7 { m.remove(i); } }
+            let old = m; m.remove(5); m.remove(7); m[600] = 0; m[257] += 1;
+            print((m, old)); print(m == [600: 0, 757: 783, 507: 33, 257: 284]);"#;
+        let expected = r#"[-1: 0, 2: 0, 3: 0]
+[-1000.0: 0, 0.0: 0, 2.5: 0]
+["": 0, "a": 0, "ab": 0, "b": 0]
+[false: 0, true: 0]
+[(0, 'z'): 0, (1, 'a'): 0, (1, 'b'): 0]
+[[1]: 0, [1, 5]: 0, [2]: 0]
+[B(1): 0, B(2): 0, A: 0]
+[P { x: 1, y: "a" }, P { x: 1, y: "b" }]
+([257: 284, 507: 33, 600: 0, 757: 783], [7: 533, 257: 283, 507: 33, 757: 783])
+true
+"#;
+        assert_eq!(output(input), expected);
     }
 
     #[test]

@@ -1,3 +1,5 @@
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::rc::Rc;
 
@@ -21,9 +23,7 @@ pub enum Value {
         inclusive: bool,
     },
     Array(Rc<Vec<Value>>),
-    // The entries ordered by key, with no key twice, so that equal maps
-    // have equal vectors.
-    Map(Rc<Vec<(Value, Value)>>),
+    Map(Rc<BTreeMap<Value, Value>>),
     Tuple(Rc<Vec<Value>>),
     Struct(Rc<Struct>),
     Enum(Rc<Enum>),
@@ -32,6 +32,35 @@ pub enum Value {
     Closure(Rc<Closure>),
     // The checker makes sure that it never outlives its place.
     Ref(Rc<Place>),
+}
+
+// No float is NaN, so every value equals itself.
+impl Eq for Value {}
+
+impl PartialOrd for Value {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+// The order of `<`, `sort` and the keys of a map. `false` comes before `true`,
+// and an enum value of an earlier variant before one of a later variant.
+impl Ord for Value {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Value::Float(l), Value::Float(r)) => l.partial_cmp(r).expect("no float is NaN"),
+            (Value::Str(l), Value::Str(r)) => l.cmp(r),
+            (Value::Char(l), Value::Char(r)) => l.cmp(r),
+            (Value::Bool(l), Value::Bool(r)) => l.cmp(r),
+            (Value::Unit, Value::Unit) => Ordering::Equal,
+            (Value::Array(l), Value::Array(r)) | (Value::Tuple(l), Value::Tuple(r)) => l.cmp(r),
+            (Value::Struct(l), Value::Struct(r)) => l.fields.cmp(&r.fields),
+            (Value::Enum(l), Value::Enum(r)) => {
+                (l.variant.cmp(&r.variant)).then_with(|| l.fields.cmp(&r.fields))
+            }
+            _ => self.as_int().cmp(&other.as_int()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

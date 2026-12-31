@@ -5,6 +5,7 @@
 ### Changed
 - Programs run faster: those with loops, arithmetic, calls and changes of arrays, maps and fields take from 1.4 to 2.4 times fewer processor instructions
 - `s += "a"` and `s.push('a')` add to the end of the string without a copy of it, unless another variable holds the same string, so building a long string takes time in proportion to its length; `s = s + "a"` still copies
+- A new key of a map and `m.remove(k)` no longer move all the keys after it, so filling a large map in any order no longer takes many seconds; a large map takes from 1.5 to 1.8 times as much memory
 
 ## [0.40.0] - 2026-12-31
 

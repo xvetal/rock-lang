@@ -1,7 +1,6 @@
-use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
-use std::mem;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -109,10 +108,10 @@ pub fn binary(op: &BinaryOp, l: Value, r: Value) -> Result<Value, RuntimeErrorKi
     match op {
         BinaryOp::Eq => Ok(Value::Bool(l == r)),
         BinaryOp::Ne => Ok(Value::Bool(l != r)),
-        BinaryOp::Lt => Ok(Value::Bool(order(&l, &r).is_lt())),
-        BinaryOp::Le => Ok(Value::Bool(order(&l, &r).is_le())),
-        BinaryOp::Gt => Ok(Value::Bool(order(&l, &r).is_gt())),
-        BinaryOp::Ge => Ok(Value::Bool(order(&l, &r).is_ge())),
+        BinaryOp::Lt => Ok(Value::Bool(l < r)),
+        BinaryOp::Le => Ok(Value::Bool(l <= r)),
+        BinaryOp::Gt => Ok(Value::Bool(l > r)),
+        BinaryOp::Ge => Ok(Value::Bool(l >= r)),
         _ => match (l, r) {
             // A string that nothing else holds grows without a copy.
             (Value::Str(mut l), Value::Str(r)) => {
@@ -310,59 +309,15 @@ fn checked(result: Option<i64>) -> Result<Value, RuntimeErrorKind> {
         .ok_or(RuntimeErrorKind::IntegerOverflow)
 }
 
-// `false` comes before `true`, and an enum value of an earlier variant
-// before one of a later variant.
-pub fn order(l: &Value, r: &Value) -> Ordering {
-    match (l, r) {
-        (Value::Float(l), Value::Float(r)) => l.partial_cmp(r).expect("no float is NaN"),
-        (Value::Str(l), Value::Str(r)) => l.cmp(r),
-        (Value::Char(l), Value::Char(r)) => l.cmp(r),
-        (Value::Bool(l), Value::Bool(r)) => l.cmp(r),
-        (Value::Unit, Value::Unit) => Ordering::Equal,
-        (Value::Array(l), Value::Array(r)) | (Value::Tuple(l), Value::Tuple(r)) => order_all(l, r),
-        (Value::Struct(l), Value::Struct(r)) => order_all(&l.fields, &r.fields),
-        (Value::Enum(l), Value::Enum(r)) => {
-            (l.variant.cmp(&r.variant)).then_with(|| order_all(&l.fields, &r.fields))
-        }
-        _ => l.as_int().cmp(&r.as_int()),
-    }
-}
-
-// The place of `key` among the entries of a map, or where it would go.
-pub fn find(entries: &[(Value, Value)], key: &Value) -> Result<usize, usize> {
-    entries.binary_search_by(|(other, _)| order(other, key))
-}
-
-// Puts `key` with `value` among the entries of a map, and gives the value
-// it had before, if it was there.
-pub fn insert(entries: &mut Vec<(Value, Value)>, key: Value, value: Value) -> Option<Value> {
-    match find(entries, &key) {
-        Ok(i) => Some(mem::replace(&mut entries[i].1, value)),
-        Err(i) => {
-            entries.insert(i, (key, value));
-            None
-        }
-    }
-}
-
-// The entries of a map literal in order, where a later value for a key
-// takes the place of an earlier one.
+// The map of a literal, where a later value for a key takes the place of an
+// earlier one.
 pub fn map(values: Vec<Value>) -> Value {
-    let mut entries = Vec::new();
+    let mut entries = BTreeMap::new();
     let mut values = values.into_iter();
     while let (Some(key), Some(value)) = (values.next(), values.next()) {
-        insert(&mut entries, key, value);
+        entries.insert(key, value);
     }
     Value::Map(Rc::new(entries))
-}
-
-// By the first values that differ, and a shorter list before a longer one
-// that starts with the same values.
-fn order_all(l: &[Value], r: &[Value]) -> Ordering {
-    (l.iter().zip(r))
-        .map(|(l, r)| order(l, r))
-        .find(|ordering| ordering.is_ne())
-        .unwrap_or_else(|| l.len().cmp(&r.len()))
 }
 
 #[cfg(test)]
