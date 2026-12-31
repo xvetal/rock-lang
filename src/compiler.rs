@@ -434,7 +434,7 @@ impl<'a> Compiler<'a> {
                 self.chunk.emit(Op::Char(*c), pos);
             }
             ExprKind::Str(s) => {
-                self.chunk.emit(Op::Str(Rc::from(s.as_str())), pos);
+                self.chunk.emit(Op::Str(Rc::new(s.clone())), pos);
             }
             ExprKind::Var(name) => {
                 let op = self.lookup(name).expect(RESOLVED);
@@ -914,7 +914,7 @@ impl<'a> Compiler<'a> {
                     }
                     PatternKind::Bool(b) => vec![vec![Op::Bool(*b), Op::Binary(BinaryOp::Eq)]],
                     PatternKind::Str(s) => {
-                        let s = Op::Str(Rc::from(s.as_str()));
+                        let s = Op::Str(Rc::new(s.clone()));
                         vec![vec![s, Op::Binary(BinaryOp::Eq)]]
                     }
                     PatternKind::Char(c) => vec![vec![Op::Char(*c), Op::Binary(BinaryOp::Eq)]],
@@ -1682,15 +1682,25 @@ impl<'a> Compiler<'a> {
         self.temps += 1;
         self.expr(value);
         self.temps -= 1;
-        self.chunk.emit(Op::Binary(op.clone()), *op_pos);
-        if steps.is_empty() && !is_ref {
+        let appends = self.declared.resolved.appends.contains(op_pos);
+        if !appends {
+            self.chunk.emit(Op::Binary(op.clone()), *op_pos);
+        }
+        if steps.is_empty() && !is_ref && !appends {
             self.chunk.emit(Op::SetLocal(slot), pos);
             return;
         }
         for local in first..first + depth {
             self.chunk.emit(Op::GetLocal(local), pos);
         }
-        self.chunk.emit(Op::SetPlace { slot, path: steps }, pos);
+        self.chunk.emit(
+            if appends {
+                Op::Append { slot, path: steps }
+            } else {
+                Op::SetPlace { slot, path: steps }
+            },
+            pos,
+        );
         if depth > 0 {
             self.chunk.emit(Op::DropLocals(depth), pos);
             self.locals.truncate(first);
@@ -2380,13 +2390,13 @@ mod tests {
         assert_eq!(
             code(r#""a{1}{true}""#),
             [
-                Op::Str("a".into()),
+                Op::Str(Rc::new("a".into())),
                 Op::Int(1),
                 Op::Bool(true),
                 Op::Format(3)
             ]
         );
-        assert_eq!(code(r#""a\{1}""#), [Op::Str("a{1}".into())]);
+        assert_eq!(code(r#""a\{1}""#), [Op::Str(Rc::new("a{1}".into()))]);
         let format = Format {
             fill: None,
             width: 5,
@@ -2437,8 +2447,27 @@ mod tests {
     }
 
     #[test]
+    fn adding_to_a_string_appends() {
+        let ops = code("let mut s = \"\"; s += \"a\"; let mut n = 0; n += 1;");
+        let append = Op::Append {
+            slot: 0,
+            path: vec![],
+        };
+        assert_eq!(ops.iter().filter(|op| **op == append).count(), 1);
+        assert_eq!(
+            (ops.iter())
+                .filter(|op| matches!(op, Op::Binary(_)))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn panic_compiles_to_instruction() {
-        assert_eq!(code("panic(\"a\")"), [Op::Str("a".into()), Op::Panic]);
+        assert_eq!(
+            code("panic(\"a\")"),
+            [Op::Str(Rc::new("a".into())), Op::Panic]
+        );
     }
 
     #[test]
@@ -2728,7 +2757,7 @@ mod tests {
         assert_eq!(
             code(r#""abc"[1..][..2][..]"#),
             [
-                Op::Str("abc".into()),
+                Op::Str(Rc::new("abc".into())),
                 Op::Int(1),
                 Op::Slice {
                     start: true,
@@ -2749,15 +2778,21 @@ mod tests {
 
     #[test]
     fn len_compiles_to_instruction() {
-        assert_eq!(code(r#""a".len()"#), [Op::Str("a".into()), Op::Len]);
+        assert_eq!(
+            code(r#""a".len()"#),
+            [Op::Str(Rc::new("a".into())), Op::Len]
+        );
     }
 
     #[test]
     fn bytes_compiles_to_instruction() {
-        assert_eq!(code(r#""a".bytes()"#), [Op::Str("a".into()), Op::Bytes]);
+        assert_eq!(
+            code(r#""a".bytes()"#),
+            [Op::Str(Rc::new("a".into())), Op::Bytes]
+        );
         assert_eq!(
             code(r#""a".bytes().len()"#),
-            [Op::Str("a".into()), Op::Bytes, Op::Len]
+            [Op::Str(Rc::new("a".into())), Op::Bytes, Op::Len]
         );
     }
 
@@ -2790,9 +2825,9 @@ mod tests {
         assert_eq!(
             code("\" a\".trim().split(\",\")"),
             [
-                Op::Str(" a".into()),
+                Op::Str(Rc::new(" a".into())),
                 Op::Trim,
-                Op::Str(",".into()),
+                Op::Str(Rc::new(",".into())),
                 Op::Split
             ]
         );
@@ -2984,7 +3019,11 @@ mod tests {
     fn string_is_a_constant() {
         assert_eq!(
             code(r#""a" + "b""#),
-            [Op::Str("a".into()), Op::Str("b".into()), Op::Binary(Add)]
+            [
+                Op::Str(Rc::new("a".into())),
+                Op::Str(Rc::new("b".into())),
+                Op::Binary(Add)
+            ]
         );
     }
 

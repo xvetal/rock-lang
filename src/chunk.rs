@@ -10,7 +10,7 @@ pub enum Op {
     Int(i64),
     Float(f64),
     Bool(bool),
-    Str(Rc<str>),
+    Str(Rc<String>),
     Char(char),
     Unit,
     Pop,
@@ -193,6 +193,12 @@ pub enum Op {
     // A key of a map that the path ends with is put in if it is missing,
     // while any other step needs its place to be there.
     SetPlace {
+        slot: usize,
+        path: Vec<Step>,
+    },
+    // Takes a string from the place, one to add and the indexes and keys, and
+    // puts both strings in the place as `SetPlace` does.
+    Append {
         slot: usize,
         path: Vec<Step>,
     },

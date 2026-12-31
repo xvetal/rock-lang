@@ -12,7 +12,7 @@ pub enum Value {
     // Never NaN or infinite, so that floats have an order.
     Float(f64),
     Bool(bool),
-    Str(Rc<str>),
+    Str(Rc<String>),
     Char(char),
     // `start..end`, or `start..=end` with `inclusive`.
     Range {
@@ -171,6 +171,10 @@ impl fmt::Display for Value {
 }
 
 impl Value {
+    pub fn str(text: impl Into<String>) -> Self {
+        Value::Str(Rc::new(text.into()))
+    }
+
     // The value as `{x:8.2}` in a string writes it.
     pub fn formatted(&self, format: Format) -> String {
         let text = match (self, format.decimals, format.base) {

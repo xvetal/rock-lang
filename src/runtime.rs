@@ -114,7 +114,14 @@ pub fn binary(op: &BinaryOp, l: Value, r: Value) -> Result<Value, RuntimeErrorKi
         BinaryOp::Gt => Ok(Value::Bool(order(&l, &r).is_gt())),
         BinaryOp::Ge => Ok(Value::Bool(order(&l, &r).is_ge())),
         _ => match (l, r) {
-            (Value::Str(l), Value::Str(r)) => Ok(Value::Str(format!("{l}{r}").into())),
+            // A string that nothing else holds grows without a copy.
+            (Value::Str(mut l), Value::Str(r)) => {
+                match Rc::get_mut(&mut l) {
+                    Some(l) => l.push_str(&r),
+                    None => l = Rc::new([l.as_str(), &r].concat()),
+                }
+                Ok(Value::Str(l))
+            }
             (l, r) => panic!("the checker lets no {op:?} take {l} and {r}"),
         },
     }
@@ -261,7 +268,7 @@ pub fn slice(
             if let Some(index) = inside {
                 return Err(RuntimeErrorKind::NotCharBoundary(index));
             }
-            Ok(Value::Str(s[range].into()))
+            Ok(Value::str(&s[range]))
         }
         Value::Array(items) => {
             let range = slice_range(start, end, items.len())?;

@@ -891,6 +891,8 @@ pub struct Resolved {
     // The indexes of a map by a key, as in `m[k]`, which lead to a place
     // by the key rather than by a position.
     pub keys: HashSet<Pos>,
+    // The `+=` that add to a string.
+    pub appends: HashSet<Pos>,
     // The `&` and the methods with `&self` that borrow a value that is not
     // in a variable, as in `&f()` and `f().get()`, which the borrow keeps
     // in a local without a name.
@@ -2527,6 +2529,7 @@ impl<'a> Checker<'a> {
         self.resolved.tries.extend(body.resolved.tries);
         self.resolved.slices.extend(body.resolved.slices);
         self.resolved.keys.extend(body.resolved.keys);
+        self.resolved.appends.extend(body.resolved.appends);
         (self.resolved.temporaries).extend(body.resolved.temporaries);
         self.resolved.ref_calls.extend(body.resolved.ref_calls);
         (self.resolved.ref_fields).extend(body.resolved.ref_fields);
@@ -3780,7 +3783,7 @@ impl<'a> Checker<'a> {
                 name,
                 deref,
                 path,
-                op: Some((op, _)),
+                op: Some(op),
                 value,
             } => {
                 let waiting = self.waiting(name);
@@ -3833,7 +3836,7 @@ impl<'a> Checker<'a> {
                 if let Some(bracket) = self.slice_in(path) {
                     self.error(CheckErrorKind::AssignToSlice, bracket);
                 }
-                if let Some((op, _)) = op {
+                if let Some(op) = op {
                     self.compound(op, ty, pos, value);
                 } else if let Some(found) = found {
                     self.expect(&ty, &found, value_pos(value));
@@ -4716,9 +4719,12 @@ impl<'a> Checker<'a> {
 
     // Unlike in `binary`, only the place decides whether the operands are
     // strings, so `x += "a"` with an int `x` blames the value.
-    fn compound(&mut self, op: &BinaryOp, ty: Type, pos: Pos, value: &Expr) {
+    fn compound(&mut self, (op, op_pos): &(BinaryOp, Pos), ty: Type, pos: Pos, value: &Expr) {
         let operand = match (op, ty) {
-            (BinaryOp::Add, Type::Str) => Type::Str,
+            (BinaryOp::Add, Type::Str) => {
+                self.resolved.appends.insert(*op_pos);
+                Type::Str
+            }
             (_, Type::Error) => Type::Error,
             (op, Type::Float) if !op.is_bitwise() => Type::Float,
             (_, ty) => {
