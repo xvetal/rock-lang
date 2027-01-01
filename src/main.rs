@@ -12,6 +12,7 @@ mod testing;
 mod value;
 mod vm;
 
+use std::collections::HashSet;
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
@@ -49,6 +50,11 @@ fn cli() -> ExitCode {
             ExitCode::SUCCESS
         }
         [_, cmd, path, args @ ..] if cmd == "run" => report(run_file(path, args)),
+        [_, cmd, path] if cmd == "check" && Path::new(path).is_dir() => match check(path) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::FAILURE,
+            Err(errors) => report(Err(errors)),
+        },
         [_, cmd, path] if cmd == "check" => {
             report(check_file(main_file(path), &prelude::env()).map(|_| Value::Unit))
         }
@@ -61,7 +67,7 @@ fn cli() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: rock [run <file> [<arg>...] | check <file> | test <file or folder> [<part of a name>]]"
+                "usage: rock [run <file> [<arg>...] | check <file or folder> | test <file or folder> [<part of a name>]]"
             );
             ExitCode::from(2)
         }
@@ -112,7 +118,7 @@ fn run_file(path: &str, args: &[String]) -> Result<Value, Errors> {
 fn test(path: &str, part: &str) -> Result<bool, Errors> {
     let (mut passed, mut failed, mut broken) = (0, 0, 0);
     if Path::new(path).is_dir() {
-        for file in testing::files(Path::new(path))? {
+        for file in modules::files(Path::new(path))? {
             let source = fs::read_to_string(Path::new(path).join(&file));
             // That a file cannot be read is an error below.
             if source.is_ok_and(|source| !testing::has_test(&source, part)) {
@@ -196,18 +202,91 @@ fn main_file(path: &str) -> Main<'_> {
     }
 }
 
-// The whole file is known, so top-level variables get their warnings too.
-fn check_file(main: Main, env: &Env) -> Result<(Program, Resolved, Files), Errors> {
+// Checks the files in a folder and tells whether none has errors.
+fn check(dir: &str) -> Result<bool, Errors> {
+    let (files, messages) = check_folder(dir)?;
+    if files == 0 {
+        println!("no files to check");
+        return Ok(true);
+    }
+    for (kind, message) in &messages {
+        eprintln!("{kind}: {message}");
+    }
+    let count = |n: usize, what: &str| match n {
+        1 => format!("1 {what}"),
+        n => format!("{n} {what}s"),
+    };
+    let errors = messages.iter().filter(|(kind, _)| *kind == ERROR).count();
+    println!(
+        "{} checked, {}, {}",
+        count(files, "file"),
+        count(errors, ERROR),
+        count(messages.len() - errors, WARNING)
+    );
+    Ok(errors == 0)
+}
+
+const ERROR: &str = "error";
+const WARNING: &str = "warning";
+
+// `ERROR` or `WARNING`, and the text.
+type Message = (&'static str, String);
+
+// The number of files in the folder and the errors and warnings in them.
+// Those of a module come up again with each file that uses it, but are here
+// once.
+fn check_folder(dir: &str) -> Result<(usize, Vec<Message>), String> {
+    let env = prelude::env();
+    let files = modules::files(Path::new(dir))?;
+    let mut messages = Vec::new();
+    let mut seen = HashSet::new();
+    for file in &files {
+        let file = file.to_string_lossy();
+        let main = Main {
+            dir,
+            file: &file,
+            shown: &file,
+        };
+        let (warnings, checked) = find_errors(main, &env);
+        let errors = checked.err().map_or(Vec::new(), |Errors(errors)| errors);
+        let warnings = warnings.into_iter().map(|message| (WARNING, message));
+        let errors = errors.into_iter().map(|message| (ERROR, message));
+        messages.extend(warnings.chain(errors).filter(|m| seen.insert(m.clone())));
+    }
+    Ok((files.len(), messages))
+}
+
+type Checked = Result<(Program, Resolved, Files), Errors>;
+
+fn check_file(main: Main, env: &Env) -> Checked {
+    let (warnings, checked) = find_errors(main, env);
+    for warning in warnings {
+        eprintln!("{WARNING}: {warning}");
+    }
+    checked
+}
+
+// The warnings of a file, and the program in it unless it has errors.
+fn find_errors(main: Main, env: &Env) -> (Vec<String>, Checked) {
     let path = Path::new(main.dir).join(main.file);
-    let source = fs::read_to_string(&path).map_err(|e| modules::cannot_read(&path, &e))?;
-    let earlier = Session::default();
-    let (program, Session { files, .. }, mut warnings) =
-        modules::load(main, source, env.next_id(), &earlier, modules::read)?;
+    let loaded = fs::read_to_string(&path)
+        .map_err(|e| Errors::from(modules::cannot_read(&path, &e)))
+        .and_then(|source| {
+            let earlier = Session::default();
+            let loaded = modules::load(main, source, env.next_id(), &earlier, modules::read);
+            loaded.map_err(Errors::from)
+        });
+    let (program, Session { files, .. }, mut warnings) = match loaded {
+        Ok(loaded) => loaded,
+        Err(errors) => return (Vec::new(), Err(errors)),
+    };
     let checked = checker::check(&program, env);
     warnings.extend(checked.warnings);
+    // The whole file is known, so top-level variables get their warnings too.
     warnings.extend(checker::finish(&checked.env));
-    diagnose(checked.errors, warnings, &files)?;
-    Ok((program, checked.resolved, files))
+    let result = no_errors(&checked.errors, &files);
+    let result = result.map(|()| (program, checked.resolved, files.clone()));
+    (located(warnings, &files), result)
 }
 
 struct Errors(Vec<String>);
@@ -233,28 +312,25 @@ fn report(result: Result<Value, Errors>) -> ExitCode {
         }
         Err(Errors(messages)) => {
             for message in messages {
-                eprintln!("error: {message}");
+                eprintln!("{ERROR}: {message}");
             }
             ExitCode::FAILURE
         }
     }
 }
 
-fn diagnose(errors: Vec<CheckError>, warnings: Vec<Warning>, files: &Files) -> Result<(), Errors> {
-    warn(warnings, files);
+fn no_errors(errors: &[CheckError], files: &Files) -> Result<(), Errors> {
     if errors.is_empty() {
-        Ok(())
-    } else {
-        let located = errors.iter().map(|e| files.located(e.pos, e));
-        Err(Errors(located.collect()))
+        return Ok(());
     }
+    let located = errors.iter().map(|e| files.located(e.pos, e));
+    Err(Errors(located.collect()))
 }
 
-fn warn(mut warnings: Vec<Warning>, files: &Files) {
+fn located(mut warnings: Vec<Warning>, files: &Files) -> Vec<String> {
     warnings.sort_by_key(|w| w.pos);
-    for warning in warnings {
-        eprintln!("warning: {}", files.located(warning.pos, warning));
-    }
+    let located = warnings.iter().map(|w| files.located(w.pos, w));
+    located.collect()
 }
 
 fn run(
@@ -276,11 +352,58 @@ fn run(
         return Err(format!("{pos}: tests can only be in a file").into());
     }
     let checked = checker::check(&program, env);
-    diagnose(checked.errors, checked.warnings, &next.files)?;
+    for warning in located(checked.warnings, &next.files) {
+        eprintln!("{WARNING}: {warning}");
+    }
+    no_errors(&checked.errors, &next.files)?;
     let bytecode = compiler::compile(&program, &checked.resolved, scope);
     let value = (vm.run(&bytecode)).map_err(|e| next.files.located(e.pos, e))?;
     *env = checked.env;
     *scope = bytecode.scope;
     *session = next;
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn messages_of_a_folder() {
+        let dir = env::temp_dir().join(format!("rock-check-{}", std::process::id()));
+        fs::create_dir_all(dir.join("shapes")).unwrap();
+        for (file, source) in [
+            ("a.rk", "use shapes::circle;\nlet q = circle::area(1);"),
+            ("b.rk", "use shapes::circle;\nprint(circle::area(1));"),
+            (
+                "shapes/circle.rk",
+                "pub fn area(r: int) -> int { let x = 1; r + true }",
+            ),
+            ("shapes/alone.rk", "use shapes::nope;"),
+            ("z.rk", "print(1);"),
+        ] {
+            fs::write(dir.join(file), source).unwrap();
+        }
+        let found = check_folder(dir.to_str().unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+        let (files, messages) = found.unwrap();
+        let messages: Vec<String> = (messages.iter())
+            .map(|(kind, message)| format!("{kind}: {message}"))
+            .collect();
+        assert_eq!(files, 5);
+        let missing = dir.join("shapes/nope.rk");
+        assert_eq!(
+            messages,
+            [
+                "warning: a.rk:2:5: unused variable: q".to_string(),
+                "warning: shapes/circle.rk:1:34: unused variable: x".to_string(),
+                "error: shapes/circle.rk:1:45: expected int, found bool".to_string(),
+                format!(
+                    "error: shapes/alone.rk:1:5: cannot find '{}' or '{}'",
+                    missing.display(),
+                    dir.join("shapes.rk").display()
+                ),
+            ]
+        );
+    }
 }

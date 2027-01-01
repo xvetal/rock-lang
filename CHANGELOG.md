@@ -6,6 +6,7 @@
 - Tests, as in `test "adds" { assert(add(1, 2) == 3); }` at the top level of a file, and `rock test math.rk`, which runs those of a file and shows which fail and why; `test` is still a name anywhere else
 - Tests that have to stop with an error, as in `test "divides" fails "division by zero" { half(1, 0); }`
 - `rock test math.rk negative`, which runs only the tests with that text in the name, and `rock test .`, which runs those of all files in a folder and the folders inside it
+- `rock check .`, which checks all files in a folder and the folders inside it, and shows each error once and how many there are
 - The built-in function `assert`, which stops the program if its condition is false and shows both sides of a comparison, as in `assertion failed: 5 == 6`
 
 ### Changed

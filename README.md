@@ -179,6 +179,12 @@ Check a program for errors without running it:
 rock check examples/print.rk
 ```
 
+or all files in a folder and the folders inside it, where `use` starts from the folder that is named, and an error in a module is shown once, however many files use it:
+
+```sh
+rock check examples
+```
+
 Write tests next to the functions they are for:
 
 ```rock
