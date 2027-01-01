@@ -1,0 +1,374 @@
+// Checks JSON and prints it, or a part of it, with indents, as in
+// `rock run examples/json.rk a.json users 0 name`. Without a file it shows an
+// example. Run the tests at the end with `rock test examples/json.rk`.
+use std::text;
+
+enum Json {
+    Null,
+    Bool(bool),
+    Int(int),
+    Float(float),
+    Str(str),
+    Array([Json]),
+    Object(Map<str, Json>),
+}
+
+// A call for each level would end in a stack overflow in deep input.
+const MAX_DEPTH: int = 200;
+
+struct Parser { chars: [char], at: int, depth: int }
+
+impl Parser {
+    fn peek(&self) -> Option<char> {
+        if self.at < self.chars.len() { Some(self.chars[self.at]) } else { None }
+    }
+
+    // Takes `c` if it comes next.
+    fn eat(&mut self, c: char) -> bool {
+        let found = self.peek() == Some(c);
+        if found { self.at += 1; }
+        found
+    }
+
+    fn skip_space(&mut self) {
+        while let Some(c) = self.peek() && (c == ' ' || c == '\n' || c == '\t' || c.to_int() == 13) {
+            self.at += 1;
+        }
+    }
+
+    // The line and the column of the next character.
+    fn place(&self) -> str {
+        let (mut line, mut col) = (1, 1);
+        for c in self.chars[..self.at] {
+            if c == '\n' {
+                line += 1;
+                col = 1;
+            } else {
+                col += 1;
+            }
+        }
+        "{line}:{col}"
+    }
+
+    fn error<T>(&self, message: str) -> Result<T, str> {
+        Err("{self.place()}: {message}")
+    }
+
+    fn expected<T>(&self, what: str) -> Result<T, str> {
+        match self.peek() {
+            Some(c) => self.error("expected {what}, found '{c}'"),
+            None => self.error("expected {what}, found the end"),
+        }
+    }
+
+    fn value(&mut self) -> Result<Json, str> {
+        self.skip_space();
+        match self.peek() {
+            Some('{') => self.nested(true),
+            Some('[') => self.nested(false),
+            Some('"') => Ok(Json::Str(self.string()?)),
+            Some(c) if c == '-' || c.is_digit() => self.number(),
+            Some('t') => self.word("true", Json::Bool(true)),
+            Some('f') => self.word("false", Json::Bool(false)),
+            Some('n') => self.word("null", Json::Null),
+            _ => self.expected("a value"),
+        }
+    }
+
+    fn nested(&mut self, object: bool) -> Result<Json, str> {
+        if self.depth == MAX_DEPTH { return self.error("nested too deep"); }
+        self.depth += 1;
+        self.at += 1;
+        let value = if object { self.object()? } else { self.array()? };
+        self.depth -= 1;
+        Ok(value)
+    }
+
+    fn array(&mut self) -> Result<Json, str> {
+        let mut items = [];
+        self.skip_space();
+        if self.eat(']') { return Ok(Json::Array(items)); }
+        loop {
+            items.push(self.value()?);
+            self.skip_space();
+            if self.eat(']') { return Ok(Json::Array(items)); }
+            if !self.eat(',') { return self.expected("',' or ']'"); }
+        }
+    }
+
+    // The last of the values with the same key stays.
+    fn object(&mut self) -> Result<Json, str> {
+        let mut fields = [:];
+        self.skip_space();
+        if self.eat('}') { return Ok(Json::Object(fields)); }
+        loop {
+            self.skip_space();
+            if self.peek() != Some('"') { return self.expected("a key in quotes"); }
+            let key = self.string()?;
+            self.skip_space();
+            if !self.eat(':') { return self.expected("':'"); }
+            fields[key] = self.value()?;
+            self.skip_space();
+            if self.eat('}') { return Ok(Json::Object(fields)); }
+            if !self.eat(',') { return self.expected("',' or '}'"); }
+        }
+    }
+
+    fn word(&mut self, word: str, value: Json) -> Result<Json, str> {
+        for c in word {
+            if !self.eat(c) { return self.expected("'{word}'"); }
+        }
+        Ok(value)
+    }
+
+    fn digits(&mut self) -> Result<str, str> {
+        let mut digits = "";
+        while let Some(c) = self.peek() && c.is_digit() {
+            digits.push(c);
+            self.at += 1;
+        }
+        if digits == "" { self.expected("a digit") } else { Ok(digits) }
+    }
+
+    fn number(&mut self) -> Result<Json, str> {
+        let start = *self;
+        let mut text = if self.eat('-') { "-" } else { "" };
+        text += if self.eat('0') { "0" } else { self.digits()? };
+        let mut whole = true;
+        if self.eat('.') {
+            text += "." + self.digits()?;
+            whole = false;
+        }
+        if self.eat('e') || self.eat('E') {
+            text += if self.eat('-') { "e-" } else { self.eat('+'); "e" };
+            text += self.digits()?;
+            whole = false;
+        }
+        if whole && let Some(n) = text.to_int() { return Ok(Json::Int(n)); }
+        match text.to_float() {
+            Some(x) => Ok(Json::Float(x)),
+            None => start.error("number is too large"),
+        }
+    }
+
+    fn string(&mut self) -> Result<str, str> {
+        self.at += 1;
+        let mut text = "";
+        loop {
+            let Some(c) = self.peek() else { return self.expected("'\"'"); };
+            if c < ' ' { return self.error("a control character in a string"); }
+            self.at += 1;
+            match c {
+                '"' => return Ok(text),
+                '\\' => text.push(self.escape()?),
+                _ => text.push(c),
+            }
+        }
+    }
+
+    fn escape(&mut self) -> Result<char, str> {
+        let c = match self.peek() {
+            Some(c @ ('"' | '\\' | '/')) => c,
+            Some('n') => '\n',
+            Some('t') => '\t',
+            Some('r') => code(13),
+            Some('b') => code(8),
+            Some('f') => code(12),
+            Some('u') => {
+                self.at += 1;
+                return self.unicode();
+            }
+            _ => return self.expected("an escape such as '\\n'"),
+        };
+        self.at += 1;
+        Ok(c)
+    }
+
+    // A character after `\u`. One with a code above 0xffff takes two escapes.
+    fn unicode(&mut self) -> Result<char, str> {
+        let mut code = self.hex()?;
+        if 0xd800 <= code && code < 0xdc00 && self.eat('\\') && self.eat('u') {
+            let low = self.hex()?;
+            if 0xdc00 <= low && low < 0xe000 {
+                code = 0x10000 + (code - 0xd800 << 10) + low - 0xdc00;
+            }
+        }
+        match code.to_char() {
+            Some(c) => Ok(c),
+            None => self.error("half of a character"),
+        }
+    }
+
+    fn hex(&mut self) -> Result<int, str> {
+        let mut code = 0;
+        for _ in 0..4 {
+            let digit = match self.peek() {
+                Some(c) => c.to_str().to_int(16),
+                None => None,
+            };
+            let Some(digit) = digit else { return self.expected("a hex digit"); };
+            code = code * 16 + digit;
+            self.at += 1;
+        }
+        Ok(code)
+    }
+}
+
+// A character that has no escape in Rock.
+fn code(n: int) -> char { n.to_char().unwrap() }
+
+fn parse(text: str) -> Result<Json, str> {
+    let mut parser = Parser { chars: text.chars(), at: 0, depth: 0 };
+    let value = parser.value()?;
+    parser.skip_space();
+    if parser.peek() == None { Ok(value) } else { parser.expected("the end") }
+}
+
+fn quote(s: str) -> str {
+    let mut out = "\"";
+    for c in s {
+        match c {
+            '"' => out += "\\\"",
+            '\\' => out += "\\\\",
+            '\n' => out += "\\n",
+            '\t' => out += "\\t",
+            _ if c < ' ' => out += "\\u{c.to_int():04x}",
+            _ => out.push(c),
+        }
+    }
+    out + "\""
+}
+
+impl Json {
+    // On one line.
+    fn compact(&self) -> str {
+        match self {
+            Json::Null => "null",
+            Json::Bool(b) => b.to_str(),
+            Json::Int(n) => n.to_str(),
+            Json::Float(x) => x.to_str(),
+            Json::Str(s) => quote(s),
+            Json::Array(items) => "[" + map(items, |v| v.compact()).join(",") + "]",
+            Json::Object(fields) => {
+                let mut parts = [];
+                for (k, v) in fields { parts.push(quote(k) + ":" + v.compact()); }
+                "\{" + parts.join(",") + "}"
+            }
+        }
+    }
+
+    // With each item on a line of its own.
+    fn pretty(&self, indent: int) -> str {
+        let (open, lines, close) = match self {
+            Json::Array(items) => ("[", map(items, |v| v.pretty(indent + 1)), "]"),
+            Json::Object(fields) => {
+                let mut lines = [];
+                for (k, v) in fields { lines.push("{quote(k)}: {v.pretty(indent + 1)}"); }
+                ("\{", lines, "}")
+            }
+            _ => return self.compact(),
+        };
+        if lines.len() == 0 { return open + close; }
+        let end = "\n" + text::repeat("  ", indent);
+        open + end + "  " + lines.join("," + end + "  ") + end + close
+    }
+
+    // What `path` leads to, as in `["users", "0", "name"]`.
+    fn get(&self, path: [str]) -> Option<Json> {
+        let mut value = *self;
+        for step in path {
+            value = match value {
+                Json::Object(fields) => fields.get(step)?,
+                Json::Array(items) => {
+                    let i = step.to_int()?;
+                    if i < 0 || i >= items.len() { return None; }
+                    items[i]
+                }
+                _ => return None,
+            };
+        }
+        Some(value)
+    }
+}
+
+let example = "\{\"name\": \"Rock\", \"tags\": [\"toy\", \"typed\"], \"size\": \{\"files\": 14, \"mb\": 1.5}}";
+let words = args();
+let (source, path) = if words.len() == 0 {
+    (example, [])
+} else {
+    match read_file(words[0]) {
+        Ok(source) => (source, words[1..]),
+        Err(e) => { eprint(e); exit(1) }
+    }
+};
+match parse(source) {
+    Ok(value) => match value.get(path) {
+        Some(part) => print(part.pretty(0)),
+        None => { eprint("nothing at {path.join(" ")}"); exit(1); }
+    },
+    Err(e) => { eprint(e); exit(1); }
+}
+
+// What `text` is on one line, or the error in it.
+fn shown(text: str) -> str {
+    match parse(text) { Ok(value) => value.compact(), Err(e) => e }
+}
+
+test "values" {
+    for text in [
+        "null", "true", "false", "0", "-12", "1.5", "\"\"", "[]", "\{}",
+        "[1,[2,\"a\"]]", "\{\"a\":\{\"b\":[]}}",
+    ] {
+        assert(shown(text) == text);
+    }
+    assert(shown(" [ 1 ,\n\t2 ] ") == "[1,2]");
+    assert(shown("\{\"b\": 1, \"a\": 2, \"b\": 3}") == "\{\"a\":2,\"b\":3}");
+}
+
+test "numbers" {
+    assert(parse("15e2") == Ok(Json::Float(1500.0)));
+    assert(parse("-1.5E-1") == Ok(Json::Float(-0.15)));
+    assert(parse("9223372036854775807") == Ok(Json::Int(9223372036854775807)));
+    assert(parse("9223372036854775808") == Ok(Json::Float(9223372036854775808.0)));
+    assert(shown("01") == "1:2: expected the end, found '1'");
+    assert(shown("-") == "1:2: expected a digit, found the end");
+    assert(shown("1.") == "1:3: expected a digit, found the end");
+    assert(parse("2e+3") == Ok(Json::Float(2000.0)));
+    assert(shown("1e-+3") == "1:4: expected a digit, found '+'");
+    assert(shown("[1e999]") == "1:2: number is too large");
+}
+
+test "strings" {
+    assert(parse("\"a\\n\\u0041\\/\"") == Ok(Json::Str("a\nA/")));
+    assert(parse("\"\\ud83d\\ude00\"") == Ok(Json::Str(0x1f600.to_char().unwrap().to_str())));
+    assert(shown("\"\\u0001\\\"\\\\\"") == "\"\\u0001\\\"\\\\\"");
+    assert(shown("\"\\ud83d\"") == "1:8: half of a character");
+    assert(shown("\"\\u00g0\"") == "1:6: expected a hex digit, found 'g'");
+    assert(shown("\"a") == "1:3: expected '\"', found the end");
+    assert(shown("\"a\nb\"") == "1:3: a control character in a string");
+}
+
+test "errors" {
+    assert(shown("") == "1:1: expected a value, found the end");
+    assert(shown("[1,\n2,]") == "2:3: expected a value, found ']'");
+    assert(shown("[1 2]") == "1:4: expected ',' or ']', found '2'");
+    assert(shown("\{1: 2}") == "1:2: expected a key in quotes, found '1'");
+    assert(shown("\{\"a\" 1}") == "1:6: expected ':', found '1'");
+    assert(shown("nul") == "1:4: expected 'null', found the end");
+    assert(parse(text::repeat("[", MAX_DEPTH) + text::repeat("]", MAX_DEPTH)).is_ok());
+    assert(shown(text::repeat("[", 100000)) == "1:201: nested too deep");
+}
+
+test "get" {
+    let value = parse("\{\"users\": [\{\"name\": \"Ann\"}]}").unwrap();
+    assert(value.get(["users", "0", "name"]) == Some(Json::Str("Ann")));
+    assert(value.get([]) == Some(value));
+    for path in [["nope"], ["users", "1"], ["users", "x"], ["users", "0", "name", "y"]] {
+        assert(value.get(path) == None);
+    }
+}
+
+test "pretty" {
+    let text = "\{\n  \"a\": [\n    1,\n    []\n  ]\n}";
+    assert(parse(text).unwrap().pretty(0) == text);
+}

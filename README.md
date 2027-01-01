@@ -172,6 +172,13 @@ A program tells what went wrong with `eprint`, which keeps it out of the output,
 rock run examples/count.rk a.txt b.txt > sizes.txt
 ```
 
+A longer program reads JSON, prints it with indents and has tests:
+
+```sh
+rock run examples/json.rk a.json users 0 name
+rock test examples/json.rk
+```
+
 A program makes and removes folders with `make_dir` and `remove_dir`, and removes files with `remove_file`:
 
 ```rock
