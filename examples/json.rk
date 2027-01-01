@@ -31,7 +31,7 @@ impl Parser {
     }
 
     fn skip_space(&mut self) {
-        while let Some(c) = self.peek() && (c == ' ' || c == '\n' || c == '\t' || c.to_int() == 13) {
+        while let Some(c) = self.peek() && (c == ' ' || c == '\n' || c == '\t' || c == '\r') {
             self.at += 1;
         }
     }
@@ -171,9 +171,9 @@ impl Parser {
             Some(c @ ('"' | '\\' | '/')) => c,
             Some('n') => '\n',
             Some('t') => '\t',
-            Some('r') => code(13),
-            Some('b') => code(8),
-            Some('f') => code(12),
+            Some('r') => '\r',
+            Some('b') => '\u{8}',
+            Some('f') => '\u{c}',
             Some('u') => {
                 self.at += 1;
                 return self.unicode();
@@ -214,9 +214,6 @@ impl Parser {
     }
 }
 
-// A character that has no escape in Rock.
-fn code(n: int) -> char { n.to_char().unwrap() }
-
 fn parse(text: str) -> Result<Json, str> {
     let mut parser = Parser { chars: text.chars(), at: 0, depth: 0 };
     let value = parser.value()?;
@@ -232,6 +229,7 @@ fn quote(s: str) -> str {
             '\\' => out += "\\\\",
             '\n' => out += "\\n",
             '\t' => out += "\\t",
+            '\r' => out += "\\r",
             _ if c < ' ' => out += "\\u{c.to_int():04x}",
             _ => out.push(c),
         }
@@ -340,8 +338,9 @@ test "numbers" {
 
 test "strings" {
     assert(parse("\"a\\n\\u0041\\/\"") == Ok(Json::Str("a\nA/")));
-    assert(parse("\"\\ud83d\\ude00\"") == Ok(Json::Str(0x1f600.to_char().unwrap().to_str())));
+    assert(parse("\"\\ud83d\\ude00\"") == Ok(Json::Str("\u{1f600}")));
     assert(shown("\"\\u0001\\\"\\\\\"") == "\"\\u0001\\\"\\\\\"");
+    assert(shown("\"\\r\\b\"") == "\"\\r\\u0008\"");
     assert(shown("\"\\ud83d\"") == "1:8: half of a character");
     assert(shown("\"\\u00g0\"") == "1:6: expected a hex digit, found 'g'");
     assert(shown("\"a") == "1:3: expected '\"', found the end");

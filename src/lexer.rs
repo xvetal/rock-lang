@@ -794,12 +794,35 @@ fn quoted(
     Ok(Some(match escaped {
         'n' => '\n',
         't' => '\t',
+        'r' => '\r',
+        '0' => '\0',
+        'u' => unicode(chars, pos, at)?,
         '\\' => '\\',
         '"' => '"',
         '\'' => '\'',
         '{' if close == '"' => '{',
         _ => return Err(format!("{at}: unknown escape: \\{escaped}")),
     }))
+}
+
+// The character of an escape such as `\u{1f600}`, which starts at `at`, after
+// its `\u`.
+fn unicode(chars: &mut Peekable<Chars>, pos: &mut Pos, at: Pos) -> Result<char, String> {
+    if !eat(chars, pos, '{') {
+        return Err(format!("{at}: expected '{{' after '\\u'"));
+    }
+    let mut digits = String::new();
+    while let Some(d) = chars.next_if(|c| c.is_ascii_hexdigit()) {
+        pos.advance(d);
+        digits.push(d);
+    }
+    if !(1..=6).contains(&digits.len()) || !eat(chars, pos, '}') {
+        return Err(format!(
+            "{at}: expected 1 to 6 hex digits and '}}' after '\\u{{'"
+        ));
+    }
+    let code = u32::from_str_radix(&digits, 16).unwrap();
+    char::from_u32(code).ok_or_else(|| format!("{at}: no character has the code 0x{code:x}"))
 }
 
 fn eat(chars: &mut Peekable<Chars>, pos: &mut Pos, expected: char) -> bool {
@@ -1761,6 +1784,48 @@ mod tests {
             Err("1:3: unterminated comment".to_string())
         );
         assert_eq!(tokens("/*/"), Err("1:1: unterminated comment".to_string()));
+    }
+
+    #[test]
+    fn escapes_by_code() {
+        assert_eq!(
+            tokens(r#""\r\0\u{41}\u{1F600}\u{00001b}\012""#),
+            Ok(vec![
+                Token::Str("\r\0A\u{1f600}\u{1b}\u{0}12".to_string()),
+                Token::Eof
+            ])
+        );
+        assert_eq!(
+            tokens(r"'\r' '\0' '\u{10ffff}'"),
+            Ok(vec![
+                Token::Char('\r'),
+                Token::Char('\0'),
+                Token::Char('\u{10ffff}'),
+                Token::Eof
+            ])
+        );
+    }
+
+    #[test]
+    fn wrong_escapes_by_code() {
+        for text in [r#""a\u0041""#, r#""a\u""#, r#""a\u"#] {
+            assert_eq!(
+                tokens(text),
+                Err(r"1:3: expected '{' after '\u'".to_string())
+            );
+        }
+        for code in ["{}", "{12x}", "{1234567}", "{41", "{ 41}", "{+41}", "{4_1}"] {
+            assert_eq!(
+                tokens(&format!(r#""a\u{code}""#)),
+                Err(r"1:3: expected 1 to 6 hex digits and '}' after '\u{'".to_string())
+            );
+        }
+        for code in ["d800", "dfff", "110000", "ffffff"] {
+            assert_eq!(
+                tokens(&format!(r"'\u{{{code}}}'")),
+                Err(format!("1:2: no character has the code 0x{code}"))
+            );
+        }
     }
 
     #[test]

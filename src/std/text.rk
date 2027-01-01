@@ -140,7 +140,7 @@ test "trim_start and trim_end" {
     assert(trim_start("") == "");
     assert(trim_end("") == "");
     // White space that takes more than one byte.
-    let space = 0xa0.to_char().unwrap();
+    let space = '\u{a0}';
     assert(trim_start("{space}a") == "a");
     assert(trim_end("a{space}") == "a");
 }

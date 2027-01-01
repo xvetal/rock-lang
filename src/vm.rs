@@ -3356,6 +3356,17 @@ true
     }
 
     #[test]
+    fn printed_escapes_are_literals() {
+        for array in [
+            r"['\r', '\0', '\u{1b}', '\u{200b}']",
+            r#"["a\r\n\0\u{7f}", "\\u"]"#,
+        ] {
+            assert_eq!(output(&format!("print({array});")), format!("{array}\n"));
+        }
+        assert_eq!(output(r#"let x = 65; print("\\u{x}\u{41}");"#), "\\u65A\n");
+    }
+
+    #[test]
     fn chars() {
         assert_eq!(
             output(
