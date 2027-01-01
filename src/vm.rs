@@ -25,6 +25,7 @@ const BALANCED: &str = "the compiler keeps the stack balanced";
 
 pub struct Vm<W: Write> {
     out: W,
+    errors: Box<dyn Write>,
     input: ReadLine,
     args: Rc<Vec<Value>>,
     start: Instant,
@@ -52,6 +53,7 @@ impl<W: Write> Vm<W> {
     pub fn new(out: W) -> Self {
         Self {
             out,
+            errors: Box::new(io::stderr()),
             input: Box::new(|_| Ok(0)),
             args: Rc::new(Vec::new()),
             start: Instant::now(),
@@ -328,6 +330,13 @@ impl<W: Write> Vm<W> {
                         .map_err(|e| at(RuntimeErrorKind::Output(e.kind())))?;
                     self.stack.push(Value::Unit);
                 }
+                Op::Eprint => {
+                    // In one write, as nothing buffers this stream.
+                    let line = format!("{}\n", self.pop());
+                    (self.errors.write_all(line.as_bytes()))
+                        .map_err(|e| at(RuntimeErrorKind::Output(e.kind())))?;
+                    self.stack.push(Value::Unit);
+                }
                 Op::ReadLine(option) => {
                     let mut line = String::new();
                     let read = (self.input)(&mut line);
@@ -342,6 +351,13 @@ impl<W: Write> Vm<W> {
                 Op::Panic => {
                     let message = self.pop().to_string();
                     return Err(at(RuntimeErrorKind::Panic(message)));
+                }
+                Op::Exit => {
+                    let code = self.pop().as_int();
+                    return Err(at(match u8::try_from(code) {
+                        Ok(code) => RuntimeErrorKind::Exit(code),
+                        Err(_) => RuntimeErrorKind::BadExitCode(code),
+                    }));
                 }
                 Op::Assert(None) => {
                     if !self.pop().as_bool() {
@@ -3694,6 +3710,54 @@ true
         }
         let hidden = "fn panic(n: int) -> int { n } print(panic(3));";
         assert_eq!(output(hidden), "3\n");
+    }
+
+    #[test]
+    fn exit_stops_the_program() {
+        for (input, kind) in [
+            ("exit(0); print(1);", RuntimeErrorKind::Exit(0)),
+            (
+                "fn f() -> int { loop { exit(255); } } print(1 + f());",
+                RuntimeErrorKind::Exit(255),
+            ),
+            ("exit(256);", RuntimeErrorKind::BadExitCode(256)),
+            ("exit(-1);", RuntimeErrorKind::BadExitCode(-1)),
+        ] {
+            let (result, out) = run(input);
+            assert_eq!(result.unwrap_err().kind, kind, "{input}");
+            assert_eq!(out, "", "{input}");
+        }
+        let hidden = "fn exit(n: int) -> int { n } print(exit(3));";
+        assert_eq!(output(hidden), "3\n");
+    }
+
+    #[derive(Clone, Default)]
+    struct Shared(Rc<std::cell::RefCell<Vec<u8>>>);
+
+    impl Write for Shared {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.borrow_mut().write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn eprint_writes_to_the_error_stream() {
+        let source = r#"print(1); eprint([1, 2]); eprint("a"); print(2);"#;
+        let program = Parser::new(tokenize(source).unwrap()).parse().unwrap();
+        let mut out = Vec::new();
+        let errors = Shared::default();
+        let mut vm = Vm::new(&mut out);
+        vm.errors = Box::new(errors.clone());
+        let (env, scope) = prelude::load(&mut vm);
+        let checked = check(&program, &env);
+        vm.run(&compile(&program, &checked.resolved, &scope))
+            .unwrap();
+        assert_eq!(out, b"1\n2\n");
+        assert_eq!(*errors.0.borrow(), b"[1, 2]\na\n");
     }
 
     #[test]

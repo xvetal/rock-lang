@@ -77,6 +77,8 @@ pub enum Op {
     Call(usize),
     Return,
     Print,
+    // Like `Print`, but to the error stream.
+    Eprint,
     // Gives `Some` of the next line of the input without its line break,
     // or `None` at the end of the input.
     ReadLine(Rc<EnumDef>),
@@ -115,6 +117,8 @@ pub enum Op {
     Exists,
     // Stops the program with the string on the stack as the error.
     Panic,
+    // Stops the program with the int on the stack as its exit code.
+    Exit,
     // Replaces a bool, or the two sides of a comparison, with `()`, or stops
     // the program if it does not hold.
     Assert(Option<BinaryOp>),

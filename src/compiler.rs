@@ -10,9 +10,9 @@ use crate::checker::{Iteration, Method, Resolved};
 use crate::chunk::{Bytecode, Chunk, Function, Op, Step, indexes};
 use crate::lexer::Pos;
 use crate::prelude::{
-    APPEND_FILE, ARGS, ASSERT, CLOCK, EXISTS, IS_DIR, LIST_DIR, MAKE_DIR, NOW, OPTION, PANIC,
-    PRINT, RANDOM_SEED, READ_FILE, READ_LINE, REMOVE_DIR, REMOVE_FILE, RENAME, RESULT, SLEEP,
-    WRITE_FILE,
+    APPEND_FILE, ARGS, ASSERT, CLOCK, EPRINT, EXISTS, EXIT, IS_DIR, LIST_DIR, MAKE_DIR, NOW,
+    OPTION, PANIC, PRINT, RANDOM_SEED, READ_FILE, READ_LINE, REMOVE_DIR, REMOVE_FILE, RENAME,
+    RESULT, SLEEP, WRITE_FILE,
 };
 use crate::testing::Test;
 use crate::value::{EnumDef, StructDef};
@@ -1209,6 +1209,10 @@ impl<'a> Compiler<'a> {
                 self.expr(value);
                 self.chunk.emit(Op::Print, pos);
             }
+            (EPRINT, [value]) => {
+                self.expr(value);
+                self.chunk.emit(Op::Eprint, pos);
+            }
             (READ_LINE, []) => {
                 self.chunk.emit(Op::ReadLine(self.option()), pos);
             }
@@ -1231,6 +1235,10 @@ impl<'a> Compiler<'a> {
             (PANIC, [message]) => {
                 self.expr(message);
                 self.chunk.emit(Op::Panic, pos);
+            }
+            (EXIT, [code]) => {
+                self.expr(code);
+                self.chunk.emit(Op::Exit, pos);
             }
             (ASSERT, [condition]) => {
                 let op = self.assertion(condition);

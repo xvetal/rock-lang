@@ -1,0 +1,20 @@
+// Prints the length of files in bytes, as in
+// `rock run examples/count.rk a.txt b.txt`.
+let paths = args();
+if paths.len() == 0 {
+    eprint("usage: count.rk <file>...");
+    exit(2);
+}
+let mut failed = false;
+for path in paths {
+    match read_file(path) {
+        Ok(text) => print("{path}: {text.len()}"),
+        Err(e) => {
+            eprint(e);
+            failed = true;
+        }
+    }
+}
+if failed {
+    exit(1);
+}

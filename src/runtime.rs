@@ -47,6 +47,10 @@ pub enum RuntimeErrorKind {
     Input(io::ErrorKind),
     // The message that the program gives to `panic`.
     Panic(String),
+    // Not an error outside a test: the program ends with this code.
+    Exit(u8),
+    // For `exit`.
+    BadExitCode(i64),
     // The comparison that does not hold, or none for another condition.
     Assertion(Option<String>),
 }
@@ -98,6 +102,10 @@ impl fmt::Display for RuntimeErrorKind {
             RuntimeErrorKind::Output(kind) => write!(f, "cannot write output: {kind}"),
             RuntimeErrorKind::Input(kind) => write!(f, "cannot read input: {kind}"),
             RuntimeErrorKind::Panic(message) => write!(f, "{message}"),
+            RuntimeErrorKind::Exit(code) => write!(f, "exit with code {code}"),
+            RuntimeErrorKind::BadExitCode(code) => {
+                write!(f, "exit needs a code from 0 to 255, got {code}")
+            }
             RuntimeErrorKind::Assertion(None) => write!(f, "assertion failed"),
             RuntimeErrorKind::Assertion(Some(sides)) => write!(f, "assertion failed: {sides}"),
         }
@@ -396,6 +404,11 @@ mod tests {
             (
                 RuntimeErrorKind::FractionalPower,
                 "fractional power of a negative number",
+            ),
+            (RuntimeErrorKind::Exit(3), "exit with code 3"),
+            (
+                RuntimeErrorKind::BadExitCode(256),
+                "exit needs a code from 0 to 255, got 256",
             ),
             (
                 RuntimeErrorKind::StackOverflow,

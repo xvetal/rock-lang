@@ -9,9 +9,9 @@ use crate::ast::{
 use crate::coverage::{Case, Cases, Pat, Search, Witness};
 use crate::lexer::{Base, Fill, Pos};
 use crate::prelude::{
-    APPEND_FILE, ARGS, ASSERT, CLOCK, EXISTS, IS_DIR, LIST_DIR, MAKE_DIR, NOW, OPTION, PANIC,
-    PRINT, RANDOM_SEED, READ_FILE, READ_LINE, REMOVE_DIR, REMOVE_FILE, RENAME, RESULT, SLEEP,
-    WRITE_FILE, short_name,
+    APPEND_FILE, ARGS, ASSERT, CLOCK, EPRINT, EXISTS, EXIT, IS_DIR, LIST_DIR, MAKE_DIR, NOW,
+    OPTION, PANIC, PRINT, RANDOM_SEED, READ_FILE, READ_LINE, REMOVE_DIR, REMOVE_FILE, RENAME,
+    RESULT, SLEEP, WRITE_FILE, short_name,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -467,7 +467,7 @@ impl fmt::Display for CheckErrorKind {
             }
             CheckErrorKind::ElseStays => write!(
                 f,
-                "'else' of 'let' must leave with 'return', 'break', 'continue' or 'panic'"
+                "'else' of 'let' must leave with 'return', 'break', 'continue', 'panic' or 'exit'"
             ),
             CheckErrorKind::Refutable(missing) => match missing.as_slice() {
                 [] => write!(f, "pattern does not match every value"),
@@ -3460,10 +3460,11 @@ impl<'a> Checker<'a> {
                         self.changing_call(callee, &ty, pos);
                         (ty, declared)
                     }
-                    None if name == PRINT => return self.print(args, pos),
+                    None if name == PRINT || name == EPRINT => return self.print(name, args, pos),
                     None if name == READ_LINE => return self.read_line(args, pos),
                     None if name == ARGS => return self.program_args(args, pos),
                     None if name == PANIC => return self.panic(args, pos),
+                    None if name == EXIT => return self.exit(args, pos),
                     None if name == ASSERT => return self.assert(args, pos),
                     None if name == READ_FILE => {
                         self.str_args(READ_FILE, 1, args, pos);
@@ -5937,11 +5938,11 @@ impl<'a> Checker<'a> {
         args.swap_remove(0)
     }
 
-    fn print(&mut self, args: &[Expr], pos: Pos) -> Type {
+    fn print(&mut self, name: &str, args: &[Expr], pos: Pos) -> Type {
         if let [arg] = args {
             self.value_behind(arg);
         } else {
-            self.builtin_args(PRINT, 1, args, pos);
+            self.builtin_args(name, 1, args, pos);
         }
         Type::Unit
     }
@@ -5973,6 +5974,18 @@ impl<'a> Checker<'a> {
     // Nothing runs after it, as after `return`, so it fits any type.
     fn panic(&mut self, args: &[Expr], pos: Pos) -> Type {
         self.str_args(PANIC, 1, args, pos);
+        self.diverges = true;
+        Type::Never
+    }
+
+    // Like `panic`, it fits any type.
+    fn exit(&mut self, args: &[Expr], pos: Pos) -> Type {
+        if let [code] = args {
+            let found = self.expr(code);
+            self.expect(&Type::Int, &found, value_pos(code));
+        } else {
+            self.builtin_args(EXIT, 1, args, pos);
+        }
         self.diverges = true;
         Type::Never
     }
@@ -6400,7 +6413,8 @@ fn g() -> Option<bool> {{ let x: str = \"1\".to_int()?; Option::None }}"
 
     #[test]
     fn else_of_let_has_to_leave() {
-        let stays = "'else' of 'let' must leave with 'return', 'break', 'continue' or 'panic'";
+        let stays =
+            "'else' of 'let' must leave with 'return', 'break', 'continue', 'panic' or 'exit'";
         for body in [
             "print(1);",
             "if c { return 1; }",
@@ -6465,7 +6479,7 @@ fn g() -> Option<bool> {{ let x: str = \"1\".to_int()?; Option::None }}"
             ),
             (
                 "let Some(_n) = Some(1) else { loop { break; } };",
-                "1:24: 'else' of 'let' must leave with 'return', 'break', 'continue' or 'panic'",
+                "1:24: 'else' of 'let' must leave with 'return', 'break', 'continue', 'panic' or 'exit'",
             ),
             (
                 "loop { let a = [1]; break &a; }",
@@ -7562,6 +7576,10 @@ impl S {{ fn m(&self) -> Result<int, str> {{ f() }} }}
             "fn f(x: int) -> int { 1 + if x > 0 { x } else { panic(\"b\") } }",
             "let _x: int = panic(\"a\");",
             "fn f(g: fn(int) -> int) -> int { g(1) } f(|x| panic(\"{x}\"));",
+            "fn f() -> str { exit(1) }",
+            "fn f() -> int { exit(1); }",
+            "let _n = match \"1\".to_int() { Some(n) => n, None => { eprint(\"a\"); exit(2) } };",
+            "let Some(n) = \"1\".to_int() else { exit(2); }; n",
         ] {
             assert_eq!(warnings(input), [""; 0], "{input}");
         }
@@ -7581,6 +7599,20 @@ impl S {{ fn m(&self) -> Result<int, str> {{ f() }} }}
                 "fn f(x: int) -> int { while x > 0 { panic(\"a\"); } }",
                 "1:23: expected int, found ()",
             ),
+        ] {
+            assert_eq!(errors(input), [error], "{input}");
+        }
+    }
+
+    #[test]
+    fn exit_and_eprint_errors() {
+        for (input, error) in [
+            ("exit();", "1:1: exit expects 1 argument, got 0"),
+            ("exit(1, 2);", "1:1: exit expects 1 argument, got 2"),
+            ("exit(\"a\");", "1:6: expected int, found str"),
+            ("let _f = exit;", "1:10: undefined variable: exit"),
+            ("eprint();", "1:1: eprint expects 1 argument, got 0"),
+            ("let _f = eprint;", "1:10: undefined variable: eprint"),
         ] {
             assert_eq!(errors(input), [error], "{input}");
         }

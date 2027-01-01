@@ -16,13 +16,15 @@ const SHORT: [(&str, &str); 4] = [
     ("Err", "Result::Err"),
 ];
 // The built-in functions, which a declaration of the same name hides.
-// `print` takes an argument of any type, which a function type cannot
-// express, so it is not a value and is checked on its own, as the others
-// are too.
+// `print` and `eprint` take an argument of any type, which a function type
+// cannot express, so they are not values and are checked on their own, as the
+// others are too.
 pub const PRINT: &str = "print";
+pub const EPRINT: &str = "eprint";
 pub const READ_LINE: &str = "read_line";
 pub const ARGS: &str = "args";
 pub const PANIC: &str = "panic";
+pub const EXIT: &str = "exit";
 pub const ASSERT: &str = "assert";
 pub const READ_FILE: &str = "read_file";
 pub const WRITE_FILE: &str = "write_file";

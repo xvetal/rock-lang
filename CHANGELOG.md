@@ -4,6 +4,8 @@
 
 ### Added
 - Methods of `float`: `sin`, `cos`, `tan`, `asin`, `acos`, `atan` and `atan2` in radians, as in `y.atan2(x)`, `exp`, `ln`, `log2`, `log10` and `pow`, as in `2.0.pow(0.5)`, which stop the program where there is no result, as in `0.0.ln()`; a trait with a method of such a name can no longer be implemented for `float`
+- `exit(code)`, which ends the program with an exit code from 0 to 255, closes the REPL, and in a test is an error such as `exit with code 3`
+- `eprint`, which prints to the error stream
 
 ### Changed
 - Reading an item of an array or a map in a variable, as in `a[i]`, `ps[i].x` and `ps[i].x += 1`, takes about 1.2 to 1.7 times fewer processor instructions

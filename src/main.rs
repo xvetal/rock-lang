@@ -26,6 +26,7 @@ use ast::Program;
 use checker::{CheckError, Env, Resolved, Warning};
 use compiler::Scope;
 use modules::{Files, Main, Session};
+use runtime::{RuntimeError, RuntimeErrorKind};
 use value::Value;
 use vm::Vm;
 
@@ -45,10 +46,7 @@ fn main() -> ExitCode {
 fn cli() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     match args.as_slice() {
-        [_] => {
-            repl();
-            ExitCode::SUCCESS
-        }
+        [_] => repl(),
         [_, cmd, path, args @ ..] if cmd == "run" => report(run_file(path, args)),
         [_, cmd, path] if cmd == "check" && Path::new(path).is_dir() => match check(path) {
             Ok(true) => ExitCode::SUCCESS,
@@ -56,7 +54,7 @@ fn cli() -> ExitCode {
             Err(errors) => report(Err(errors)),
         },
         [_, cmd, path] if cmd == "check" => {
-            report(check_file(main_file(path), &prelude::env()).map(|_| Value::Unit))
+            report(check_file(main_file(path), &prelude::env()).map(|_| End::Value(Value::Unit)))
         }
         [_, cmd, path, part @ ..] if cmd == "test" && part.len() < 2 => {
             match test(path, part.first().map_or("", String::as_str)) {
@@ -74,7 +72,7 @@ fn cli() -> ExitCode {
     }
 }
 
-fn repl() {
+fn repl() -> ExitCode {
     let stdin = io::stdin();
     let mut line = String::new();
     let mut vm = Vm::new(io::stdout()).input(|line| io::stdin().read_line(line));
@@ -91,26 +89,30 @@ fn repl() {
             .expect("stdin should be readable");
         if bytes == 0 {
             println!();
-            break;
+            return ExitCode::SUCCESS;
         }
 
         if line.trim().is_empty() {
             continue;
         }
 
-        let _ = report(run(&mut vm, &mut env, &mut scope, &mut session, &line));
+        let result = run(&mut vm, &mut env, &mut scope, &mut session, &line);
+        let exit = matches!(result, Ok(End::Exit(_)));
+        let code = report(result);
+        if exit {
+            return code;
+        }
     }
 }
 
-fn run_file(path: &str, args: &[String]) -> Result<Value, Errors> {
+fn run_file(path: &str, args: &[String]) -> Result<End, Errors> {
     let mut vm = Vm::new(io::stdout())
         .input(|line| io::stdin().read_line(line))
         .args(args);
     let (env, scope) = prelude::load(&mut vm);
     let (program, resolved, files) = check_file(main_file(path), &env)?;
     let bytecode = compiler::compile(&program, &resolved, &scope);
-    let value = (vm.run(&bytecode)).map_err(|e| files.located(e.pos, e))?;
-    Ok(value)
+    end(vm.run(&bytecode), &files)
 }
 
 // Runs the tests with `part` in their names of a file, or of all files in a
@@ -303,10 +305,29 @@ impl<E: ToString> From<Vec<E>> for Errors {
     }
 }
 
-fn report(result: Result<Value, Errors>) -> ExitCode {
+// How a program ends without an error.
+enum End {
+    Value(Value),
+    // By `exit`, with the code.
+    Exit(u8),
+}
+
+fn end(result: Result<Value, RuntimeError>, files: &Files) -> Result<End, Errors> {
     match result {
-        Ok(Value::Unit) => ExitCode::SUCCESS,
-        Ok(value) => {
+        Ok(value) => Ok(End::Value(value)),
+        Err(RuntimeError {
+            kind: RuntimeErrorKind::Exit(code),
+            ..
+        }) => Ok(End::Exit(code)),
+        Err(e) => Err(files.located(e.pos, e).into()),
+    }
+}
+
+fn report(result: Result<End, Errors>) -> ExitCode {
+    match result {
+        Ok(End::Exit(code)) => ExitCode::from(code),
+        Ok(End::Value(Value::Unit)) => ExitCode::SUCCESS,
+        Ok(End::Value(value)) => {
             println!("{value}");
             ExitCode::SUCCESS
         }
@@ -339,7 +360,7 @@ fn run(
     scope: &mut Scope,
     session: &mut Session,
     line: &str,
-) -> Result<Value, Errors> {
+) -> Result<End, Errors> {
     let (program, next, _) = modules::load(
         Main::default(),
         line.to_string(),
@@ -357,11 +378,11 @@ fn run(
     }
     no_errors(&checked.errors, &next.files)?;
     let bytecode = compiler::compile(&program, &checked.resolved, scope);
-    let value = (vm.run(&bytecode)).map_err(|e| next.files.located(e.pos, e))?;
+    let end = end(vm.run(&bytecode), &next.files)?;
     *env = checked.env;
     *scope = bytecode.scope;
     *session = next;
-    Ok(value)
+    Ok(end)
 }
 
 #[cfg(test)]
