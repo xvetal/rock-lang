@@ -153,3 +153,8 @@ test "each new generator has another seed" {
     assert(random_seed() != random_seed());
     assert(new() != new());
 }
+
+test "int of an empty range" fails "int needs a range that is not empty, got 5..5" {
+    let mut rng = seeded(1);
+    rng.int(5..5);
+}

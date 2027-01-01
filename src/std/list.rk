@@ -197,3 +197,7 @@ test "chunks" {
     let none: [int] = [];
     assert(chunks(none, 1) == []);
 }
+
+test "chunks of no items" fails "chunks needs a size of at least 1, got 0" {
+    chunks([1], 0);
+}

@@ -5,7 +5,7 @@ use std::{fmt, mem};
 use crate::ast::{
     Access, Arm, BUILTIN_TYPES, BinaryOp, Block, Bound, Condition, ConstDecl, EnumDecl, Expr,
     ExprKind, Field, FnDecl, ImplDecl, LogicalOp, MAP, PART, Param, Pattern, PatternKind, Program,
-    Signature, Stmt, StructDecl, Target, TraitDecl, Type, UnaryOp, Variant, has_method,
+    Signature, Stmt, StructDecl, Target, TestDecl, TraitDecl, Type, UnaryOp, Variant, has_method,
     is_builtin_trait, is_call, part_of, qualified_name, written,
 };
 use crate::lexer::{Located, NOT_A_FORMAT, Piece, Pos, Token};
@@ -1030,24 +1030,36 @@ impl Parser {
     fn test_decl(&mut self) -> Result<Stmt, ParseError> {
         self.advance();
         let pos = self.peek_pos();
-        let name = match self.peek() {
-            Token::Str(name) => name.clone(),
-            found => {
-                let what = "test name without '{}'";
-                let found = found.clone();
-                return Err(ParseErrorKind::Expected { what, found }.at(pos));
+        let name = self.plain_string("test name without '{}'")?;
+        // A word only here, as `test` is.
+        let fails = match self.peek() {
+            Token::Ident(word) if word == "fails" => {
+                self.advance();
+                Some(self.plain_string("error in quotes without '{}' after 'fails'")?)
             }
+            _ => None,
         };
-        self.advance();
         self.expect(Token::LBrace, "'{'")?;
         let body = self.fn_body(&[], false)?;
-        Ok(Stmt::Test(FnDecl {
+        let function = FnDecl {
             name,
             pos,
             params: Vec::new(),
             ret: Type::Unit,
             body,
-        }))
+        };
+        Ok(Stmt::Test(TestDecl { function, fails }))
+    }
+
+    fn plain_string(&mut self, what: &'static str) -> Result<String, ParseError> {
+        let pos = self.peek_pos();
+        match self.peek().clone() {
+            Token::Str(text) => {
+                self.advance();
+                Ok(text)
+            }
+            found => Err(ParseErrorKind::Expected { what, found }.at(pos)),
+        }
     }
 
     // `receiver` is the type of the `impl` block that declares the function.
@@ -3471,7 +3483,8 @@ mod tests {
                 decl.pos = NO_POS;
                 strip(&mut decl.value);
             }
-            Stmt::Fn(decl) | Stmt::Test(decl) => strip_fn(decl),
+            Stmt::Fn(decl) => strip_fn(decl),
+            Stmt::Test(decl) => strip_fn(&mut decl.function),
             Stmt::Impl(decl) => {
                 decl.pos = NO_POS;
                 decl.methods.iter_mut().for_each(strip_fn);
@@ -8152,9 +8165,11 @@ mod tests {
     #[test]
     fn test_declaration() {
         let program = parse_program("test \"a b\" { f(); } f(1)").unwrap();
-        let [Stmt::Test(decl)] = &program.stmts[..] else {
+        let [Stmt::Test(test)] = &program.stmts[..] else {
             panic!("expected a test");
         };
+        let decl = &test.function;
+        assert_eq!(test.fails, None);
         assert_eq!(decl.name, "a b");
         assert_eq!((decl.params.len(), &decl.ret), (0, &Type::Unit));
         assert_eq!(decl.body.stmts, [Stmt::Expr(call("f", vec![]))]);
@@ -8162,9 +8177,28 @@ mod tests {
     }
 
     #[test]
+    fn test_that_fails() {
+        let program = parse_program("test \"a\" fails \"b c\" {}").unwrap();
+        let [Stmt::Test(test)] = &program.stmts[..] else {
+            panic!("expected a test");
+        };
+        assert_eq!(test.function.name, "a");
+        assert_eq!(test.fails.as_deref(), Some("b c"));
+        let what = "expected error in quotes without '{}' after 'fails'";
+        for (input, found) in [
+            ("test \"a\" fails {}", "'{'"),
+            ("test \"a\" fails b {}", "'b'"),
+            ("test \"a\" fails \"{x}\" {}", "'\"{x }\"'"),
+        ] {
+            assert_eq!(errors(input), [format!("1:16: {what}, found {found}")]);
+        }
+    }
+
+    #[test]
     fn test_is_a_name_elsewhere() {
         for input in [
             "let test = 1; test + 1",
+            "let fails = 1; print(fails); test \"a\" { let fails = 2; }",
             "fn test(test: int) -> int { test } test(1)",
             "struct P { test: int } P { test: 1 }.test",
         ] {

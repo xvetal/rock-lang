@@ -8,6 +8,7 @@ mod modules;
 mod parser;
 mod prelude;
 mod runtime;
+mod testing;
 mod value;
 mod vm;
 
@@ -113,18 +114,19 @@ fn test_file(path: &str) -> Result<bool, Errors> {
         return Ok(true);
     }
     let mut failed = 0;
-    for (name, test) in &tests {
-        match vm.run(test) {
-            Ok(_) => println!("ok      {name}"),
-            Err(error) => {
-                failed += 1;
-                let message = match error.pos.file {
-                    0 => format!("{path}:{error}"),
-                    _ => files.located(error.pos, error),
-                };
-                println!("FAILED  {name}\n        {message}");
-            }
-        }
+    for test in &tests {
+        let name = &test.name;
+        let Some((pos, message)) = test.problem(vm.run(&test.bytecode).err()) else {
+            println!("ok      {name}");
+            continue;
+        };
+        failed += 1;
+        let message = format!("{pos}: {message}").replace('\n', "\n        ");
+        let message = match pos.file {
+            0 => format!("{path}:{message}"),
+            _ => files.located(pos, message),
+        };
+        println!("FAILED  {name}\n        {message}");
     }
     println!("{} passed, {failed} failed", tests.len() - failed);
     Ok(failed == 0)
@@ -199,8 +201,9 @@ fn run(
 ) -> Result<Value, Errors> {
     let (program, next, _) =
         modules::load("", line.to_string(), env.next_id(), session, modules::read)?;
-    if let Some(test) = program.tests().find(|test| test.pos.file == 0) {
-        return Err(format!("{}: tests can only be in a file", test.pos).into());
+    let mut tests = program.tests().map(|test| test.function.pos);
+    if let Some(pos) = tests.find(|pos| pos.file == 0) {
+        return Err(format!("{pos}: tests can only be in a file").into());
     }
     let checked = checker::check(&program, env);
     diagnose(checked.errors, checked.warnings, &next.files)?;

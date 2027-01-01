@@ -674,6 +674,15 @@ impl FnDecl {
     }
 }
 
+// `test "adds" { .. }`, or `test "divides" fails "division by zero" { .. }`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TestDecl {
+    // Without parameters, and its name is any text.
+    pub function: FnDecl,
+    // The error that the test has to stop with, if any.
+    pub fails: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Field {
     pub name: String,
@@ -842,9 +851,7 @@ pub enum Stmt {
     Enum(EnumDecl),
     Impl(ImplDecl),
     Trait(TraitDecl),
-    // `test "adds" { .. }`, a function without parameters whose name is any
-    // text.
-    Test(FnDecl),
+    Test(TestDecl),
     Expr(Expr),
 }
 
@@ -909,7 +916,7 @@ impl Program {
         functions
     }
 
-    pub fn tests(&self) -> impl Iterator<Item = &FnDecl> {
+    pub fn tests(&self) -> impl Iterator<Item = &TestDecl> {
         self.stmts.iter().filter_map(|stmt| match stmt {
             Stmt::Test(decl) => Some(decl),
             _ => None,

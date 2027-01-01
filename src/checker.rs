@@ -1098,7 +1098,7 @@ pub fn check(program: &Program, env: &Env) -> Checked {
     for (_, decl) in program.defaults() {
         checker.function(decl);
     }
-    let tests: Vec<&FnDecl> = program.tests().collect();
+    let tests: Vec<&FnDecl> = program.tests().map(|test| &test.function).collect();
     for (i, decl) in tests.iter().enumerate() {
         let mut others = tests[..i].iter();
         if others.any(|other| other.name == decl.name && other.pos.file == decl.pos.file) {

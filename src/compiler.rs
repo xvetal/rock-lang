@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use crate::ast::{
     Access, Arm, BinaryOp, Block, Condition, Expr, ExprKind, FnDecl, LogicalOp, PART, Param,
-    Pattern, PatternKind, Program, Stmt, Target, Type, qualified_name,
+    Pattern, PatternKind, Program, Stmt, Target, TestDecl, Type, qualified_name,
 };
 use crate::checker::{Iteration, Method, Resolved};
 use crate::chunk::{Bytecode, Chunk, Function, Op, Step, indexes};
@@ -13,6 +13,7 @@ use crate::prelude::{
     APPEND_FILE, ARGS, ASSERT, CLOCK, EXISTS, IS_DIR, LIST_DIR, MAKE_DIR, NOW, OPTION, PANIC,
     PRINT, RANDOM_SEED, READ_FILE, READ_LINE, REMOVE_DIR, REMOVE_FILE, RENAME, RESULT, WRITE_FILE,
 };
+use crate::testing::Test;
 use crate::value::{EnumDef, StructDef};
 
 #[derive(Debug, Clone, Default)]
@@ -120,22 +121,26 @@ pub fn compile(program: &Program, resolved: &Resolved, scope: &Scope) -> Bytecod
     }
 }
 
-// The tests of the file that is run, by their names, and what has to run
-// before them: the declarations of the program without its other code.
+// What has to run before the tests, which is the declarations of the program
+// without its other code, and the tests of the file that is run.
 pub fn compile_tests(
     mut program: Program,
     resolved: &Resolved,
     scope: &Scope,
-) -> (Bytecode, Vec<(String, Bytecode)>) {
-    let mut names = Vec::new();
+) -> (Bytecode, Vec<Test>) {
+    let mut found = Vec::new();
     let mut stmts = Vec::new();
     for stmt in program.stmts {
         match stmt {
-            Stmt::Test(mut decl) if decl.pos.file == 0 => {
+            Stmt::Test(TestDecl {
+                mut function,
+                fails,
+            }) if function.pos.file == 0 => {
                 // No function in a program can have a space in its name.
-                let own = format!("test {}", names.len());
-                names.push((mem::replace(&mut decl.name, own), decl.pos));
-                stmts.push(Stmt::Fn(decl));
+                let own = format!("test {}", found.len());
+                let name = mem::replace(&mut function.name, own);
+                found.push((name, function.pos, fails));
+                stmts.push(Stmt::Fn(function));
             }
             Stmt::Let { .. } | Stmt::LetPattern { .. } | Stmt::Expr(_) | Stmt::Test(_) => {}
             declaration => stmts.push(declaration),
@@ -144,17 +149,25 @@ pub fn compile_tests(
     program.stmts = stmts;
     program.expr = None;
     let setup = compile(&program, resolved, scope);
-    let calls = names.into_iter().enumerate().map(|(i, (name, pos))| {
-        let callee = Box::new(ExprKind::Var(format!("test {i}")).at(pos));
-        let args = Vec::new();
-        let call = Program {
-            expr: Some(ExprKind::Call { callee, args }.at(pos)),
-            ..Program::default()
-        };
-        (name, compile(&call, &Resolved::default(), &setup.scope))
-    });
-    let calls = calls.collect();
-    (setup, calls)
+    let tests = found
+        .into_iter()
+        .enumerate()
+        .map(|(i, (name, pos, fails))| {
+            let callee = Box::new(ExprKind::Var(format!("test {i}")).at(pos));
+            let args = Vec::new();
+            let call = Program {
+                expr: Some(ExprKind::Call { callee, args }.at(pos)),
+                ..Program::default()
+            };
+            Test {
+                name,
+                pos,
+                fails,
+                bytecode: compile(&call, &Resolved::default(), &setup.scope),
+            }
+        });
+    let tests = tests.collect();
+    (setup, tests)
 }
 
 fn function(name: &str, decl: &FnDecl, declared: Declarations) -> Rc<Function> {

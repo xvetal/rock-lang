@@ -419,10 +419,10 @@ pub fn half(a: int, b: int) -> int { a / b }",
         let (program, resolved, files) = checked(main, modules, &env).unwrap();
         let (setup, tests) = compile_tests(program, &resolved, &scope);
         vm.run(&setup).unwrap();
-        let results = tests.into_iter().map(|(name, test)| {
-            let error = vm.run(&test).err();
-            let error = error.map(|e| files.located(e.pos, e));
-            (name, error.unwrap_or_default())
+        let results = tests.into_iter().map(|test| {
+            let problem = test.problem(vm.run(&test.bytecode).err());
+            let problem = problem.map(|(pos, e)| files.located(pos, format!("{pos}: {e}")));
+            (test.name, problem.unwrap_or_default())
         });
         let results = results.collect();
         (results, String::from_utf8(out).unwrap())
@@ -1590,6 +1590,29 @@ f(x)";
         );
         assert_eq!(out, "in first\n");
         assert_eq!(test("1", &geo), (vec![], String::new()));
+    }
+
+    #[test]
+    fn tests_that_fail() {
+        let main = "use geo;
+test \"zero\" fails \"division by zero\" { print(1); geo::half(1, 0); print(2); }
+test \"assert\" fails \"assertion failed: 1 == 2\" { assert(1 == 2); }
+test \"other\" fails \"division by zero\" { let a = [1]; a[2]; }
+test \"part\" fails \"division\" { geo::half(1, 0); }
+test \"none\" fails \"no\" { geo::half(1, 1); }";
+        let (results, out) = test(main, &[GEO]);
+        let problems: Vec<&str> = results.iter().map(|(_, problem)| &problem[..]).collect();
+        assert_eq!(
+            problems,
+            [
+                "",
+                "",
+                "4:55: index 2 out of bounds for length 1\nexpected to fail with: division by zero",
+                "geo.rk:10:40: division by zero\nexpected to fail with: division",
+                "6:6: expected to fail with: no",
+            ]
+        );
+        assert_eq!(out, "1\n");
     }
 
     #[test]

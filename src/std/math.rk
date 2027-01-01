@@ -71,6 +71,10 @@ test "pow with a negative exponent" {
     assert(pow(-1, -4) == 1);
 }
 
+test "pow with a result that is too large" fails "integer overflow" { pow(10, 100); }
+
+test "0 to a negative power" fails "division by zero" { pow(0, -1); }
+
 test "gcd" {
     assert(gcd(12, 18) == 6);
     assert(gcd(-12, 18) == 6);

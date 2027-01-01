@@ -204,3 +204,11 @@ FAILED  doubles a negative number
 ```
 
 A test fails if anything in it stops it, such as `assert`, `panic` or an index out of bounds, and the others still run. It sees the functions, types and constants of its file, also without `pub`, but not the variables, as `rock test` leaves out the rest of the code. The tests of a module run only with `rock test` of its own file. `rock run` does not run tests, but it reports the errors in them, as `rock check` does. The exit code is 1 if a test fails.
+
+With `fails` a test passes only if it stops with that error, here without its place:
+
+```rock
+test "divides by zero" fails "division by zero" {
+    print(1 / 0);
+}
+```

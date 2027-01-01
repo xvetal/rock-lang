@@ -4,6 +4,7 @@
 
 ### Added
 - Tests, as in `test "adds" { assert(add(1, 2) == 3); }` at the top level of a file, and `rock test math.rk`, which runs those of a file and shows which fail and why; `test` is still a name anywhere else
+- Tests that have to stop with an error, as in `test "divides" fails "division by zero" { half(1, 0); }`
 - The built-in function `assert`, which stops the program if its condition is false and shows both sides of a comparison, as in `assertion failed: 5 == 6`
 
 ### Changed
