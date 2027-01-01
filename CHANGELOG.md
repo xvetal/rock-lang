@@ -12,6 +12,7 @@
 
 ### Fixed
 - An argument or a line in the REPL that is not valid UTF-8 no longer crashes `rock` but is an error, such as `cannot read input: invalid data`, and the REPL goes on
+- `rock` no longer crashes when nothing reads its output any more, as after `rock test . | head -1`, but ends with the error `cannot write output: broken pipe`
 
 ## [0.41.0] - 2027-01-01
 

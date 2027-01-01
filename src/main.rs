@@ -19,7 +19,7 @@ use std::fs;
 use std::io::{self, BufRead, ErrorKind, Write};
 use std::panic;
 use std::path::Path;
-use std::process::ExitCode;
+use std::process::{self, ExitCode};
 use std::thread;
 
 use ast::Program;
@@ -33,6 +33,24 @@ use vm::Vm;
 // The parser limits nesting, but at that limit a debug build needs about 5 MB
 // of stack, too close to the 8 MB main thread.
 const STACK_SIZE: usize = 64 * 1024 * 1024;
+
+// Unlike `println!` and `eprintln!`, these do not panic if nothing reads what
+// they write, as after `rock test . | head -1`. Without the error stream, the
+// exit code still tells of an error.
+macro_rules! outln {
+    ($($arg:tt)*) => { written(writeln!(io::stdout(), $($arg)*)) };
+}
+macro_rules! errln {
+    ($($arg:tt)*) => {{ let _ = writeln!(io::stderr(), $($arg)*); }};
+}
+
+// Ends `rock` if its output could not be written.
+fn written(result: io::Result<()>) {
+    if let Err(e) = result {
+        errln!("{ERROR}: {}", RuntimeErrorKind::Output(e.kind()));
+        process::exit(1);
+    }
+}
 
 fn main() -> ExitCode {
     thread::Builder::new()
@@ -48,7 +66,7 @@ fn cli() -> ExitCode {
     let args: Vec<String> = match args.collect() {
         Ok(args) => args,
         Err(arg) => {
-            eprintln!("{ERROR}: the argument '{}' is not text", arg.display());
+            errln!("{ERROR}: the argument '{}' is not text", arg.display());
             return ExitCode::from(2);
         }
     };
@@ -71,7 +89,7 @@ fn cli() -> ExitCode {
             }
         }
         _ => {
-            eprintln!(
+            errln!(
                 "usage: rock [run <file> [<arg>...] | check <file or folder> | test <file or folder> [<part of a name>]]"
             );
             ExitCode::from(2)
@@ -86,14 +104,14 @@ fn repl() -> ExitCode {
     let (mut env, mut scope) = prelude::load(&mut vm);
     let mut session = Session::default();
     loop {
-        print!("> ");
-        io::stdout().flush().expect("stdout should be writable");
+        let mut stdout = io::stdout();
+        written(write!(stdout, "> ").and_then(|()| stdout.flush()));
 
         line.clear();
         let bytes = match stdin.lock().read_line(&mut line) {
             Ok(bytes) => bytes,
             Err(e) => {
-                eprintln!("{ERROR}: {}", RuntimeErrorKind::Input(e.kind()));
+                errln!("{ERROR}: {}", RuntimeErrorKind::Input(e.kind()));
                 // A line that is not text is read to its end all the same.
                 if e.kind() == ErrorKind::InvalidData {
                     continue;
@@ -102,7 +120,7 @@ fn repl() -> ExitCode {
             }
         };
         if bytes == 0 {
-            println!();
+            outln!();
             return ExitCode::SUCCESS;
         }
 
@@ -146,7 +164,7 @@ fn test(path: &str, part: &str) -> Result<bool, Errors> {
                 file: &file,
                 shown: &file,
             };
-            println!("{file}");
+            outln!("{file}");
             match test_file(main, part) {
                 Ok((ok, bad)) => {
                     passed += ok;
@@ -157,7 +175,7 @@ fn test(path: &str, part: &str) -> Result<bool, Errors> {
                     broken += 1;
                 }
             }
-            println!();
+            outln!();
         }
     } else {
         let main = Main {
@@ -170,7 +188,7 @@ fn test(path: &str, part: &str) -> Result<bool, Errors> {
         if !part.is_empty() {
             return Err(format!("no tests with {part:?} in the name").into());
         }
-        println!("no tests");
+        outln!("no tests");
         return Ok(true);
     }
     let broken_files = match broken {
@@ -178,7 +196,7 @@ fn test(path: &str, part: &str) -> Result<bool, Errors> {
         1 => ", 1 file with errors".to_string(),
         n => format!(", {n} files with errors"),
     };
-    println!("{passed} passed, {failed} failed{broken_files}");
+    outln!("{passed} passed, {failed} failed{broken_files}");
     Ok(failed + broken == 0)
 }
 
@@ -193,14 +211,14 @@ fn test_file(main: Main, part: &str) -> Result<(usize, usize), Errors> {
     for test in tests.iter().filter(|test| test.name.contains(part)) {
         let name = &test.name;
         let Some((pos, message)) = test.problem(vm.run(&test.bytecode).err()) else {
-            println!("ok      {name}");
+            outln!("ok      {name}");
             passed += 1;
             continue;
         };
         let message = files.located(pos, format!("{pos}: {message}"));
-        println!("FAILED  {name}");
+        outln!("FAILED  {name}");
         for line in message.lines() {
-            println!("        {line}");
+            outln!("        {line}");
         }
         failed += 1;
     }
@@ -222,18 +240,18 @@ fn main_file(path: &str) -> Main<'_> {
 fn check(dir: &str) -> Result<bool, Errors> {
     let (files, messages) = check_folder(dir)?;
     if files == 0 {
-        println!("no files to check");
+        outln!("no files to check");
         return Ok(true);
     }
     for (kind, message) in &messages {
-        eprintln!("{kind}: {message}");
+        errln!("{kind}: {message}");
     }
     let count = |n: usize, what: &str| match n {
         1 => format!("1 {what}"),
         n => format!("{n} {what}s"),
     };
     let errors = messages.iter().filter(|(kind, _)| *kind == ERROR).count();
-    println!(
+    outln!(
         "{} checked, {}, {}",
         count(files, "file"),
         count(errors, ERROR),
@@ -277,7 +295,7 @@ type Checked = Result<(Program, Resolved, Files), Errors>;
 fn check_file(main: Main, env: &Env) -> Checked {
     let (warnings, checked) = find_errors(main, env);
     for warning in warnings {
-        eprintln!("{WARNING}: {warning}");
+        errln!("{WARNING}: {warning}");
     }
     checked
 }
@@ -342,12 +360,12 @@ fn report(result: Result<End, Errors>) -> ExitCode {
         Ok(End::Exit(code)) => ExitCode::from(code),
         Ok(End::Value(Value::Unit)) => ExitCode::SUCCESS,
         Ok(End::Value(value)) => {
-            println!("{value}");
+            outln!("{value}");
             ExitCode::SUCCESS
         }
         Err(Errors(messages)) => {
             for message in messages {
-                eprintln!("{ERROR}: {message}");
+                errln!("{ERROR}: {message}");
             }
             ExitCode::FAILURE
         }
@@ -388,7 +406,7 @@ fn run(
     }
     let checked = checker::check(&program, env);
     for warning in located(checked.warnings, &next.files) {
-        eprintln!("{WARNING}: {warning}");
+        errln!("{WARNING}: {warning}");
     }
     no_errors(&checked.errors, &next.files)?;
     let bytecode = compiler::compile(&program, &checked.resolved, scope);

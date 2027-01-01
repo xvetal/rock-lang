@@ -2,7 +2,7 @@
 // output and what to the error stream.
 
 use std::ffi::OsStr;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::{env, fs, process};
@@ -186,6 +186,39 @@ fn argument_that_is_not_text() {
         folder.rock(&args, ""),
         ends(2, "", "error: the argument 'b\u{fffd}' is not text\n")
     );
+}
+
+// As after `rock test . | head -1`, when `head` has ended.
+#[test]
+fn streams_that_nothing_reads() {
+    let folder = Folder::new(
+        "closed",
+        &[("a.rk", "1 + 2"), ("b.rk", "test \"a\" { let x = 1; }")],
+    );
+    let closed = || {
+        let (reader, writer) = io::pipe().unwrap();
+        drop(reader);
+        writer
+    };
+    let rock = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rock"));
+        command
+            .args(args)
+            .current_dir(&folder.0)
+            .stdin(Stdio::null());
+        command
+    };
+    for args in [&["run", "a.rk"][..], &["check", "."], &["test", "."], &[]] {
+        let output = rock(args).stdout(closed()).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        let errors = String::from_utf8(output.stderr).unwrap();
+        let error = "error: cannot write output: broken pipe\n";
+        assert!(errors.ends_with(error), "{args:?}: {errors}");
+    }
+    // A warning that nothing reads stops nothing.
+    let output = rock(&["test", "b.rk"]).stderr(closed()).output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stdout, b"ok      a\n1 passed, 0 failed\n");
 }
 
 #[test]
