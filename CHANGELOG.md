@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.41.0] - 2027-01-01
+
 ### Added
 - Tests, as in `test "adds" { assert(add(1, 2) == 3); }` at the top level of a file, and `rock test math.rk`, which runs those of a file and shows which fail and why; `test` is still a name anywhere else
 - Tests that have to stop with an error, as in `test "divides" fails "division by zero" { half(1, 0); }`
