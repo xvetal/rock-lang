@@ -146,6 +146,26 @@ impl<W: Write> Vm<W> {
                     let field = value.field(field).clone();
                     self.stack.push(field);
                 }
+                Op::GetItem {
+                    slot,
+                    before,
+                    fields,
+                } => {
+                    let (before, after) = fields.split_at(*before);
+                    let mut value = match &self.locals[frame.locals + slot] {
+                        Value::Ref(place) => read_in(&self.locals, place).map_err(at)?,
+                        value => value,
+                    };
+                    for &field in before {
+                        value = value.field(field);
+                    }
+                    let index = self.stack.last_mut().expect(BALANCED);
+                    value = item(value, index).map_err(at)?;
+                    for &field in after {
+                        value = value.field(field);
+                    }
+                    *index = value.clone();
+                }
                 &Op::SetLocal(slot) => self.locals[frame.locals + slot] = self.pop(),
                 &Op::DropLocals(count) => self.locals.truncate(self.locals.len() - count),
                 Op::DefineConstant => {
@@ -692,23 +712,7 @@ impl<W: Write> Vm<W> {
                 }
                 Op::Index => {
                     let index = self.pop();
-                    let item = match self.pop() {
-                        Value::Map(entries) => {
-                            let value = entries.get(&index).cloned();
-                            value.ok_or_else(|| at(RuntimeErrorKind::KeyNotFound(inner(&index))))?
-                        }
-                        Value::Array(items) => {
-                            let index = index.as_int();
-                            let item = usize::try_from(index).ok().and_then(|i| items.get(i));
-                            item.cloned().ok_or_else(|| {
-                                at(RuntimeErrorKind::IndexOutOfBounds {
-                                    index,
-                                    len: items.len(),
-                                })
-                            })?
-                        }
-                        _ => panic!("the checker only lets arrays and maps be indexed"),
-                    };
+                    let item = item(&self.pop(), &index).map_err(at)?.clone();
                     self.stack.push(item);
                 }
                 Op::SliceBy => {
@@ -902,11 +906,7 @@ impl<W: Write> Vm<W> {
 
     // As `place`, but without copies of what is shared.
     fn read(&self, place: &Place) -> Result<&Value, RuntimeErrorKind> {
-        let mut value = &self.locals[place.slot];
-        for key in place.keys() {
-            value = value_in(value, key).ok_or_else(|| missing(value, key))?;
-        }
-        Ok(value)
+        read_in(&self.locals, place)
     }
 
     fn place(&mut self, place: &Place) -> Result<&mut Value, RuntimeErrorKind> {
@@ -926,6 +926,30 @@ impl<W: Write> Vm<W> {
             fields[place] = value;
         }
         fields
+    }
+}
+
+fn read_in<'a>(locals: &'a [Value], place: &Place) -> Result<&'a Value, RuntimeErrorKind> {
+    let mut value = &locals[place.slot];
+    for key in place.keys() {
+        value = value_in(value, key).ok_or_else(|| missing(value, key))?;
+    }
+    Ok(value)
+}
+
+// The item of an array at `index`, or the value of a map for that key.
+fn item<'a>(value: &'a Value, index: &Value) -> Result<&'a Value, RuntimeErrorKind> {
+    match value {
+        Value::Map(entries) => {
+            (entries.get(index)).ok_or_else(|| RuntimeErrorKind::KeyNotFound(inner(index)))
+        }
+        Value::Array(items) => {
+            let index = index.as_int();
+            let item = usize::try_from(index).ok().and_then(|i| items.get(i));
+            let len = items.len();
+            item.ok_or(RuntimeErrorKind::IndexOutOfBounds { index, len })
+        }
+        _ => panic!("the checker only lets arrays and maps be indexed"),
     }
 }
 
@@ -2423,6 +2447,55 @@ true
                 Ok(Value::Int(2))
             ]
         );
+    }
+
+    #[test]
+    fn items_are_read_before_their_index_changes_them() {
+        let start = "struct S { xs: [int] }
+            impl S {
+                fn bump(&mut self) -> int { self.xs = [7, 8]; 0 }
+                fn len(&mut self) -> int { self.xs = [7, 8]; 1 }
+            }
+            struct R { a: &mut [int], n: int }
+            fn clear(a: &mut [int]) -> int { *a = [9]; 0 }
+            let mut a = [1, 2];
+            let mut s = S { xs: [1, 2] };
+            let mut i = 0;
+            ";
+        for (input, expected) in [
+            ("print(a[clear(&mut a)]); print(a);", "1\n[9]\n"),
+            ("print(a[{ a = [5]; 0 }]); print(a);", "1\n[5]\n"),
+            ("print(s.xs[s.bump()]); print(s.xs);", "1\n[7, 8]\n"),
+            ("print(s.xs[s.len()]); print(s.xs);", "2\n[7, 8]\n"),
+            ("a[clear(&mut a)] += 1; print(a);", "[10]\n"),
+            ("a[i] += { i = 1; 5 }; print(a);", "[6, 2]\n"),
+            ("s.xs[1] += s.xs[0]; print(s.xs);", "[1, 3]\n"),
+            (
+                "let w = R { a: &mut a, n: 1 }; w.a[1] += 3; print(w.a[w.n]);",
+                "5\n",
+            ),
+        ] {
+            assert_eq!(output(&format!("{start}{input}")), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn errors_of_items() {
+        let start = "let a = [1, 2]; let g = [[1, 2], [3]]; let m = [(1, 'a'): 5]; let i = 0;\n";
+        for (input, expected) in [
+            ("a[a.len()]", "2:2: index 2 out of bounds for length 2"),
+            ("a[-1]", "2:2: index -1 out of bounds for length 2"),
+            ("a[1 / i]", "2:5: division by zero"),
+            ("g[1][1]", "2:5: index 1 out of bounds for length 1"),
+            ("g[2][a[9]]", "2:2: index 2 out of bounds for length 2"),
+            ("m[(2, 'a')]", "2:2: key not found: (2, 'a')"),
+            (
+                "let mut t = (0, a); t.1[2] += 1;",
+                "2:24: index 2 out of bounds for length 2",
+            ),
+        ] {
+            assert_eq!(error(&format!("{start}{input}")), expected, "{input}");
+        }
     }
 
     #[test]

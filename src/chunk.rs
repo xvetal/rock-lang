@@ -22,6 +22,14 @@ pub enum Op {
         slot: usize,
         field: usize,
     },
+    // Replaces an index or a key with what is in the local after this many
+    // `fields`, then the item at that index, and then the other `fields`.
+    // Takes the values on the way as `GetField` does.
+    GetItem {
+        slot: usize,
+        before: usize,
+        fields: Vec<usize>,
+    },
     SetLocal(usize),
     DropLocals(usize),
     // Makes the value on the stack the next constant.

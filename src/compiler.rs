@@ -1305,13 +1305,12 @@ impl<'a> Compiler<'a> {
                 rest
             }
             None => {
-                if let (Some(slot), Some((pos, Access::Field(_)))) = (slot, path.first()) {
-                    let field = self.field(*pos);
-                    self.chunk.emit(Op::GetField { slot, field }, target.pos);
-                } else {
-                    self.expr(target);
+                let read = slot.map_or(0, |slot| self.read_steps(slot, path, target.pos));
+                match read.checked_sub(1) {
+                    Some(last) => self.load_field(path[last].0, keep_ref && read == path.len()),
+                    None => self.expr(target),
                 }
-                path
+                &path[read..]
             }
         };
         for (i, (pos, step)) in rest.iter().enumerate() {
@@ -1337,18 +1336,84 @@ impl<'a> Compiler<'a> {
                         end: end.is_some(),
                     }
                 }
-                // Read together with the variable above.
-                Access::Field(_) if i == 0 && last.is_none() && slot.is_some() => {
-                    self.temps -= 1;
-                    self.load_field(*pos, keep_ref && rest.len() == 1);
-                    continue;
-                }
                 Access::Field(_) => Op::Field(self.field(*pos)),
                 Access::Method { .. } => unreachable!("the last method is called above"),
             };
             self.temps -= 1;
             self.chunk.emit(op, *pos);
             self.load_field(*pos, keep_ref && i + 1 == rest.len());
+        }
+    }
+
+    // Reads what the first steps of `path` lead to from the variable at `pos`
+    // with one op, without the values on the way on the stack, and gives the
+    // number of these steps: a field, or an index with the fields around it. An
+    // index that could change the variable is left out, as it comes second.
+    fn read_steps(&mut self, slot: usize, path: &[(Pos, Access)], pos: Pos) -> usize {
+        let resolved = &self.declared.resolved;
+        let fields = |path: &[(Pos, Access)]| {
+            let mut fields = Vec::new();
+            for (pos, step) in path {
+                // What follows is behind the reference in this field.
+                let through = (fields.last()).is_some_and(|(_, is_ref)| *is_ref);
+                if through || !matches!(step, Access::Field(_)) {
+                    break;
+                }
+                fields.push((self.field(*pos), resolved.ref_fields.contains_key(pos)));
+            }
+            fields
+        };
+        let before = fields(path);
+        let behind = before.last().is_some_and(|(_, is_ref)| *is_ref);
+        if let Some((pos, Access::Index(index))) = path.get(before.len())
+            && !behind
+            && !resolved.slices.contains(pos)
+            && self.only_reads(index)
+        {
+            let after = fields(&path[before.len() + 1..]);
+            let read = before.len() + 1 + after.len();
+            let op = Op::GetItem {
+                slot,
+                before: before.len(),
+                fields: before
+                    .iter()
+                    .chain(&after)
+                    .map(|(field, _)| *field)
+                    .collect(),
+            };
+            self.expr(index);
+            self.chunk.emit(op, *pos);
+            return read;
+        }
+        let Some(&(field, _)) = before.first() else {
+            return 0;
+        };
+        self.chunk.emit(Op::GetField { slot, field }, pos);
+        1
+    }
+
+    // Whether `expr` has nothing that could change a variable, such as a call.
+    fn only_reads(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Char(_) | ExprKind::Bool(_) => true,
+            ExprKind::Var(_) => true,
+            ExprKind::Unary { operand, .. } | ExprKind::Deref(operand) => self.only_reads(operand),
+            ExprKind::Binary { left, rest } => {
+                self.only_reads(left) && rest.iter().all(|(_, _, right)| self.only_reads(right))
+            }
+            ExprKind::Tuple(items) => items.iter().all(|item| self.only_reads(item)),
+            ExprKind::Access { target, path } => {
+                self.only_reads(target)
+                    && path.iter().all(|(pos, step)| match step {
+                        Access::Field(_) => true,
+                        Access::Index(index) => self.only_reads(index),
+                        Access::Slice { .. } => false,
+                        Access::Method { .. } => {
+                            matches!(self.declared.resolved.methods.get(pos), Some(Method::Len))
+                        }
+                    })
+            }
+            _ => false,
         }
     }
 
@@ -1715,34 +1780,7 @@ impl<'a> Compiler<'a> {
         }
         let depth = indexes(&steps);
         let first = self.locals.len() - depth;
-        let field = match steps.first() {
-            Some(&Step::Field(field)) => Some(field),
-            _ => None,
-        };
-        if let Some(field) = field {
-            self.chunk.emit(Op::GetField { slot, field }, pos);
-        } else {
-            self.chunk.emit(Op::GetLocal(slot), pos);
-            if is_ref {
-                self.chunk.emit(Op::Load, pos);
-            }
-        }
-        let mut next = first;
-        for (i, ((step_pos, _), step)) in path.iter().zip(&steps).enumerate() {
-            match step {
-                Step::Index | Step::Key => {
-                    self.chunk.emit(Op::GetLocal(next), *step_pos);
-                    self.chunk.emit(Op::Index, *step_pos);
-                    next += 1;
-                }
-                Step::Field(place) => {
-                    if i > 0 {
-                        self.chunk.emit(Op::Field(*place), *step_pos);
-                    }
-                    self.load_field(*step_pos, false);
-                }
-            }
-        }
+        self.read_for_compound(slot, is_ref, path, &steps, first, pos);
         self.temps += 1;
         self.expr(value);
         self.temps -= 1;
@@ -1768,6 +1806,66 @@ impl<'a> Compiler<'a> {
         if depth > 0 {
             self.chunk.emit(Op::DropLocals(depth), pos);
             self.locals.truncate(first);
+        }
+    }
+
+    // Puts the value that `steps` lead to from the variable on the stack, with
+    // the indexes in the locals from `first` on.
+    fn read_for_compound(
+        &mut self,
+        slot: usize,
+        is_ref: bool,
+        path: &[(Pos, Access)],
+        steps: &[Step],
+        first: usize,
+        pos: Pos,
+    ) {
+        let is_index = |step: &Step| matches!(step, Step::Index | Step::Key);
+        let refs = &self.declared.resolved.ref_fields;
+        if let Some(before) = steps.iter().position(is_index)
+            && indexes(steps) == 1
+            && !path.iter().any(|(pos, _)| refs.contains_key(pos))
+        {
+            let fields = steps.iter().filter_map(|step| match step {
+                Step::Field(field) => Some(*field),
+                Step::Index | Step::Key => None,
+            });
+            let op = Op::GetItem {
+                slot,
+                before,
+                fields: fields.collect(),
+            };
+            self.chunk.emit(Op::GetLocal(first), path[before].0);
+            self.chunk.emit(op, path[before].0);
+            return;
+        }
+        let field = match steps.first() {
+            Some(&Step::Field(field)) => Some(field),
+            _ => None,
+        };
+        if let Some(field) = field {
+            self.chunk.emit(Op::GetField { slot, field }, pos);
+        } else {
+            self.chunk.emit(Op::GetLocal(slot), pos);
+            if is_ref {
+                self.chunk.emit(Op::Load, pos);
+            }
+        }
+        let mut next = first;
+        for (i, ((step_pos, _), step)) in path.iter().zip(steps).enumerate() {
+            match step {
+                Step::Index | Step::Key => {
+                    self.chunk.emit(Op::GetLocal(next), *step_pos);
+                    self.chunk.emit(Op::Index, *step_pos);
+                    next += 1;
+                }
+                Step::Field(place) => {
+                    if i > 0 {
+                        self.chunk.emit(Op::Field(*place), *step_pos);
+                    }
+                    self.load_field(*step_pos, false);
+                }
+            }
         }
     }
 
@@ -2483,6 +2581,31 @@ mod tests {
             ops[6..8],
             [Op::GetField { slot: 0, field: 0 }, Op::Field(1)]
         );
+    }
+
+    #[test]
+    fn item_of_a_variable_is_read_at_once() {
+        let item = |before, fields: &[usize]| Op::GetItem {
+            slot: 0,
+            before,
+            fields: fields.to_vec(),
+        };
+        for (input, expected) in [
+            ("let a = [1]; a[0]", item(0, &[])),
+            (
+                "let a = [(1, (2, 3))]; a[a.len() - 1].1.0",
+                item(0, &[1, 0]),
+            ),
+            ("let t = (1, [(2, 3)]); t.1[0].0", item(1, &[1, 0])),
+            ("let mut a = [(1, 2)]; a[0].1 += 1;", item(0, &[1])),
+        ] {
+            let ops = code(input);
+            assert!(ops.contains(&expected), "{input}: {ops:?}");
+            assert!(!ops.contains(&Op::Index), "{input}: {ops:?}");
+        }
+        // The variable is read before an index that may change it.
+        let ops = code("let mut a = [1]; a[{ a = [2]; 0 }]");
+        assert!(ops.contains(&Op::Index), "{ops:?}");
     }
 
     #[test]

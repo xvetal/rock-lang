@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Changed
+- Reading an item of an array or a map in a variable, as in `a[i]`, `ps[i].x` and `ps[i].x += 1`, takes about 1.2 to 1.7 times fewer processor instructions
+
 ## [0.41.0] - 2027-01-01
 
 ### Added
