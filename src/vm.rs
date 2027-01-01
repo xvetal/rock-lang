@@ -11,8 +11,8 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::ast::{ARRAY, BinaryOp, MAP};
 use crate::chunk::{Bytecode, Function, Op, Step, indexes};
 use crate::runtime::{
-    MAX_CALL_DEPTH, RuntimeError, RuntimeErrorKind, abs, binary, bounds, int_binary, map,
-    parse_float, range_len, slice, slice_by, sqrt, truncate, unary,
+    MAX_CALL_DEPTH, RuntimeError, RuntimeErrorKind, abs, binary, bounds, int_binary, map, math,
+    parse_float, pow, range_len, slice, slice_by, sqrt, truncate, unary,
 };
 use crate::value::{Closure, Enum, EnumDef, Key, Place, Struct, Value, inner};
 
@@ -584,6 +584,24 @@ impl<W: Write> Vm<W> {
                         Op::Ceil => x.ceil(),
                         Op::Round => x.round(),
                         _ => sqrt(x).map_err(at)?,
+                    };
+                    self.stack.push(Value::Float(result));
+                }
+                &Op::Math(function) => {
+                    let Value::Float(x) = self.pop() else {
+                        panic!("the checker only lets {op:?} take a float");
+                    };
+                    let result = math(function, x).map_err(at)?;
+                    self.stack.push(Value::Float(result));
+                }
+                Op::Atan2 | Op::Pow => {
+                    let (Value::Float(second), Value::Float(first)) = (self.pop(), self.pop())
+                    else {
+                        panic!("the checker only lets {op:?} take floats");
+                    };
+                    let result = match op {
+                        Op::Atan2 => first.atan2(second),
+                        _ => pow(first, second).map_err(at)?,
                     };
                     self.stack.push(Value::Float(result));
                 }
@@ -3531,6 +3549,72 @@ true
         assert_eq!(
             error("(-9223372036854775808).abs()"),
             "1:24: integer overflow"
+        );
+    }
+
+    // The last digit of these results is not the same on every system.
+    #[test]
+    fn math_functions() {
+        let input = r#"let pi = 3.141592653589793;
+            let show = |a: [float]| for x in a { print("{x:.9}"); };
+            show([(pi / 6.0).sin(), (pi / 3.0).cos(), (pi / 4.0).tan()]);
+            show([1.0.asin() - pi / 2.0, (-1.0).acos() - pi, 1.0.atan() - pi / 4.0]);
+            show([1.0.exp(), 0.0.exp(), 1.0.exp().ln(), (-1000.0).exp()]);
+            show([1024.0.log2(), 1000.0.log10(), 0.001.log10()]);
+            show([1.0.atan2(-1.0) / pi, (-1.0).atan2(-1.0) / pi, 0.0.atan2(0.0)]);
+            show([2.0.pow(0.5), 2.0.pow(-1.0), (-2.0).pow(3.0), -2.0.pow(2.0), 0.0.pow(0.0)]);"#;
+        assert_eq!(
+            output(input).lines().collect::<Vec<_>>(),
+            [
+                "0.500000000",
+                "0.500000000",
+                "1.000000000",
+                "0.000000000",
+                "0.000000000",
+                "0.000000000",
+                "2.718281828",
+                "1.000000000",
+                "1.000000000",
+                "0.000000000",
+                "10.000000000",
+                "3.000000000",
+                "-3.000000000",
+                "0.750000000",
+                "-0.750000000",
+                "0.000000000",
+                "1.414213562",
+                "0.500000000",
+                "-8.000000000",
+                "-4.000000000",
+                "1.000000000",
+            ]
+        );
+    }
+
+    #[test]
+    fn math_errors() {
+        let logarithm = "logarithm of a number that is not positive";
+        for (input, message) in [
+            ("0.0.ln()", logarithm),
+            ("(-0.0).log2()", logarithm),
+            ("(-1.0).log10()", logarithm),
+            ("2.0.asin()", "asin needs a number from -1 to 1, got 2.0"),
+            (
+                "(-1.5).acos()",
+                "acos needs a number from -1 to 1, got -1.5",
+            ),
+            ("1000.0.exp()", "float overflow"),
+            ("10.0.pow(400.0)", "float overflow"),
+            ("(-8.0).pow(0.5)", "fractional power of a negative number"),
+            ("0.0.pow(-1.0)", "division by zero"),
+        ] {
+            let found = error(input);
+            let (_, found) = found.split_once(": ").unwrap();
+            assert_eq!(found, message, "{input}");
+        }
+        assert_eq!(
+            error("1.0 + 2.0.asin()"),
+            "1:11: asin needs a number from -1 to 1, got 2.0"
         );
     }
 

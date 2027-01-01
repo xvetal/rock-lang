@@ -1557,6 +1557,7 @@ impl<'a> Compiler<'a> {
                     Method::Ceil => Op::Ceil,
                     Method::Round => Op::Round,
                     Method::Sqrt => Op::Sqrt,
+                    Method::Math(function) => Op::Math(*function),
                     Method::Abs => Op::Abs,
                     Method::ParseFloat => Op::ParseFloat(self.option()),
                     Method::Trim => Op::Trim,
@@ -1568,6 +1569,8 @@ impl<'a> Compiler<'a> {
                     | Method::Get
                     | Method::Split
                     | Method::Join
+                    | Method::Atan2
+                    | Method::Pow
                     | Method::ParseInt => {
                         let [value] = args else {
                             panic!("the checker gives {method:?} one argument");
@@ -1579,6 +1582,8 @@ impl<'a> Compiler<'a> {
                             Method::Contains => Op::Contains,
                             Method::Get => Op::MapGet(self.option()),
                             Method::Split => Op::Split,
+                            Method::Atan2 => Op::Atan2,
+                            Method::Pow => Op::Pow,
                             Method::ParseInt => Op::ParseIntIn(self.option()),
                             _ => Op::Join,
                         }

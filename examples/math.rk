@@ -1,0 +1,14 @@
+use std::math::PI;
+
+// A triangle on a circle of radius 10.
+for i in 0..3 {
+    let angle = i.to_float() * 2.0 * PI / 3.0;
+    print("{10.0 * angle.cos():.2} {10.0 * angle.sin():.2}");
+}
+
+// The angle to the point (3, 4) in degrees.
+print("{4.0.atan2(3.0) * 180.0 / PI:.1}"); // 53.1
+
+// 1000 at 7.5% a year after 10 years, and the years until it doubles.
+print("{1000.0 * 1.075.pow(10.0):.2}"); // 2061.03
+print("{2.0.ln() / 1.075.ln():.1}"); // 9.6

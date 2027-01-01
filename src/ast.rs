@@ -2,6 +2,21 @@ use std::fmt;
 
 use crate::lexer::{Format, Pos};
 
+// Methods of `float` that take no other number, as in `x.sin()`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MathFn {
+    Sin,
+    Cos,
+    Tan,
+    Asin,
+    Acos,
+    Atan,
+    Exp,
+    Ln,
+    Log2,
+    Log10,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum BinaryOp {
     Add,

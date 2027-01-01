@@ -3,8 +3,8 @@ use std::{fmt, mem};
 
 use crate::ast::{
     ARRAY, Access, Arm, BUILTIN_TYPES, BinaryOp, Block, Bound, Condition, ConstDecl, Expr,
-    ExprKind, FnDecl, ImplDecl, MAP, PART, Param, Pattern, PatternKind, Program, Stmt, Target,
-    Type, UnaryOp, is_builtin_trait, is_call, name_id, part_of, qualified_name, written,
+    ExprKind, FnDecl, ImplDecl, MAP, MathFn, PART, Param, Pattern, PatternKind, Program, Stmt,
+    Target, Type, UnaryOp, is_builtin_trait, is_call, name_id, part_of, qualified_name, written,
 };
 use crate::coverage::{Case, Cases, Pat, Search, Witness};
 use crate::lexer::{Base, Fill, Pos};
@@ -962,6 +962,9 @@ pub enum Method {
     Ceil,
     Round,
     Sqrt,
+    Math(MathFn),
+    Atan2,
+    Pow,
     Abs,
     ParseFloat,
     Trim,
@@ -1552,7 +1555,10 @@ fn check_impl(decl: &ImplDecl, types: &[TypeInfo], errors: &mut Vec<CheckError>)
 fn is_builtin_method(ty: &Type, method: &str) -> bool {
     let methods: &[&str] = match ty {
         Type::Int => &["abs", "to_char", "to_float", "to_str"],
-        Type::Float => &["abs", "ceil", "floor", "round", "sqrt", "to_int", "to_str"],
+        Type::Float => &[
+            "abs", "acos", "asin", "atan", "atan2", "ceil", "cos", "exp", "floor", "ln", "log10",
+            "log2", "pow", "round", "sin", "sqrt", "tan", "to_int", "to_str",
+        ],
         Type::Bool => &["to_str"],
         Type::Char => &[
             "is_alpha", "is_digit", "is_space", "to_int", "to_lower", "to_str", "to_upper",
@@ -5460,6 +5466,33 @@ impl<'a> Checker<'a> {
                 };
                 (method, vec![], Type::Float)
             }
+            (
+                Type::Float,
+                "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "exp" | "ln" | "log2" | "log10",
+            ) => {
+                self.use_receiver(receiver, Use::Read, pos);
+                let function = match method {
+                    "sin" => MathFn::Sin,
+                    "cos" => MathFn::Cos,
+                    "tan" => MathFn::Tan,
+                    "asin" => MathFn::Asin,
+                    "acos" => MathFn::Acos,
+                    "atan" => MathFn::Atan,
+                    "exp" => MathFn::Exp,
+                    "ln" => MathFn::Ln,
+                    "log2" => MathFn::Log2,
+                    _ => MathFn::Log10,
+                };
+                (Method::Math(function), vec![], Type::Float)
+            }
+            (Type::Float, "atan2") => {
+                self.use_receiver(receiver, Use::Read, pos);
+                (Method::Atan2, vec![Type::Float], Type::Float)
+            }
+            (Type::Float, "pow") => {
+                self.use_receiver(receiver, Use::Read, pos);
+                (Method::Pow, vec![Type::Float], Type::Float)
+            }
             (Type::Int | Type::Float, "abs") => {
                 self.use_receiver(receiver, Use::Read, pos);
                 (Method::Abs, vec![], ty.clone())
@@ -8327,6 +8360,11 @@ let mut s = S { xs: [] }; s.low(); s.xs.push(|| 1);"
         for (input, message) in [
             ("1.floor();", "1:3: no method floor on int"),
             ("4.sqrt();", "1:3: no method sqrt on int"),
+            ("4.sin();", "1:3: no method sin on int"),
+            ("1.5.ln(2.0);", "1:5: ln expects 0 arguments, got 1"),
+            ("1.5.pow();", "1:5: pow expects 1 argument, got 0"),
+            ("1.5.pow(2);", "1:9: expected float, found int"),
+            ("1.5.atan2(2);", "1:11: expected float, found int"),
             ("\"a\".abs();", "1:5: no method abs on str"),
             ("1.5.round(1);", "1:5: round expects 0 arguments, got 1"),
             (
@@ -10127,7 +10165,8 @@ impl A for [int] { fn a(self) -> int { if let Self::B = self { 1 } else { 2 } } 
             (
                 "float",
                 "1.5",
-                "abs() ceil() floor() round() sqrt() to_int() to_str()",
+                "abs() acos() asin() atan() atan2(1.0) ceil() cos() exp() floor() ln() log10() \
+                 log2() pow(1.0) round() sin() sqrt() tan() to_int() to_str()",
             ),
             ("bool", "true", "to_str()"),
             (

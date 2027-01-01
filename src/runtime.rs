@@ -4,7 +4,7 @@ use std::io;
 use std::ops::Range;
 use std::rc::Rc;
 
-use crate::ast::{BinaryOp, UnaryOp};
+use crate::ast::{BinaryOp, MathFn, UnaryOp};
 use crate::lexer::Pos;
 use crate::value::Value;
 
@@ -30,6 +30,10 @@ pub enum RuntimeErrorKind {
     // By how many bits.
     ShiftOutOfRange(i64),
     NegativeSqrt,
+    Logarithm,
+    // The method and the number.
+    NotSine(&'static str, String),
+    FractionalPower,
     // For `to_int`.
     BadBase(i64),
     StackOverflow,
@@ -63,6 +67,15 @@ impl fmt::Display for RuntimeErrorKind {
                 write!(f, "cannot shift by {n}, only by 0 to 63")
             }
             RuntimeErrorKind::NegativeSqrt => write!(f, "square root of a negative number"),
+            RuntimeErrorKind::Logarithm => {
+                write!(f, "logarithm of a number that is not positive")
+            }
+            RuntimeErrorKind::NotSine(method, x) => {
+                write!(f, "{method} needs a number from -1 to 1, got {x}")
+            }
+            RuntimeErrorKind::FractionalPower => {
+                write!(f, "fractional power of a negative number")
+            }
             RuntimeErrorKind::BadBase(base) => {
                 write!(f, "to_int needs a base from 2 to 36, got {base}")
             }
@@ -174,12 +187,15 @@ fn float_arithmetic(op: &BinaryOp, l: f64, r: f64) -> Option<Result<f64, Runtime
         BinaryOp::Rem => l % r,
         _ => return None,
     };
-    let overflow = RuntimeErrorKind::FloatOverflow;
-    Some(if result.is_finite() {
-        Ok(result)
+    Some(finite(result))
+}
+
+fn finite(x: f64) -> Result<f64, RuntimeErrorKind> {
+    if x.is_finite() {
+        Ok(x)
     } else {
-        Err(overflow)
-    })
+        Err(RuntimeErrorKind::FloatOverflow)
+    }
 }
 
 pub fn truncate(x: f64) -> Result<Value, RuntimeErrorKind> {
@@ -195,6 +211,38 @@ pub fn sqrt(x: f64) -> Result<f64, RuntimeErrorKind> {
         return Err(RuntimeErrorKind::NegativeSqrt);
     }
     Ok(x.sqrt())
+}
+
+pub fn math(function: MathFn, x: f64) -> Result<f64, RuntimeErrorKind> {
+    let not_sine = |method| {
+        let x = Value::Float(x).to_string();
+        Err(RuntimeErrorKind::NotSine(method, x))
+    };
+    match function {
+        MathFn::Ln | MathFn::Log2 | MathFn::Log10 if x <= 0.0 => Err(RuntimeErrorKind::Logarithm),
+        MathFn::Asin if x.abs() > 1.0 => not_sine("asin"),
+        MathFn::Acos if x.abs() > 1.0 => not_sine("acos"),
+        MathFn::Sin => Ok(x.sin()),
+        MathFn::Cos => Ok(x.cos()),
+        MathFn::Tan => finite(x.tan()),
+        MathFn::Asin => Ok(x.asin()),
+        MathFn::Acos => Ok(x.acos()),
+        MathFn::Atan => Ok(x.atan()),
+        MathFn::Exp => finite(x.exp()),
+        MathFn::Ln => Ok(x.ln()),
+        MathFn::Log2 => Ok(x.log2()),
+        MathFn::Log10 => Ok(x.log10()),
+    }
+}
+
+pub fn pow(x: f64, power: f64) -> Result<f64, RuntimeErrorKind> {
+    if x == 0.0 && power < 0.0 {
+        return Err(RuntimeErrorKind::DivisionByZero);
+    }
+    if x < 0.0 && power.fract() != 0.0 {
+        return Err(RuntimeErrorKind::FractionalPower);
+    }
+    finite(x.powf(power))
 }
 
 pub fn abs(value: Value) -> Result<Value, RuntimeErrorKind> {
@@ -336,6 +384,18 @@ mod tests {
             (
                 RuntimeErrorKind::NegativeSqrt,
                 "square root of a negative number",
+            ),
+            (
+                RuntimeErrorKind::Logarithm,
+                "logarithm of a number that is not positive",
+            ),
+            (
+                RuntimeErrorKind::NotSine("asin", "2.0".to_string()),
+                "asin needs a number from -1 to 1, got 2.0",
+            ),
+            (
+                RuntimeErrorKind::FractionalPower,
+                "fractional power of a negative number",
             ),
             (
                 RuntimeErrorKind::StackOverflow,

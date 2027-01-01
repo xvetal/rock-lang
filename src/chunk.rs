@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use crate::ast::{BinaryOp, UnaryOp};
+use crate::ast::{BinaryOp, MathFn, UnaryOp};
 use crate::compiler::Scope;
 use crate::lexer::{Format, Pos};
 use crate::value::{EnumDef, StructDef};
@@ -151,6 +151,11 @@ pub enum Op {
     Round,
     // Replaces a float with its square root.
     Sqrt,
+    Math(MathFn),
+    // Takes the y and the x of a point and gives the angle to it.
+    Atan2,
+    // Takes a float and the power to raise it to.
+    Pow,
     // Replaces an int or a float with it without its sign.
     Abs,
     // Replaces a string with `Some` of the float it writes, or `None`, as
