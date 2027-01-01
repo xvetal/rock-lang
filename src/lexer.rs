@@ -461,6 +461,7 @@ fn lex(
             }
             '.' => Token::Dot,
             '"' => self::string(chars, pos, start, depth)?,
+            '`' => Token::Str(raw_string(chars, pos, start)?),
             '\'' => Token::Char(char_literal(chars, pos, start)?),
             '0'..='9' => {
                 let mut text = String::from(c);
@@ -764,6 +765,19 @@ fn string(
     pieces.push(Piece::Text(text));
     pieces.retain(|piece| *piece != Piece::Text(String::new()));
     Ok(Token::Interp(pieces))
+}
+
+// A string between backticks, where every character is itself.
+fn raw_string(chars: &mut Peekable<Chars>, pos: &mut Pos, start: Pos) -> Result<String, String> {
+    let mut text = String::new();
+    loop {
+        let c = (chars.next()).ok_or_else(|| format!("{start}: unterminated string"))?;
+        pos.advance(c);
+        if c == '`' {
+            return Ok(text);
+        }
+        text.push(c);
+    }
 }
 
 fn char_literal(chars: &mut Peekable<Chars>, pos: &mut Pos, start: Pos) -> Result<char, String> {
@@ -1799,6 +1813,28 @@ mod tests {
             Err("1:3: unterminated comment".to_string())
         );
         assert_eq!(tokens("/*/"), Err("1:1: unterminated comment".to_string()));
+    }
+
+    #[test]
+    fn raw_strings() {
+        assert_eq!(
+            tokens("`{\"a\\n\": '}` `` `a\n  // b` x"),
+            Ok(vec![
+                Token::Str("{\"a\\n\": '}".to_string()),
+                Token::Str(String::new()),
+                Token::Str("a\n  // b".to_string()),
+                ident("x"),
+                Token::Eof
+            ])
+        );
+        let located = tokenize("`a\nb` x").unwrap();
+        assert_eq!(located[1].pos.to_string(), "2:4");
+        for text in ["`", "`a\\", "`a\nb\""] {
+            assert_eq!(
+                tokens(&format!("x {text}")),
+                Err("1:3: unterminated string".to_string())
+            );
+        }
     }
 
     #[test]

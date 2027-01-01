@@ -8,6 +8,7 @@
 - `eprint`, which prints to the error stream
 - Escapes in strings and chars: `\r`, `\0` and `\u{1f600}`, which is a character by its code of 1 to 6 digits in base 16
 - `a.get(i)` of an array, which returns `Some` of the element or `None` if there is no such index; a trait with a method `get` can no longer be implemented for an array
+- Strings between backticks, where every character is itself, as in `` `{"path": "C:\new"}` ``, and which can take several lines
 
 ### Changed
 - Reading an item of an array or a map in a variable, as in `a[i]`, `ps[i].x` and `ps[i].x += 1`, takes about 1.2 to 1.7 times fewer processor instructions

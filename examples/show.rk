@@ -21,7 +21,7 @@ impl<K: Ord + Show, V: Show> Show for Map<K, V> {
     fn show(&self) -> str {
         let mut parts = [];
         for (k, v) in self { parts.push(k.show() + " -> " + v.show()); }
-        "\{" + parts.join(", ") + "}"
+        `{` + parts.join(", ") + "}"
     }
 }
 

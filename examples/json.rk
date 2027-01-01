@@ -153,7 +153,7 @@ impl Parser {
         self.at += 1;
         let mut text = "";
         loop {
-            let Some(c) = self.peek() else { return self.expected("'\"'"); };
+            let Some(c) = self.peek() else { return self.expected(`'"'`); };
             if c < ' ' { return self.error("a control character in a string"); }
             self.at += 1;
             match c {
@@ -176,7 +176,7 @@ impl Parser {
                 self.at += 1;
                 return self.unicode();
             }
-            _ => return self.expected("an escape such as '\\n'"),
+            _ => return self.expected(`an escape such as '\n'`),
         };
         self.at += 1;
         Ok(c)
@@ -220,19 +220,19 @@ fn parse(text: str) -> Result<Json, str> {
 }
 
 fn quote(s: str) -> str {
-    let mut out = "\"";
+    let mut out = `"`;
     for c in s {
         match c {
-            '"' => out += "\\\"",
-            '\\' => out += "\\\\",
-            '\n' => out += "\\n",
-            '\t' => out += "\\t",
-            '\r' => out += "\\r",
+            '"' => out += `\"`,
+            '\\' => out += `\\`,
+            '\n' => out += `\n`,
+            '\t' => out += `\t`,
+            '\r' => out += `\r`,
             _ if c < ' ' => out += "\\u{c.to_int():04x}",
             _ => out.push(c),
         }
     }
-    out + "\""
+    out + `"`
 }
 
 impl Json {
@@ -248,7 +248,7 @@ impl Json {
             Json::Object(fields) => {
                 let mut parts = [];
                 for (k, v) in fields { parts.push(quote(k) + ":" + v.compact()); }
-                "\{" + parts.join(",") + "}"
+                `{` + parts.join(",") + "}"
             }
         }
     }
@@ -260,7 +260,7 @@ impl Json {
             Json::Object(fields) => {
                 let mut lines = [];
                 for (k, v) in fields { lines.push("{quote(k)}: {v.pretty(indent + 1)}"); }
-                ("\{", lines, "}")
+                (`{`, lines, "}")
             }
             _ => return self.compact(),
         };
@@ -283,7 +283,7 @@ impl Json {
     }
 }
 
-let example = "\{\"name\": \"Rock\", \"tags\": [\"toy\", \"typed\"], \"size\": \{\"files\": 14, \"mb\": 1.5}}";
+let example = `{"name": "Rock", "tags": ["toy", "typed"], "size": {"files": 14, "mb": 1.5}}`;
 let words = args();
 let (source, path) = if words.len() == 0 {
     (example, [])
@@ -308,13 +308,13 @@ fn shown(text: str) -> str {
 
 test "values" {
     for text in [
-        "null", "true", "false", "0", "-12", "1.5", "\"\"", "[]", "\{}",
-        "[1,[2,\"a\"]]", "\{\"a\":\{\"b\":[]}}",
+        "null", "true", "false", "0", "-12", "1.5", `""`, "[]", `{}`,
+        `[1,[2,"a"]]`, `{"a":{"b":[]}}`,
     ] {
         assert(shown(text) == text);
     }
     assert(shown(" [ 1 ,\n\t2 ] ") == "[1,2]");
-    assert(shown("\{\"b\": 1, \"a\": 2, \"b\": 3}") == "\{\"a\":2,\"b\":3}");
+    assert(shown(`{"b": 1, "a": 2, "b": 3}`) == `{"a":2,"b":3}`);
 }
 
 test "numbers" {
@@ -331,13 +331,13 @@ test "numbers" {
 }
 
 test "strings" {
-    assert(parse("\"a\\n\\u0041\\/\"") == Ok(Json::Str("a\nA/")));
-    assert(parse("\"\\ud83d\\ude00\"") == Ok(Json::Str("\u{1f600}")));
-    assert(shown("\"\\u0001\\\"\\\\\"") == "\"\\u0001\\\"\\\\\"");
-    assert(shown("\"\\r\\b\"") == "\"\\r\\u0008\"");
-    assert(shown("\"\\ud83d\"") == "1:8: half of a character");
-    assert(shown("\"\\u00g0\"") == "1:6: expected a hex digit, found 'g'");
-    assert(shown("\"a") == "1:3: expected '\"', found the end");
+    assert(parse(`"a\n\u0041\/"`) == Ok(Json::Str("a\nA/")));
+    assert(parse(`"\ud83d\ude00"`) == Ok(Json::Str("\u{1f600}")));
+    assert(shown(`"\u0001\"\\"`) == `"\u0001\"\\"`);
+    assert(shown(`"\r\b"`) == `"\r\u0008"`);
+    assert(shown(`"\ud83d"`) == "1:8: half of a character");
+    assert(shown(`"\u00g0"`) == "1:6: expected a hex digit, found 'g'");
+    assert(shown(`"a`) == `1:3: expected '"', found the end`);
     assert(shown("\"a\nb\"") == "1:3: a control character in a string");
 }
 
@@ -345,15 +345,15 @@ test "errors" {
     assert(shown("") == "1:1: expected a value, found the end");
     assert(shown("[1,\n2,]") == "2:3: expected a value, found ']'");
     assert(shown("[1 2]") == "1:4: expected ',' or ']', found '2'");
-    assert(shown("\{1: 2}") == "1:2: expected a key in quotes, found '1'");
-    assert(shown("\{\"a\" 1}") == "1:6: expected ':', found '1'");
+    assert(shown(`{1: 2}`) == "1:2: expected a key in quotes, found '1'");
+    assert(shown(`{"a" 1}`) == "1:6: expected ':', found '1'");
     assert(shown("nul") == "1:4: expected 'null', found the end");
     assert(parse(text::repeat("[", MAX_DEPTH) + text::repeat("]", MAX_DEPTH)).is_ok());
     assert(shown(text::repeat("[", 100000)) == "1:201: nested too deep");
 }
 
 test "get" {
-    let value = parse("\{\"users\": [\{\"name\": \"Ann\"}]}").unwrap();
+    let value = parse(`{"users": [{"name": "Ann"}]}`).unwrap();
     assert(value.get(["users", "0", "name"]) == Some(Json::Str("Ann")));
     assert(value.get([]) == Some(value));
     for path in [["nope"], ["users", "1"], ["users", "-1"], ["users", "x"], ["users", "0", "name", "y"]] {
@@ -362,6 +362,11 @@ test "get" {
 }
 
 test "pretty" {
-    let text = "\{\n  \"a\": [\n    1,\n    []\n  ]\n}";
+    let text = `{
+  "a": [
+    1,
+    []
+  ]
+}`;
     assert(parse(text).unwrap().pretty(0) == text);
 }

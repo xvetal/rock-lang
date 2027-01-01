@@ -3389,6 +3389,20 @@ true
     }
 
     #[test]
+    fn raw_strings() {
+        assert_eq!(
+            output(
+                r#"let x = 1;
+                 print(`{x} "\n"`);
+                 print([`{x}\`, "a {`}"` + "`"} b"]);
+                 print(`{}`.len());
+                 match "\{}" { `{}` => print("same"), _ => print("other") }"#
+            ),
+            "{x} \"\\n\"\n[\"\\{x}\\\\\", \"a }\\\"` b\"]\n2\nsame\n"
+        );
+    }
+
+    #[test]
     fn printed_escapes_are_literals() {
         for array in [
             r"['\r', '\0', '\u{1b}', '\u{200b}']",
