@@ -14,8 +14,12 @@ let paths = args();
 if paths.len() == 2 {
     match number_lines(paths[0], paths[1]) {
         Ok(_) => print("wrote {paths[1]}"),
-        Err(e) => print(e),
+        Err(e) => {
+            eprint(e);
+            exit(1);
+        }
     }
 } else {
-    print("needs two files");
+    eprint("usage: number_lines.rk <from> <to>");
+    exit(2);
 }

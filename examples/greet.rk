@@ -2,7 +2,8 @@
 // `rock run examples/greet.rk Ann Bob`.
 let names = args();
 if names.len() == 0 {
-    print("usage: rock run examples/greet.rk <name>...");
+    eprint("usage: greet.rk <name>...");
+    exit(2);
 }
 for name in names {
     print("hi, {name}");

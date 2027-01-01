@@ -5,7 +5,7 @@ let mut n = 0;
 while let Some(line) = read_line() {
     n += 1;
     let Some(x) = line.trim().to_int() else {
-        print("line {n}: not a number: {line}");
+        eprint("line {n}: not a number: {line}");
         continue;
     };
     total += x;

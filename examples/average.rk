@@ -15,10 +15,13 @@ let mut xs = [];
 while let Some(line) = read_line() {
     match line.trim().to_float() {
         Some(x) => xs.push(x),
-        None => print("not a number: {line}"),
+        None => eprint("not a number: {line}"),
     }
 }
 match average(xs) {
     Some(x) => print("average {x}"),
-    None => print("no numbers"),
+    None => {
+        eprint("no numbers");
+        exit(1);
+    }
 }

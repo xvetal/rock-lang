@@ -20,8 +20,12 @@ let paths = args();
 if paths.len() == 1 {
     match tree(paths[0], "") {
         Ok(total) => print("{total} bytes"),
-        Err(e) => print(e),
+        Err(e) => {
+            eprint(e);
+            exit(1);
+        }
     }
 } else {
-    print("needs a folder");
+    eprint("usage: files.rk <folder>");
+    exit(2);
 }
