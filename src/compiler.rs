@@ -1588,7 +1588,7 @@ impl<'a> Compiler<'a> {
                         self.temps -= 1;
                         match method {
                             Method::Contains => Op::Contains,
-                            Method::Get => Op::MapGet(self.option()),
+                            Method::Get => Op::Get(self.option()),
                             Method::Split => Op::Split,
                             Method::Atan2 => Op::Atan2,
                             Method::Pow => Op::Pow,

@@ -691,12 +691,15 @@ impl<W: Write> Vm<W> {
                     let values = self.stack.split_off(self.stack.len() - 2 * count);
                     self.stack.push(map(values));
                 }
-                Op::MapGet(option) => {
+                Op::Get(option) => {
                     let key = self.pop();
-                    let Value::Map(entries) = self.pop() else {
-                        panic!("the checker only lets get take a map");
+                    let value = match (self.pop(), &key) {
+                        (Value::Array(items), &Value::Int(i)) => {
+                            usize::try_from(i).ok().and_then(|i| items.get(i).cloned())
+                        }
+                        (Value::Map(entries), key) => entries.get(key).cloned(),
+                        _ => panic!("the checker only lets get take an array or a map"),
                     };
-                    let value = entries.get(&key).cloned();
                     self.stack.push(option_value(option, value));
                 }
                 Op::Keys | Op::Values | Op::Entries => {
@@ -3352,6 +3355,36 @@ true
                  print([i, counter()(), counter()()]);"#
             ),
             "[1, 2, 3]\n[4, 5, 4]\n[5, 6]\n[1, 2, 1, 2]\n[(1, \"a\"), (2, \"b\")]\n[0, 1, 1]\n"
+        );
+    }
+
+    #[test]
+    fn array_get() {
+        assert_eq!(
+            output(
+                r#"let mut a = [[1], [2, 3]];
+                 print([a.get(0), a.get(1), a.get(2), a.get(-1)]);
+                 print([a.get(9223372036854775807), a.get(-9223372036854775807 - 1)]);
+                 // A change of the copy does not reach the array.
+                 let Some(mut b) = a.get(0) else { panic("none") };
+                 b.push(5);
+                 print((a, b));
+                 fn second(q: &[[int]]) -> Option<int> { q.get(1)?.get(1) }
+                 print(second(&a));
+                 struct S { a: [str] }
+                 let s = S { a: ["x"] };
+                 print((s.a.get(0), s.a.get(1).unwrap_or("-")));
+                 let none: [int] = [];
+                 print((none.get(0), none.get(none.len() - 1)));
+                 fn at<T>(a: [T], i: int) -> Option<T> { a.get(i) }
+                 print((at([1.5], 0), at("ab".chars(), 1), at([true], 1)));
+                 let mut i = 0;
+                 while let Some(c) = ['1', '2', 'x'].get(i) && c.is_digit() { i += 1; }
+                 print(i);"#
+            ),
+            "[Some([1]), Some([2, 3]), None, None]\n[None, None]\n\
+             ([[1], [2, 3]], [1, 5])\nSome(3)\n(Some(\"x\"), \"-\")\n(None, None)\n\
+             (Some(1.5), Some('b'), None)\n2\n"
         );
     }
 

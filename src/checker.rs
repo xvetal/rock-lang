@@ -1568,7 +1568,9 @@ fn is_builtin_method(ty: &Type, method: &str) -> bool {
             "to_upper", "trim",
         ],
         Type::Range => &["contains", "len"],
-        Type::Array(_) => &["contains", "join", "len", "pop", "push", "reverse", "sort"],
+        Type::Array(_) => &[
+            "contains", "get", "join", "len", "pop", "push", "reverse", "sort",
+        ],
         Type::Map(..) => &[
             "contains", "get", "insert", "keys", "len", "remove", "values",
         ],
@@ -5342,6 +5344,11 @@ impl<'a> Checker<'a> {
                 self.use_receiver(receiver, Use::Borrow { mutable: true }, pos);
                 let ret = Type::Named(OPTION.to_string(), vec![(**element).clone()]);
                 (Method::Pop, vec![], ret)
+            }
+            (Type::Array(element), "get") => {
+                self.use_receiver(receiver, Use::Read, pos);
+                let found = Type::Named(OPTION.to_string(), vec![(**element).clone()]);
+                (Method::Get, vec![Type::Int], found)
             }
             (Type::Array(element), "sort" | "reverse") => {
                 self.use_receiver(receiver, Use::Borrow { mutable: true }, pos);
@@ -10103,6 +10110,17 @@ fn c(self) -> int { true } fn d(self) { self.e(); } }",
             (
                 "trait A { fn len(self) {} } impl A for str {}",
                 vec!["3:40: str already has a method len"],
+            ),
+            (
+                "trait A { fn get(self) {} } impl A for [int] {}",
+                vec!["3:40: [int] already has a method get"],
+            ),
+            (
+                r#"[1].get("a"); [1].get();"#,
+                vec![
+                    "3:9: expected int, found str",
+                    "3:19: get expects 1 argument, got 0",
+                ],
             ),
             (
                 "trait A { fn a(self) {} } impl A for P {} A::a(P {});",

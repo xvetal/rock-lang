@@ -7,6 +7,7 @@
 - `exit(code)`, which ends the program with an exit code from 0 to 255, closes the REPL, and in a test is an error such as `exit with code 3`
 - `eprint`, which prints to the error stream
 - Escapes in strings and chars: `\r`, `\0` and `\u{1f600}`, which is a character by its code of 1 to 6 digits in base 16
+- `a.get(i)` of an array, which returns `Some` of the element or `None` if there is no such index; a trait with a method `get` can no longer be implemented for an array
 
 ### Changed
 - Reading an item of an array or a map in a variable, as in `a[i]`, `ps[i].x` and `ps[i].x += 1`, takes about 1.2 to 1.7 times fewer processor instructions

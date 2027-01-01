@@ -182,9 +182,9 @@ pub enum Op {
     Array(usize),
     // Takes this many keys, each followed by its value.
     Map(usize),
-    // Takes a map and a key and gives `Some` of its value, or `None`, as
-    // `ToChar` does.
-    MapGet(Rc<EnumDef>),
+    // Takes an array and an index or a map and a key and gives `Some` of the
+    // value there, or `None`, as `ToChar` does.
+    Get(Rc<EnumDef>),
     // Replace a map with the array of its keys, of its values, or of its
     // entries as tuples, ordered by key.
     Keys,
