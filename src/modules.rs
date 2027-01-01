@@ -784,7 +784,7 @@ let _c: Circle = circle::Circle { r: 1 };",
                 "text",
                 "replace split_once starts_with trim_end trim_start words",
             ),
-            ("time", "Date date"),
+            ("time", "Date Weekday date parse"),
         ] {
             for name in names.split(' ') {
                 let main = format!("use std::{module}::{name} as _x;");

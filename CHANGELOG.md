@@ -8,6 +8,7 @@
 - `rock test math.rk negative`, which runs only the tests with that text in the name, and `rock test .`, which runs those of all files in a folder and the folders inside it
 - `rock check .`, which checks all files in a folder and the folders inside it, and shows each error once and how many there are
 - The built-in function `assert`, which stops the program if its condition is false and shows both sides of a comparison, as in `assertion failed: 5 == 6`
+- In `std::time`, `parse`, as in `time::parse("2026-12-30 14:05:09")`, which returns `None` for text that is not a date, and the methods `to_seconds` of a `Date`, which is the way back from `date`, and `weekday`, which gives a `Weekday` such as `Wednesday`
 - The built-in function `sleep`, as in `sleep(0.5)`, which waits for that many seconds
 
 ### Changed

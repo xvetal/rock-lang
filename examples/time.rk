@@ -11,6 +11,16 @@ let d = time::date(951782400);
 print(d.to_str()); // 2000-02-29 00:00:00
 print("{d.day}.{d.month}.{d.year}"); // 29.2.2000
 
+let start = time::parse("2026-12-30").unwrap();
+let end = time::parse("2027-01-08 18:00:00").unwrap();
+print((end.to_seconds() - start.to_seconds()) / 86400); // 9
+print(time::parse("2026-02-30")); // None
+print(start.weekday()); // Wednesday
+
+// A day past the end of the month goes on in the next one.
+let later = time::Date { day: start.day + 30, ..start };
+print(time::date(later.to_seconds()).to_str()); // 2027-01-29 00:00:00
+
 for n in [3, 2, 1] {
     print(n);
     sleep(0.1);
