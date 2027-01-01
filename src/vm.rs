@@ -746,8 +746,8 @@ impl<W: Write> Vm<W> {
                 }
                 Op::Index => {
                     let index = self.pop();
-                    let item = item(&self.pop(), &index).map_err(at)?.clone();
-                    self.stack.push(item);
+                    let value = self.stack.last_mut().expect(BALANCED);
+                    *value = item(value, &index).map_err(at)?.clone();
                 }
                 Op::SliceBy => {
                     let (start, end, inclusive) = self.pop().as_range();
