@@ -10,8 +10,8 @@ use crate::coverage::{Case, Cases, Pat, Search, Witness};
 use crate::lexer::{Base, Fill, Pos};
 use crate::prelude::{
     APPEND_FILE, ARGS, ASSERT, CLOCK, EXISTS, IS_DIR, LIST_DIR, MAKE_DIR, NOW, OPTION, PANIC,
-    PRINT, RANDOM_SEED, READ_FILE, READ_LINE, REMOVE_DIR, REMOVE_FILE, RENAME, RESULT, WRITE_FILE,
-    short_name,
+    PRINT, RANDOM_SEED, READ_FILE, READ_LINE, REMOVE_DIR, REMOVE_FILE, RENAME, RESULT, SLEEP,
+    WRITE_FILE, short_name,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -3482,6 +3482,15 @@ impl<'a> Checker<'a> {
                     None if name == CLOCK => {
                         self.str_args(CLOCK, 0, args, pos);
                         return Type::Float;
+                    }
+                    None if name == SLEEP => {
+                        if let [seconds] = &args[..] {
+                            let found = self.expr(seconds);
+                            self.expect(&Type::Float, &found, value_pos(seconds));
+                        } else {
+                            self.builtin_args(SLEEP, 1, args, pos);
+                        }
+                        return Type::Unit;
                     }
                     None if name == LIST_DIR => {
                         self.str_args(LIST_DIR, 1, args, pos);
@@ -7471,6 +7480,8 @@ impl S {{ fn m(&self) -> Result<int, str> {{ f() }} }}
             ("now(1);", "1:1: now expects 0 arguments, got 1"),
             ("clock(1);", "1:1: clock expects 0 arguments, got 1"),
             ("let _t: int = clock();", "1:15: expected int, found float"),
+            ("sleep(1);", "1:7: expected float, found int"),
+            ("sleep();", "1:1: sleep expects 1 argument, got 0"),
             (
                 "random_seed(1);",
                 "1:1: random_seed expects 0 arguments, got 1",

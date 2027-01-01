@@ -80,6 +80,9 @@ pub enum Op {
     Now,
     // Gives the seconds from the start of the program as a float.
     Clock,
+    // Replaces a float with `()` after that many seconds, or at once if it is
+    // not above zero.
+    Sleep,
     // Replaces a path with the `Result` of reading that file.
     ReadFile(Rc<EnumDef>),
     // Replaces a path and a string with the `Result` of writing the string

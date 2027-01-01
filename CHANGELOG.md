@@ -8,6 +8,7 @@
 - `rock test math.rk negative`, which runs only the tests with that text in the name, and `rock test .`, which runs those of all files in a folder and the folders inside it
 - `rock check .`, which checks all files in a folder and the folders inside it, and shows each error once and how many there are
 - The built-in function `assert`, which stops the program if its condition is false and shows both sides of a comparison, as in `assertion failed: 5 == 6`
+- The built-in function `sleep`, as in `sleep(0.5)`, which waits for that many seconds
 
 ### Changed
 - Programs run faster: those with loops, arithmetic, calls, methods and changes of arrays, maps and fields take about 2.4 to 5 times fewer processor instructions, and `for` loops gain the most

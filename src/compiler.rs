@@ -11,7 +11,8 @@ use crate::chunk::{Bytecode, Chunk, Function, Op, Step, indexes};
 use crate::lexer::Pos;
 use crate::prelude::{
     APPEND_FILE, ARGS, ASSERT, CLOCK, EXISTS, IS_DIR, LIST_DIR, MAKE_DIR, NOW, OPTION, PANIC,
-    PRINT, RANDOM_SEED, READ_FILE, READ_LINE, REMOVE_DIR, REMOVE_FILE, RENAME, RESULT, WRITE_FILE,
+    PRINT, RANDOM_SEED, READ_FILE, READ_LINE, REMOVE_DIR, REMOVE_FILE, RENAME, RESULT, SLEEP,
+    WRITE_FILE,
 };
 use crate::testing::Test;
 use crate::value::{EnumDef, StructDef};
@@ -1222,6 +1223,10 @@ impl<'a> Compiler<'a> {
             }
             (CLOCK, []) => {
                 self.chunk.emit(Op::Clock, pos);
+            }
+            (SLEEP, [seconds]) => {
+                self.expr(seconds);
+                self.chunk.emit(Op::Sleep, pos);
             }
             (PANIC, [message]) => {
                 self.expr(message);

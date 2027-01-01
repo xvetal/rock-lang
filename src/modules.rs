@@ -812,6 +812,13 @@ print((d.year, d.month, d.day, d.hour, d.minute, d.second, d.to_str()));";
     }
 
     #[test]
+    fn sleep() {
+        let main = "let a = clock(); sleep(0.02); print(clock() - a >= 0.02);
+            sleep(0.0); sleep(-1e300); print(clock() - a < 60.0);";
+        assert_eq!(run(main, &[]), Ok("true\ntrue\n".to_string()));
+    }
+
+    #[test]
     fn library_errors() {
         for (main, error) in [
             ("use std;", "1:5: std is not a module, but std::math is"),

@@ -5,7 +5,8 @@ use std::io::{self, Write};
 use std::mem;
 use std::path::Path;
 use std::rc::Rc;
-use std::time::{Instant, SystemTime};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::ast::{ARRAY, BinaryOp, MAP};
 use crate::chunk::{Bytecode, Function, Op, Step, indexes};
@@ -428,6 +429,17 @@ impl<W: Write> Vm<W> {
                 Op::Clock => {
                     let seconds = self.start.elapsed().as_secs_f64();
                     self.stack.push(Value::Float(seconds));
+                }
+                Op::Sleep => {
+                    let Value::Float(seconds) = self.pop() else {
+                        panic!("the checker only lets sleep take a float");
+                    };
+                    if seconds > 0.0 {
+                        // Only a time that is too long for a `Duration` fails.
+                        let time = Duration::try_from_secs_f64(seconds);
+                        thread::sleep(time.unwrap_or(Duration::MAX));
+                    }
+                    self.stack.push(Value::Unit);
                 }
                 Op::Args => self.stack.push(Value::Array(Rc::clone(&self.args))),
                 Op::Len => {

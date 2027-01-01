@@ -129,6 +129,8 @@ print(d.year); // also `month`, `day`, `hour`, `minute` and `second`
 
 Dates are in UTC; add the seconds of another time zone first, as in `time::date(now() + 3 * 3600)`.
 
+The built-in function `sleep(0.5)` waits for that many seconds, and for none if the number is not above zero.
+
 A program reads its input with `read_line`:
 
 ```sh

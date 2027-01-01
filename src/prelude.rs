@@ -37,6 +37,7 @@ pub const EXISTS: &str = "exists";
 pub const RANDOM_SEED: &str = "random_seed";
 pub const NOW: &str = "now";
 pub const CLOCK: &str = "clock";
+pub const SLEEP: &str = "sleep";
 
 // The declarations that every program starts with, as if an earlier line of
 // the REPL had made them. `None` comes first so that it is less than any

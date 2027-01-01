@@ -10,3 +10,8 @@ print("now: {time::date(now()).to_str()} UTC");
 let d = time::date(951782400);
 print(d.to_str()); // 2000-02-29 00:00:00
 print("{d.day}.{d.month}.{d.year}"); // 29.2.2000
+
+for n in [3, 2, 1] {
+    print(n);
+    sleep(0.1);
+}
