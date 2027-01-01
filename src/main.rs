@@ -14,9 +14,9 @@ mod vm;
 
 use std::collections::HashSet;
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, ErrorKind, Write};
 use std::panic;
 use std::path::Path;
 use std::process::ExitCode;
@@ -44,7 +44,14 @@ fn main() -> ExitCode {
 }
 
 fn cli() -> ExitCode {
-    let args: Vec<String> = env::args().collect();
+    let args = env::args_os().map(OsString::into_string);
+    let args: Vec<String> = match args.collect() {
+        Ok(args) => args,
+        Err(arg) => {
+            eprintln!("{ERROR}: the argument '{}' is not text", arg.display());
+            return ExitCode::from(2);
+        }
+    };
     match args.as_slice() {
         [_] => repl(),
         [_, cmd, path, args @ ..] if cmd == "run" => report(run_file(path, args)),
@@ -83,10 +90,17 @@ fn repl() -> ExitCode {
         io::stdout().flush().expect("stdout should be writable");
 
         line.clear();
-        let bytes = stdin
-            .lock()
-            .read_line(&mut line)
-            .expect("stdin should be readable");
+        let bytes = match stdin.lock().read_line(&mut line) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                eprintln!("{ERROR}: {}", RuntimeErrorKind::Input(e.kind()));
+                // A line that is not text is read to its end all the same.
+                if e.kind() == ErrorKind::InvalidData {
+                    continue;
+                }
+                return ExitCode::FAILURE;
+            }
+        };
         if bytes == 0 {
             println!();
             return ExitCode::SUCCESS;

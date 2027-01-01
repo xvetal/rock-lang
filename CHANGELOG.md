@@ -10,6 +10,9 @@
 ### Changed
 - Reading an item of an array or a map in a variable, as in `a[i]`, `ps[i].x` and `ps[i].x += 1`, takes about 1.2 to 1.7 times fewer processor instructions
 
+### Fixed
+- An argument or a line in the REPL that is not valid UTF-8 no longer crashes `rock` but is an error, such as `cannot read input: invalid data`, and the REPL goes on
+
 ## [0.41.0] - 2027-01-01
 
 ### Added

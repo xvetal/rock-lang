@@ -1,6 +1,7 @@
 // What only the program as a whole shows: its exit codes, and what goes to the
 // output and what to the error stream.
 
+use std::ffi::OsStr;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -20,7 +21,7 @@ impl Folder {
     }
 
     // Runs `rock` in the folder and gives its exit code, output and errors.
-    fn rock(&self, args: &[&str], input: &str) -> (i32, String, String) {
+    fn rock<A: AsRef<OsStr>>(&self, args: &[A], input: impl AsRef<[u8]>) -> (i32, String, String) {
         let mut child = Command::new(env!("CARGO_BIN_EXE_rock"))
             .args(args)
             .current_dir(&self.0)
@@ -30,7 +31,7 @@ impl Folder {
             .spawn()
             .unwrap();
         // A program that ends before it reads its input closes it.
-        let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+        let _ = child.stdin.take().unwrap().write_all(input.as_ref());
         let output = child.wait_with_output().unwrap();
         (
             output.status.code().unwrap(),
@@ -45,6 +46,9 @@ impl Drop for Folder {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
+
+// The REPL starts without arguments.
+const NONE: &[&str] = &[];
 
 fn ends(code: i32, out: &str, errors: &str) -> (i32, String, String) {
     (code, out.to_string(), errors.to_string())
@@ -147,11 +151,40 @@ fn test() {
 #[test]
 fn repl() {
     let folder = Folder::new("repl", &[]);
-    assert_eq!(folder.rock(&[], "1 + 2\n"), ends(0, "> 3\n> \n", ""));
+    assert_eq!(folder.rock(NONE, "1 + 2\n"), ends(0, "> 3\n> \n", ""));
     // An error does not close the REPL, and `exit` does.
     assert_eq!(
-        folder.rock(&[], "let x = 4;\n1 / 0\nexit(x);\nprint(1);\n"),
+        folder.rock(NONE, "let x = 4;\n1 / 0\nexit(x);\nprint(1);\n"),
         ends(4, "> > > ", "error: 1:3: division by zero\n")
+    );
+}
+
+#[test]
+fn input_that_is_not_text() {
+    let folder = Folder::new("bytes", &[("a.rk", "read_line();")]);
+    let error = "cannot read input: invalid data\n";
+    assert_eq!(
+        folder.rock(&["run", "a.rk"], b"\xff\n"),
+        ends(1, "", &format!("error: 1:1: {error}"))
+    );
+    // The REPL goes on with the next line.
+    assert_eq!(
+        folder.rock(NONE, b"\xff\n1 + 2\n"),
+        ends(0, "> > 3\n> \n", &format!("error: {error}"))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn argument_that_is_not_text() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let folder = Folder::new("argument", &[("a.rk", "print(args());")]);
+    let args = ["run", "a.rk"].map(OsStr::new);
+    let args = [args[0], args[1], OsStr::from_bytes(b"b\xff")];
+    assert_eq!(
+        folder.rock(&args, ""),
+        ends(2, "", "error: the argument 'b\u{fffd}' is not text\n")
     );
 }
 
