@@ -10,7 +10,7 @@
 - The built-in function `assert`, which stops the program if its condition is false and shows both sides of a comparison, as in `assertion failed: 5 == 6`
 
 ### Changed
-- Programs run faster: those with loops, arithmetic, calls and changes of arrays, maps and fields take about 2.4 to 5 times fewer processor instructions, and `for` loops gain the most
+- Programs run faster: those with loops, arithmetic, calls, methods and changes of arrays, maps and fields take about 2.4 to 5 times fewer processor instructions, and `for` loops gain the most
 - `s += "a"` and `s.push('a')` add to the end of the string without a copy of it, unless another variable holds the same string, so building a long string takes time in proportion to its length; `s = s + "a"` still copies
 - A new key of a map and `m.remove(k)` no longer move all the keys after it, so filling a large map in any order no longer takes many seconds; a large map takes from 1.5 to 1.8 times as much memory
 

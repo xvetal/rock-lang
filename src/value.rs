@@ -31,7 +31,7 @@ pub enum Value {
     Function(Rc<Function>),
     Closure(Rc<Closure>),
     // The checker makes sure that it never outlives its place.
-    Ref(Rc<Place>),
+    Ref(Place),
 }
 
 // No float is NaN, so every value equals itself.
@@ -74,7 +74,45 @@ pub struct Closure {
 pub struct Place {
     // Counted from the first local of the program, not of a function.
     pub slot: usize,
-    pub path: Vec<Key>,
+    // `None` for the local itself, so that a reference to it takes no memory.
+    path: Option<Rc<Path>>,
+}
+
+// Most places inside a local are one step away, which needs no `Vec`.
+#[derive(Debug, Clone, PartialEq)]
+struct Path {
+    first: Key,
+    rest: Vec<Key>,
+}
+
+impl Place {
+    pub fn local(slot: usize) -> Self {
+        Self { slot, path: None }
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &Key> {
+        let path = self.path.as_deref();
+        let first = path.map(|path| &path.first);
+        first
+            .into_iter()
+            .chain(path.map_or(&[][..], |path| &path.rest))
+    }
+
+    pub fn push(&mut self, key: Key) {
+        match &mut self.path {
+            Some(path) => Rc::make_mut(path).rest.push(key),
+            None => {
+                let rest = Vec::new();
+                self.path = Some(Rc::new(Path { first: key, rest }));
+            }
+        }
+    }
+
+    pub fn pop(&mut self) -> Option<Key> {
+        let path = Rc::make_mut(self.path.as_mut()?);
+        let last = path.rest.pop();
+        last.or_else(|| self.path.take().map(|path| path.first.clone()))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -139,10 +139,7 @@ impl<W: Write> Vm<W> {
                 &Op::GetLocal(slot) => self.stack.push(self.locals[frame.locals + slot].clone()),
                 &Op::GetField { slot, field } => {
                     let value = match &self.locals[frame.locals + slot] {
-                        Value::Ref(place) => {
-                            let place = Rc::clone(place);
-                            self.place(&place).map_err(at)?
-                        }
+                        Value::Ref(place) => self.read(place).map_err(at)?,
                         value => value,
                     };
                     let field = value.field(field).clone();
@@ -234,7 +231,7 @@ impl<W: Write> Vm<W> {
                     let args = self.stack.len() - argc;
                     let mut receiver = self.stack[args].clone();
                     if let Value::Ref(place) = &receiver {
-                        receiver = self.place(place).map_err(at)?.clone();
+                        receiver = self.read(place).map_err(at)?.clone();
                     }
                     let ty = match &receiver {
                         Value::Struct(value) => &value.def.name,
@@ -259,7 +256,7 @@ impl<W: Write> Vm<W> {
                     let args = self.stack.len() - argc;
                     let mut place = None;
                     if let Value::Ref(callee) = &self.stack[args - 1] {
-                        let callee = Place::clone(callee);
+                        let callee = callee.clone();
                         self.stack[args - 1] = self.place(&callee).map_err(at)?.clone();
                         place = Some(callee);
                     }
@@ -788,14 +785,14 @@ impl<W: Write> Vm<W> {
                 }
                 Op::Ref { slot, path } => {
                     let place = self.resolve(frame.locals + slot, path);
-                    self.place(&place).map_err(at)?;
-                    self.stack.push(Value::Ref(Rc::new(place)));
+                    self.read(&place).map_err(at)?;
+                    self.stack.push(Value::Ref(place));
                 }
                 Op::Load => {
                     let Value::Ref(place) = self.pop() else {
                         panic!("the compiler only loads through a reference");
                     };
-                    let value = self.place(&place).map_err(at)?.clone();
+                    let value = self.read(&place).map_err(at)?.clone();
                     self.stack.push(value);
                 }
             }
@@ -840,8 +837,8 @@ impl<W: Write> Vm<W> {
 
     // A key of a map that is missing is put in.
     fn store(&mut self, mut place: Place, value: Value) -> Result<(), RuntimeErrorKind> {
-        if let Some(Key::Entry(_)) = place.path.last() {
-            let Some(Key::Entry(key)) = place.path.pop() else {
+        if let Some(Key::Entry(_)) = place.keys().last() {
+            let Some(Key::Entry(key)) = place.pop() else {
                 unreachable!("matched above");
             };
             let Value::Map(entries) = self.place(&place)? else {
@@ -856,58 +853,48 @@ impl<W: Write> Vm<W> {
 
     // The place that `path` leads to from the local in `slot`, taking the
     // indexes and keys off the stack. A reference on the way, in the local or in a
-    // field, leads to its own place.
+    // field, leads to its own place, so that a returned reference does not lead
+    // into a local of the function.
     fn resolve(&mut self, slot: usize, path: &[Step]) -> Place {
-        let indexes = self.stack.split_off(self.stack.len() - indexes(path));
-        let mut place = match &self.locals[slot] {
-            Value::Ref(place) => Place::clone(place),
-            _ => Place {
-                slot,
-                path: Vec::new(),
-            },
-        };
-        let mut indexes = indexes.iter();
-        place.path.extend(path.iter().map(|step| match step {
-            Step::Index => Key::Index(indexes.next().expect("counted above").as_int()),
-            Step::Key => Key::Entry(indexes.next().expect("counted above").clone()),
-            Step::Field(field) => Key::Field(*field),
-        }));
-        self.follow(place)
-    }
-
-    // `place` with each reference on the way replaced by the place it leads
-    // to, so that a reference to a field that holds one leads past it, and a
-    // returned reference does not lead into a local of the function.
-    fn follow(&self, place: Place) -> Place {
-        let mut followed = Place {
-            slot: place.slot,
-            path: Vec::new(),
-        };
-        for key in place.path {
-            followed.path.push(key);
-            if let Some(Value::Ref(target)) = self.peek(&followed) {
-                followed = Place::clone(target);
+        let first = self.stack.len() - indexes(path);
+        let mut place = Place::local(slot);
+        let mut value = Some(&self.locals[slot]);
+        if let Some(Value::Ref(target)) = value {
+            place = target.clone();
+            value = self.peek(target);
+        }
+        let mut indexes = self.stack[first..].iter();
+        for step in path {
+            let key = match step {
+                Step::Index => Key::Index(indexes.next().expect("counted above").as_int()),
+                Step::Key => Key::Entry(indexes.next().expect("counted above").clone()),
+                Step::Field(field) => Key::Field(*field),
+            };
+            value = value.and_then(|value| value_in(value, &key));
+            if let Some(Value::Ref(target)) = value {
+                place = target.clone();
+                value = self.peek(target);
+            } else {
+                place.push(key);
             }
         }
-        followed
+        self.stack.truncate(first);
+        place
     }
 
     // The value at `place`, if it is there. A missing one is reported when
     // the place is used.
     fn peek(&self, place: &Place) -> Option<&Value> {
+        place.keys().try_fold(&self.locals[place.slot], value_in)
+    }
+
+    // As `place`, but without copies of what is shared.
+    fn read(&self, place: &Place) -> Result<&Value, RuntimeErrorKind> {
         let mut value = &self.locals[place.slot];
-        for key in &place.path {
-            value = match (value, key) {
-                (Value::Array(items), Key::Index(index)) => {
-                    items.get(usize::try_from(*index).ok()?)?
-                }
-                (Value::Map(entries), Key::Entry(key)) => entries.get(key)?,
-                (Value::Struct(value), Key::Field(field)) => &value.fields[*field],
-                (Value::Tuple(items), Key::Field(field)) => &items[*field],
-                _ => return None,
-            };
+        for key in place.keys() {
+            value = value_in(value, key).ok_or_else(|| missing(value, key))?;
         }
-        Some(value)
+        Ok(value)
     }
 
     fn place(&mut self, place: &Place) -> Result<&mut Value, RuntimeErrorKind> {
@@ -930,13 +917,36 @@ impl<W: Write> Vm<W> {
     }
 }
 
+// The value that `key` leads to in `value`, if it is there.
+fn value_in<'a>(value: &'a Value, key: &Key) -> Option<&'a Value> {
+    match (value, key) {
+        (Value::Array(items), Key::Index(index)) => items.get(usize::try_from(*index).ok()?),
+        (Value::Map(entries), Key::Entry(key)) => entries.get(key),
+        (Value::Struct(value), Key::Field(field)) => Some(&value.fields[*field]),
+        (Value::Tuple(items), Key::Field(field)) => Some(&items[*field]),
+        _ => None,
+    }
+}
+
+// The error for a `key` that leads to nothing in `value`.
+fn missing(value: &Value, key: &Key) -> RuntimeErrorKind {
+    match (value, key) {
+        (Value::Array(items), &Key::Index(index)) => RuntimeErrorKind::IndexOutOfBounds {
+            index,
+            len: items.len(),
+        },
+        (Value::Map(_), Key::Entry(key)) => RuntimeErrorKind::KeyNotFound(inner(key)),
+        _ => panic!("the checker only lets arrays, maps, structs and tuples have places inside"),
+    }
+}
+
 // Copies every array, map and struct on the way that another value still
 // shares, so a change through the result is not seen through that value.
 // Each index is checked again, though no call can pass a `&mut` to an
 // array together with a reference into it.
 fn place_in<'a>(locals: &'a mut [Value], place: &Place) -> Result<&'a mut Value, RuntimeErrorKind> {
     let mut value = &mut locals[place.slot];
-    for key in &place.path {
+    for key in place.keys() {
         value = match *key {
             Key::Entry(ref key) => {
                 let Value::Map(entries) = value else {
@@ -977,7 +987,7 @@ fn place_at<'a>(
 ) -> Option<&'a mut Value> {
     let start = match &locals[slot] {
         Value::Ref(place) => {
-            let place = Rc::clone(place);
+            let place = place.clone();
             place_in(locals, &place).ok()?
         }
         _ => &mut locals[slot],
@@ -2401,6 +2411,63 @@ true
                 Ok(Value::Int(2))
             ]
         );
+    }
+
+    #[test]
+    fn references_through_many_places() {
+        let input = "struct In { n: int }
+            impl In { fn inc(&mut self) { self.n += 1; } }
+            struct Out { a: In, xs: [In], m: Map<str, In> }
+            impl Out {
+                fn all(&mut self) {
+                    self.a.inc();
+                    self.xs[1].inc();
+                    self.m[\"k\"].inc();
+                }
+                fn twice(&mut self) { self.all(); self.all(); }
+            }
+            fn last(outs: &mut [Out]) { outs[1].twice(); outs[1].xs[0].inc(); }
+            fn put(m: &mut Map<str, int>, k: str) { m[k] = 5; }
+            let zero = In { n: 0 };
+            let out = Out { a: zero, xs: [zero, zero], m: [\"k\": zero] };
+            let mut outs = [out, out];
+            last(&mut outs);
+            let mut maps = [[\"a\": 1], [\"a\": 1]];
+            put(&mut maps[1], \"b\");
+            let show = |o: Out| print((o.a.n, o.xs[0].n, o.xs[1].n, o.m[\"k\"].n));
+            show(outs[0]); show(outs[1]); show(out);
+            print(maps);";
+        assert_eq!(
+            output(input),
+            "(0, 0, 0, 0)\n(2, 1, 2, 2)\n(0, 0, 0, 0)\n[[\"a\": 1], [\"a\": 1, \"b\": 5]]\n"
+        );
+    }
+
+    #[test]
+    fn references_to_missing_places() {
+        let start = "struct P { xs: [int], m: Map<str, int> }
+            fn inc(n: &mut int) { *n += 1; }
+            fn read(n: &int) { print(*n); }
+            fn f(p: &mut P) {
+                ";
+        let end = "
+            }
+            let mut p = P { xs: [1], m: [\"a\": 1] };
+            f(&mut p);";
+        for (call, expected) in [
+            (
+                "inc(&mut p.xs[1]);",
+                "5:21: index 1 out of bounds for length 1",
+            ),
+            (
+                "read(&p.xs[-1]);",
+                "5:22: index -1 out of bounds for length 1",
+            ),
+            ("inc(&mut p.m[\"b\"]);", "5:21: key not found: \"b\""),
+            ("read(&p.m[\"b\"]);", "5:22: key not found: \"b\""),
+        ] {
+            assert_eq!(error(&format!("{start}{call}{end}")), expected, "{call}");
+        }
     }
 
     // A returned reference is passed on into a variable or an argument and
