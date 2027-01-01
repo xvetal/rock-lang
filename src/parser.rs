@@ -3187,6 +3187,17 @@ fn is_block_like(expr: &Expr) -> bool {
     )
 }
 
+// Whether there is a test with `part` in its name, or a broken one.
+pub fn has_test(tokens: &[Located], part: &str) -> bool {
+    (0..tokens.len()).any(|i| {
+        is_test(&tokens[i..])
+            && match &tokens[i + 1].token {
+                Token::Str(name) => name.contains(part),
+                _ => true,
+            }
+    })
+}
+
 fn is_test(tokens: &[Located]) -> bool {
     matches!(
         tokens,

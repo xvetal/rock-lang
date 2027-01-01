@@ -10,7 +10,7 @@ use crate::parser::{Declared, Names, Parser, Use, UsePath};
 use crate::prelude::{OPTION, RESULT};
 
 // The names of the files of a program, by the `file` of a position. That of
-// the first one, which is run, is empty.
+// the first one, which is run, may be empty.
 #[derive(Debug, Clone, Default)]
 pub struct Files(Vec<String>);
 
@@ -46,30 +46,41 @@ pub struct Session {
     names: Names,
 }
 
-// Reads the modules that `source` of the file at `path` uses, directly or
-// through each other, and makes one program of it and those that `earlier`
-// does not have. `read` gives the source of a module by the folder of the
+// The file that is run, or none of it for a line of the REPL.
+#[derive(Clone, Copy, Default)]
+pub struct Main<'a> {
+    // Where the paths of modules start.
+    pub dir: &'a str,
+    // The path from there.
+    pub file: &'a str,
+    // Its name in messages, which have none if it is empty.
+    pub shown: &'a str,
+}
+
+// Reads the modules that `source` of the file `main` uses, directly or through
+// each other, and makes one program of it and those that `earlier` does not
+// have. `read` gives the source of a module by the folder of the
 // program and the path from there. The warnings are for each `use` that its
 // file does not need, which a line of the REPL cannot know.
 pub fn load(
-    path: &str,
+    main: Main,
     source: String,
     first_id: usize,
     earlier: &Session,
     read: impl Fn(&Path, &Path) -> io::Result<String>,
 ) -> Result<(Program, Session, Vec<Warning>), Vec<String>> {
-    let path = Path::new(path);
-    let dir = path.parent().unwrap_or(Path::new(""));
+    let dir = Path::new(main.dir);
     // A module that uses the main file finds it, as any other, only once.
-    let main = match path.extension() {
-        Some(extension) if extension == EXTENSION => path.file_stem(),
-        _ => None,
+    let module = Path::new(main.file).with_extension("");
+    let words: Vec<_> = module.iter().map(|word| word.to_string_lossy()).collect();
+    let module = match Path::new(main.file).extension() {
+        Some(extension) if extension == EXTENSION => words.join("::"),
+        _ => String::new(),
     };
-    let main = main.map_or(String::new(), |name| name.to_string_lossy().into_owned());
     // The first file is always the one that is run.
-    let mut sources = vec![(main, source)];
+    let mut sources = vec![(module, source)];
     sources.extend(earlier.sources.iter().skip(1).cloned());
-    let mut names = Files(vec![String::new()]);
+    let mut names = Files(vec![main.shown.to_string()]);
     names.0.extend(earlier.files.0.iter().skip(1).cloned());
     let loaded = sources.len();
     // A file may have changed since an earlier line used it.
@@ -261,7 +272,7 @@ pub fn read(dir: &Path, file: &Path) -> io::Result<String> {
     fs::read_to_string(path)
 }
 
-const EXTENSION: &str = "rk";
+pub const EXTENSION: &str = "rk";
 
 pub fn cannot_read(path: &Path, error: &io::Error) -> String {
     format!("cannot read '{}': {error}", path.display())
@@ -384,6 +395,12 @@ mod tests {
     use crate::prelude;
     use crate::vm::Vm;
 
+    const MAIN: Main = Main {
+        dir: "dir",
+        file: "main.rk",
+        shown: "",
+    };
+
     const GEO: (&str, &str) = (
         "geo.rk",
         "pub struct Point { pub x: int, pub y: int }
@@ -441,7 +458,7 @@ pub fn half(a: int, b: int) -> int { a / b }",
         let source = main.to_string();
         let earlier = Session::default();
         let (program, Session { files, .. }, mut warnings) =
-            load("dir/main.rk", source, env.next_id(), &earlier, read)?;
+            load(MAIN, source, env.next_id(), &earlier, read)?;
         let checked = checker::check(&program, env);
         warnings.extend(checked.warnings);
         warnings.sort_by_key(|w| w.pos);
@@ -467,18 +484,24 @@ pub fn half(a: int, b: int) -> int { a / b }",
                 let found = modules.iter().find(|(file, _)| Path::new(file) == path);
                 (found.map(|(_, s)| s.to_string())).ok_or(ErrorKind::NotFound.into())
             };
-            let result = load("", line.to_string(), env.next_id(), &session, read)
-                .map_err(|errors| errors.join("\n"))
-                .and_then(|(program, next, _)| {
-                    let checked = checker::check(&program, &env);
-                    if let Some(e) = checked.errors.first() {
-                        return Err(next.files.located(e.pos, e));
-                    }
-                    let bytecode = compile(&program, &checked.resolved, &scope);
-                    let value = (vm.run(&bytecode)).map_err(|e| next.files.located(e.pos, e))?;
-                    (env, scope, session) = (checked.env, bytecode.scope, next);
-                    Ok(value.to_string())
-                });
+            let result = load(
+                Main::default(),
+                line.to_string(),
+                env.next_id(),
+                &session,
+                read,
+            )
+            .map_err(|errors| errors.join("\n"))
+            .and_then(|(program, next, _)| {
+                let checked = checker::check(&program, &env);
+                if let Some(e) = checked.errors.first() {
+                    return Err(next.files.located(e.pos, e));
+                }
+                let bytecode = compile(&program, &checked.resolved, &scope);
+                let value = (vm.run(&bytecode)).map_err(|e| next.files.located(e.pos, e))?;
+                (env, scope, session) = (checked.env, bytecode.scope, next);
+                Ok(value.to_string())
+            });
             let expected = expected.map(str::to_string).map_err(str::to_string);
             assert_eq!(result, expected, "{line}");
         }
@@ -1500,7 +1523,7 @@ impl Show for int { fn show(&self) -> int { *self } }",
                 (found.map(|(_, s)| s.to_string())).ok_or(ErrorKind::NotFound.into())
             };
             let (_, session, warnings) =
-                load("main.rk", main.to_string(), 1, &Session::default(), read).unwrap();
+                load(MAIN, main.to_string(), 1, &Session::default(), read).unwrap();
             let found: Vec<_> = (warnings.iter())
                 .map(|w| {
                     session
@@ -1613,6 +1636,39 @@ test \"none\" fails \"no\" { geo::half(1, 1); }";
             ]
         );
         assert_eq!(out, "1\n");
+    }
+
+    #[test]
+    fn main_file_in_a_folder() {
+        let files = [
+            (
+                "a/b.rk",
+                "use a::c;\npub fn f() -> int { c::g() }\npub fn h() -> int { 1 }",
+            ),
+            ("a/c.rk", "use a::b;\npub fn g() -> int { b::h() + x }"),
+        ];
+        let main = Main {
+            dir: "dir",
+            file: "a/b.rk",
+            shown: "a/b.rk",
+        };
+        let read = |_: &Path, path: &Path| {
+            let found = files.iter().find(|(file, _)| Path::new(file) == path);
+            (found.map(|(_, s)| s.to_string())).ok_or(ErrorKind::NotFound.into())
+        };
+        let (env, earlier) = (prelude::env(), Session::default());
+        let load = |source: &str| load(main, source.to_string(), env.next_id(), &earlier, read);
+        // `a::b` in `a/c.rk` is the main file, so nothing is declared twice.
+        let (program, session, _) = load(files[0].1).unwrap();
+        let errors = checker::check(&program, &env).errors;
+        let errors: Vec<String> = (errors.iter())
+            .map(|e| session.files.located(e.pos, e))
+            .collect();
+        assert_eq!(errors, ["a/c.rk:2:30: undefined variable: x"]);
+        assert_eq!(
+            load("use a::d;").unwrap_err(),
+            ["a/b.rk:1:5: cannot find 'dir/a/d.rk' or 'dir/a.rk'"]
+        );
     }
 
     #[test]

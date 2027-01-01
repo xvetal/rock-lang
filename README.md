@@ -203,7 +203,7 @@ FAILED  doubles a negative number
 1 passed, 1 failed
 ```
 
-A test fails if anything in it stops it, such as `assert`, `panic` or an index out of bounds, and the others still run. It sees the functions, types and constants of its file, also without `pub`, but not the variables, as `rock test` leaves out the rest of the code. The tests of a module run only with `rock test` of its own file. `rock run` does not run tests, but it reports the errors in them, as `rock check` does. The exit code is 1 if a test fails.
+A test fails if anything in it stops it, such as `assert`, `panic` or an index out of bounds, and the others still run. It sees the functions, types and constants of its file, also without `pub`, but not the variables, as `rock test` leaves out the rest of the code. The tests of a module do not run with those of a program that uses it. `rock run` does not run tests, but it reports the errors in them, as `rock check` does. The exit code is 1 if a test fails.
 
 With `fails` a test passes only if it stops with that error, here without its place:
 
@@ -212,3 +212,24 @@ test "divides by zero" fails "division by zero" {
     print(1 / 0);
 }
 ```
+
+Run only the tests with some text in the name:
+
+```sh
+rock test math.rk negative
+```
+
+or those of all files in a folder and the folders inside it, where `use` starts from the folder that is named:
+
+```sh
+rock test .
+main.rk
+ok      total
+
+shapes/square.rk
+ok      side
+
+2 passed, 0 failed
+```
+
+A module in an inner folder that uses others, as `shapes/square.rk` with `use shapes::circle;`, can be tested only this way, as in `rock test . side`. Files without tests are left out, and `rock check` finds the errors in them.

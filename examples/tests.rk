@@ -29,3 +29,5 @@ test "months of a year have 365 days" {
     for month in 1..=12 { days += days_in(2026, month); }
     assert(days == 365);
 }
+
+test "there is no month 13" fails "no month 13" { days_in(2026, 13); }

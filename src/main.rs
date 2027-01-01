@@ -13,6 +13,7 @@ mod value;
 mod vm;
 
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::panic;
@@ -23,7 +24,7 @@ use std::thread;
 use ast::Program;
 use checker::{CheckError, Env, Resolved, Warning};
 use compiler::Scope;
-use modules::{Files, Session};
+use modules::{Files, Main, Session};
 use value::Value;
 use vm::Vm;
 
@@ -49,15 +50,19 @@ fn cli() -> ExitCode {
         }
         [_, cmd, path, args @ ..] if cmd == "run" => report(run_file(path, args)),
         [_, cmd, path] if cmd == "check" => {
-            report(check_file(path, &prelude::env()).map(|_| Value::Unit))
+            report(check_file(main_file(path), &prelude::env()).map(|_| Value::Unit))
         }
-        [_, cmd, path] if cmd == "test" => match test_file(path) {
-            Ok(true) => ExitCode::SUCCESS,
-            Ok(false) => ExitCode::FAILURE,
-            Err(errors) => report(Err(errors)),
-        },
+        [_, cmd, path, part @ ..] if cmd == "test" && part.len() < 2 => {
+            match test(path, part.first().map_or("", String::as_str)) {
+                Ok(true) => ExitCode::SUCCESS,
+                Ok(false) => ExitCode::FAILURE,
+                Err(errors) => report(Err(errors)),
+            }
+        }
         _ => {
-            eprintln!("usage: rock [run <file> [<arg>...] | check <file> | test <file>]");
+            eprintln!(
+                "usage: rock [run <file> [<arg>...] | check <file> | test <file or folder> [<part of a name>]]"
+            );
             ExitCode::from(2)
         }
     }
@@ -96,48 +101,108 @@ fn run_file(path: &str, args: &[String]) -> Result<Value, Errors> {
         .input(|line| io::stdin().read_line(line))
         .args(args);
     let (env, scope) = prelude::load(&mut vm);
-    let (program, resolved, files) = check_file(path, &env)?;
+    let (program, resolved, files) = check_file(main_file(path), &env)?;
     let bytecode = compiler::compile(&program, &resolved, &scope);
     let value = (vm.run(&bytecode)).map_err(|e| files.located(e.pos, e))?;
     Ok(value)
 }
 
-// Whether all the tests in the file pass.
-fn test_file(path: &str) -> Result<bool, Errors> {
-    let mut vm = Vm::new(io::stdout()).input(|line| io::stdin().read_line(line));
-    let (env, scope) = prelude::load(&mut vm);
-    let (program, resolved, files) = check_file(path, &env)?;
-    let (setup, tests) = compiler::compile_tests(program, &resolved, &scope);
-    vm.run(&setup).map_err(|e| files.located(e.pos, e))?;
-    if tests.is_empty() {
+// Runs the tests with `part` in their names of a file, or of all files in a
+// folder, and tells whether nothing is wrong.
+fn test(path: &str, part: &str) -> Result<bool, Errors> {
+    let (mut passed, mut failed, mut broken) = (0, 0, 0);
+    if Path::new(path).is_dir() {
+        for file in testing::files(Path::new(path))? {
+            let source = fs::read_to_string(Path::new(path).join(&file));
+            // That a file cannot be read is an error below.
+            if source.is_ok_and(|source| !testing::has_test(&source, part)) {
+                continue;
+            }
+            let file = file.to_string_lossy();
+            let main = Main {
+                dir: path,
+                file: &file,
+                shown: &file,
+            };
+            println!("{file}");
+            match test_file(main, part) {
+                Ok((ok, bad)) => {
+                    passed += ok;
+                    failed += bad;
+                }
+                Err(errors) => {
+                    let _ = report(Err(errors));
+                    broken += 1;
+                }
+            }
+            println!();
+        }
+    } else {
+        let main = Main {
+            shown: path,
+            ..main_file(path)
+        };
+        (passed, failed) = test_file(main, part)?;
+    }
+    if passed + failed + broken == 0 {
+        if !part.is_empty() {
+            return Err(format!("no tests with {part:?} in the name").into());
+        }
         println!("no tests");
         return Ok(true);
     }
-    let mut failed = 0;
-    for test in &tests {
+    let broken_files = match broken {
+        0 => String::new(),
+        1 => ", 1 file with errors".to_string(),
+        n => format!(", {n} files with errors"),
+    };
+    println!("{passed} passed, {failed} failed{broken_files}");
+    Ok(failed + broken == 0)
+}
+
+// How many tests pass and how many fail.
+fn test_file(main: Main, part: &str) -> Result<(usize, usize), Errors> {
+    let mut vm = Vm::new(io::stdout()).input(|line| io::stdin().read_line(line));
+    let (env, scope) = prelude::load(&mut vm);
+    let (program, resolved, files) = check_file(main, &env)?;
+    let (setup, tests) = compiler::compile_tests(program, &resolved, &scope);
+    vm.run(&setup).map_err(|e| files.located(e.pos, e))?;
+    let (mut passed, mut failed) = (0, 0);
+    for test in tests.iter().filter(|test| test.name.contains(part)) {
         let name = &test.name;
         let Some((pos, message)) = test.problem(vm.run(&test.bytecode).err()) else {
             println!("ok      {name}");
+            passed += 1;
             continue;
         };
+        let message = files.located(pos, format!("{pos}: {message}"));
+        println!("FAILED  {name}");
+        for line in message.lines() {
+            println!("        {line}");
+        }
         failed += 1;
-        let message = format!("{pos}: {message}").replace('\n', "\n        ");
-        let message = match pos.file {
-            0 => format!("{path}:{message}"),
-            _ => files.located(pos, message),
-        };
-        println!("FAILED  {name}\n        {message}");
     }
-    println!("{} passed, {failed} failed", tests.len() - failed);
-    Ok(failed == 0)
+    Ok((passed, failed))
+}
+
+// A file with the modules in its own folder.
+fn main_file(path: &str) -> Main<'_> {
+    let dir = Path::new(path).parent().and_then(Path::to_str);
+    let file = Path::new(path).file_name().and_then(OsStr::to_str);
+    Main {
+        dir: dir.unwrap_or(""),
+        file: file.unwrap_or(path),
+        shown: "",
+    }
 }
 
 // The whole file is known, so top-level variables get their warnings too.
-fn check_file(path: &str, env: &Env) -> Result<(Program, Resolved, Files), Errors> {
-    let source = fs::read_to_string(path).map_err(|e| modules::cannot_read(Path::new(path), &e))?;
+fn check_file(main: Main, env: &Env) -> Result<(Program, Resolved, Files), Errors> {
+    let path = Path::new(main.dir).join(main.file);
+    let source = fs::read_to_string(&path).map_err(|e| modules::cannot_read(&path, &e))?;
     let earlier = Session::default();
     let (program, Session { files, .. }, mut warnings) =
-        modules::load(path, source, env.next_id(), &earlier, modules::read)?;
+        modules::load(main, source, env.next_id(), &earlier, modules::read)?;
     let checked = checker::check(&program, env);
     warnings.extend(checked.warnings);
     warnings.extend(checker::finish(&checked.env));
@@ -199,8 +264,13 @@ fn run(
     session: &mut Session,
     line: &str,
 ) -> Result<Value, Errors> {
-    let (program, next, _) =
-        modules::load("", line.to_string(), env.next_id(), session, modules::read)?;
+    let (program, next, _) = modules::load(
+        Main::default(),
+        line.to_string(),
+        env.next_id(),
+        session,
+        modules::read,
+    )?;
     let mut tests = program.tests().map(|test| test.function.pos);
     if let Some(pos) = tests.find(|pos| pos.file == 0) {
         return Err(format!("{pos}: tests can only be in a file").into());
