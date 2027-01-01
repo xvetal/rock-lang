@@ -322,6 +322,7 @@ fn ways<'p>(
         PatternKind::Int(_)
         | PatternKind::Range(..)
         | PatternKind::Const(_)
+        | PatternKind::CharRange(..)
         | PatternKind::ConstRange { .. }
         | PatternKind::Bool(_)
         | PatternKind::Str(_)
@@ -937,6 +938,16 @@ impl<'a> Compiler<'a> {
                         }
                         checks
                     }
+                    PatternKind::CharRange(first, last) => {
+                        let mut checks = Vec::new();
+                        if *first > '\0' {
+                            checks.push(vec![Op::Char(*first), Op::Binary(BinaryOp::Ge)]);
+                        }
+                        if *last < char::MAX {
+                            checks.push(vec![Op::Char(*last), Op::Binary(BinaryOp::Le)]);
+                        }
+                        checks
+                    }
                     PatternKind::Const(value) => {
                         vec![vec![self.pattern_value(value), Op::Binary(BinaryOp::Eq)]]
                     }
@@ -993,12 +1004,13 @@ impl<'a> Compiler<'a> {
         to_next
     }
 
-    // An int or a constant in a pattern.
+    // An int, a character or a constant in a pattern.
     fn pattern_value(&self, value: &Expr) -> Op {
         match &value.kind {
             ExprKind::Int(n) => Op::Int(*n),
+            ExprKind::Char(c) => Op::Char(*c),
             ExprKind::Var(name) => self.lookup(name).expect(RESOLVED),
-            _ => unreachable!("a pattern has only ints and constants"),
+            _ => unreachable!("a pattern has only ints, characters and constants"),
         }
     }
 

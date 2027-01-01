@@ -12,7 +12,7 @@ pub enum Pat {
     // A variant by its index, or `false` and `true` as 0 and 1, with what
     // its fields match.
     Case(usize, Vec<Pat>),
-    // Ints from the first to the second.
+    // Ints from the first to the second, or characters by their places.
     Range(i64, i64),
     // A str, by its text.
     Literal(String),
@@ -28,6 +28,27 @@ impl Pat {
     // What a pattern with an error matches, so that later arms are not
     // reported as unreachable because of it.
     pub const NOTHING: Pat = Pat::Or(Vec::new());
+
+    pub fn chars(first: char, last: char) -> Pat {
+        Pat::Range(place(first), place(last))
+    }
+}
+
+// The codes from 0xd800 to 0xdfff belong to no character, so those after them
+// move down. Otherwise a `match` would have to cover the gap.
+const GAP: u32 = 0xd800;
+const GAP_SIZE: u32 = 0x800;
+
+// The place of `c` among all characters.
+fn place(c: char) -> i64 {
+    let code = u32::from(c);
+    i64::from(if code < GAP { code } else { code - GAP_SIZE })
+}
+
+fn char_at(place: i64) -> char {
+    let place = u32::try_from(place).expect("the place of a character");
+    let code = if place < GAP { place } else { place + GAP_SIZE };
+    char::from_u32(code).expect("the place of a character")
 }
 
 // A value that no arm matches, as an error message shows it. `_` stands for
@@ -213,6 +234,9 @@ impl<F: Fn(&Type) -> Option<Cases>> Search<F> {
         if ty == &Type::Int {
             return self.range(rows, i64::MIN, i64::MAX, tail, types);
         }
+        if ty == &Type::Char {
+            return self.range(rows, 0, place(char::MAX), tail, types);
+        }
         let mut found = Vec::new();
         let Some(cases) = (self.cases)(ty) else {
             let mut literals = Vec::new();
@@ -261,7 +285,8 @@ impl<F: Fn(&Type) -> Option<Cases>> Search<F> {
     // The values that ints from `least` to `greatest` followed by `tail`
     // match and `rows` do not. The ints are split where the ranges of rows
     // start and end, so each part is either inside a range or outside it,
-    // and the rows that cover a part are searched with it as a case.
+    // and the rows that cover a part are searched with it as a case. Characters
+    // that no range has are only `_`, as a list of them would be hard to read.
     fn range(
         &mut self,
         rows: &[Vec<Pat>],
@@ -280,17 +305,34 @@ impl<F: Fn(&Type) -> Option<Cases>> Search<F> {
         starts.retain(|&start| least <= start && start <= greatest);
         starts.sort_unstable();
         starts.dedup();
+        let chars = types[0] == Type::Char;
+        let mut others = None;
         let mut found = Vec::new();
         for (i, &start) in starts.iter().enumerate() {
             let end = starts.get(i + 1).map_or(greatest, |next| next - 1);
             let part = Pat::Range(start, end);
+            let in_range =
+                |row: &Vec<Pat>| matches!(row[0], Pat::Range(a, b) if a <= start && end <= b);
+            if chars && !rows.iter().any(in_range) {
+                others = Some(specialize(rows, &part, 0));
+                continue;
+            }
             let rows = specialize(rows, &part, 0);
             let witnesses = self.witnesses(&rows, tail, &types[1..], false);
             if (start, end) == (i64::MIN, i64::MAX) {
                 found.extend(prepend(&Witness::Any, witnesses));
             } else {
-                found.extend(rebuild(witnesses, &range_text(start, end), &[], 0));
+                let text = if chars {
+                    char_range_text(start, end)
+                } else {
+                    range_text(start, end)
+                };
+                found.extend(rebuild(witnesses, &text, &[], 0));
             }
+        }
+        if let Some(rows) = others {
+            let witnesses = self.witnesses(&rows, tail, &types[1..], false);
+            found.extend(prepend(&Witness::Any, witnesses));
         }
         found
     }
@@ -303,6 +345,15 @@ fn range_text(least: i64, greatest: i64) -> String {
         (i64::MIN, _) => format!("..={greatest}"),
         (_, i64::MAX) => format!("{least}.."),
         _ => format!("{least}..={greatest}"),
+    }
+}
+
+fn char_range_text(first: i64, last: i64) -> String {
+    let (first, last) = (char_at(first), char_at(last));
+    if first == last {
+        format!("{first:?}")
+    } else {
+        format!("{first:?}..={last:?}")
     }
 }
 

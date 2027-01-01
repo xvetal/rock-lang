@@ -2329,7 +2329,12 @@ impl Parser {
         if constant
             || matches!(
                 self.peek(),
-                Token::Int(_) | Token::Float(_) | Token::Minus | Token::DotDot | Token::DotDotEq
+                Token::Int(_)
+                    | Token::Float(_)
+                    | Token::Char(_)
+                    | Token::Minus
+                    | Token::DotDot
+                    | Token::DotDotEq
             )
         {
             let kind = self.value_pattern()?;
@@ -2337,7 +2342,6 @@ impl Parser {
         }
         let kind = match self.advance() {
             Token::Str(s) => PatternKind::Str(s),
-            Token::Char(c) => PatternKind::Char(c),
             Token::True => PatternKind::Bool(true),
             Token::False => PatternKind::Bool(false),
             Token::SelfType if self.peek() == &Token::ColonColon => {
@@ -2500,8 +2504,8 @@ impl Parser {
         })
     }
 
-    // An int or a constant, or a range of ints: `a..=b`, `a..b`, `a..`,
-    // `..=b` or `..b`, where a constant can be `a` or `b`.
+    // An int, a character or a constant, or a range of them: `a..=b`, `a..b`,
+    // `a..`, `..=b` or `..b`.
     fn value_pattern(&mut self) -> Result<PatternKind, ParseError> {
         let pos = self.peek_pos();
         let start = match self.peek() {
@@ -2515,13 +2519,16 @@ impl Parser {
                 let value = start.expect("a pattern without '..' has a start");
                 return Ok(match value.kind {
                     ExprKind::Int(n) => PatternKind::Int(n),
+                    ExprKind::Char(c) => PatternKind::Char(c),
                     _ => PatternKind::Const(value),
                 });
             }
         };
         self.advance();
         let end = match self.peek() {
-            Token::Int(_) | Token::Float(_) | Token::Minus => Some(self.pattern_value()?),
+            Token::Int(_) | Token::Float(_) | Token::Char(_) | Token::Minus => {
+                Some(self.pattern_value()?)
+            }
             _ if self.constant_ahead() => Some(self.pattern_value()?),
             _ if start.is_some() && !inclusive => None,
             _ => {
@@ -2533,6 +2540,22 @@ impl Parser {
                 .at(end_pos));
             }
         };
+        let char = |end: &Option<Box<Expr>>, open| match end.as_ref().map(|end| &end.kind) {
+            Some(ExprKind::Char(c)) => Some(*c),
+            Some(_) => None,
+            None => Some(open),
+        };
+        if let (Some(first), Some(last)) = (char(&start, '\0'), char(&end, char::MAX)) {
+            let last = if inclusive || end.is_none() {
+                Some(last)
+            } else {
+                ('\0'..last).next_back()
+            };
+            return match last {
+                Some(last) if first <= last => Ok(PatternKind::CharRange(first, last)),
+                _ => Err(ParseErrorKind::EmptyRange.at(pos)),
+            };
+        }
         let int = |end: &Option<Box<Expr>>, open| match end.as_ref().map(|end| &end.kind) {
             Some(ExprKind::Int(n)) => Some(*n),
             Some(_) => None,
@@ -2569,12 +2592,15 @@ impl Parser {
         self.is_constant(name) || name.contains("::") && !self.names.iter().any(known)
     }
 
-    // An int or the name of a constant in a pattern.
+    // An int, a character or the name of a constant in a pattern.
     fn pattern_value(&mut self) -> Result<Box<Expr>, ParseError> {
         let pos = self.peek_pos();
         let kind = if self.constant_ahead() {
             let name = self.any_ident("constant name")?;
             ExprKind::Var(self.value_name(name))
+        } else if let &Token::Char(c) = self.peek() {
+            self.advance();
+            ExprKind::Char(c)
         } else {
             ExprKind::Int(self.pattern_int()?)
         };
@@ -5726,6 +5752,32 @@ mod tests {
             parse("match x { 0..10 | 100.. => 1 }"),
             Ok(match_expr(var("x"), vec![(or, int(1))]))
         );
+    }
+
+    #[test]
+    fn char_range_patterns() {
+        for (source, first, last) in [
+            ("'a'..='z'", 'a', 'z'),
+            ("'a'..'z'", 'a', 'y'),
+            ("'a'..", 'a', char::MAX),
+            ("..='z'", '\0', 'z'),
+            ("..'z'", '\0', 'y'),
+            (r"..'\u{e000}'", '\0', '\u{d7ff}'),
+        ] {
+            let kind = PatternKind::CharRange(first, last);
+            assert_eq!(
+                parse(&format!("match x {{ {source} => 1 }}")),
+                Ok(match_expr(var("x"), vec![(kind, int(1))])),
+                "{source}"
+            );
+        }
+        for source in ["'z'..='a'", "'a'..'a'", r"..'\0'"] {
+            assert_eq!(
+                errors(&format!("match x {{ {source} => 1 }}"))[0],
+                "1:11: range pattern matches no value",
+                "{source}"
+            );
+        }
     }
 
     #[test]

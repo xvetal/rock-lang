@@ -65,7 +65,7 @@ impl Parser {
             Some('{') => self.nested(true),
             Some('[') => self.nested(false),
             Some('"') => Ok(Json::Str(self.string()?)),
-            Some(c) if c == '-' || c.is_digit() => self.number(),
+            Some('-' | '0'..='9') => self.number(),
             Some('t') => self.word("true", Json::Bool(true)),
             Some('f') => self.word("false", Json::Bool(false)),
             Some('n') => self.word("null", Json::Null),

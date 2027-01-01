@@ -1161,8 +1161,9 @@ pub fn check(program: &Program, env: &Env) -> Checked {
 fn end_text(value: &Expr) -> String {
     match &value.kind {
         ExprKind::Int(n) => n.to_string(),
+        ExprKind::Char(c) => format!("{c:?}"),
         ExprKind::Var(name) => name.clone(),
-        _ => unreachable!("a pattern has only ints and constants"),
+        _ => unreachable!("a pattern has only ints, characters and constants"),
     }
 }
 
@@ -4113,16 +4114,25 @@ impl<'a> Checker<'a> {
                 found
             }
             PatternKind::ConstRange { start, end, .. } => {
-                for value in start.iter().chain(end) {
-                    let found = self.expr(value);
-                    self.expect(&Type::Int, &found, value.pos);
+                let ends: Vec<(Type, Pos)> = (start.iter().chain(end))
+                    .map(|value| (self.expr(value), value.pos))
+                    .collect();
+                let found = match ends[0].0 {
+                    Type::Char => Type::Char,
+                    _ => Type::Int,
+                };
+                for (end, pos) in &ends {
+                    self.expect(&found, end, *pos);
                 }
-                Type::Int
+                if ends.iter().any(|(end, _)| end != &found) {
+                    return Pat::NOTHING;
+                }
+                found
             }
             PatternKind::Int(_) | PatternKind::Range(..) => Type::Int,
             PatternKind::Bool(_) => Type::Bool,
             PatternKind::Str(_) => Type::Str,
-            PatternKind::Char(_) => Type::Char,
+            PatternKind::Char(_) | PatternKind::CharRange(..) => Type::Char,
         };
         self.expect(ty, &found, pos);
         match &pattern.kind {
@@ -4131,7 +4141,8 @@ impl<'a> Checker<'a> {
             PatternKind::Int(n) => Pat::Range(*n, *n),
             PatternKind::Range(least, greatest) => Pat::Range(*least, *greatest),
             PatternKind::Str(s) => Pat::Literal(quote(s)),
-            PatternKind::Char(c) => Pat::Literal(format!("{c:?}")),
+            PatternKind::Char(c) => Pat::chars(*c, *c),
+            PatternKind::CharRange(first, last) => Pat::chars(*first, *last),
             PatternKind::Const(value) => Pat::Constant(end_text(value)),
             PatternKind::ConstRange {
                 start,
@@ -6559,6 +6570,53 @@ fn g() -> Option<bool> {{ let x: str = \"1\".to_int()?; Option::None }}"
                 "1:25: constant B needs its own value"
             ]
         );
+    }
+
+    #[test]
+    fn char_range_patterns() {
+        for (code, expected) in [
+            (
+                "match 'b' { 'a'..=5 => 1, _ => 2 }",
+                "1:19: expected char, found int",
+            ),
+            (
+                "match 'b' { 5..='a' => 1, _ => 2 }",
+                "1:17: expected int, found char",
+            ),
+            (
+                "match 5 { 'a'..='z' => 1, _ => 2 }",
+                "1:11: expected int, found char",
+            ),
+            (
+                "const A: char = 'a'; match 'b' { A..=5 => 1, _ => 2 }",
+                "1:38: expected char, found int",
+            ),
+            (
+                "match 'b' { ..='b' => 1, 'd'.. => 2 }",
+                "1:1: match is not exhaustive: add a _ arm",
+            ),
+            (
+                "match ('b', true) { ('a'..='z', true) => 1, ('m', _) => 2, (_, true) => 3 }",
+                "1:1: match is not exhaustive: ('a'..='l', false), ('n'..='z', false), (_, false) are not covered",
+            ),
+        ] {
+            assert_eq!(errors(code), [expected], "{code}");
+        }
+        for (code, expected) in [
+            (
+                "match 'b' { 'a'..='y' => 1, 'b' => 2, _ => 3 }",
+                Some("1:29: unreachable pattern"),
+            ),
+            ("match 'b' { 'a'..='y' => 1, 'y'..='z' => 2, _ => 3 }", None),
+            (r"match 'b' { ..='\u{d7ff}' => 1, '\u{e000}'.. => 2 }", None),
+            (
+                r"match 'b' { ..='\u{d7ff}' => 1, '\u{e000}'.. => 2, _ => 3 }",
+                Some("1:52: unreachable pattern"),
+            ),
+        ] {
+            let found = warnings(code);
+            assert_eq!(found, Vec::from_iter(expected), "{code}");
+        }
     }
 
     #[test]

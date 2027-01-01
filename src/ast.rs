@@ -362,8 +362,11 @@ pub enum PatternKind {
     Range(i64, i64),
     // The name of a constant, which matches its value.
     Const(Box<Expr>),
-    // A range with a constant at one of its ends, or at both. Its ints are
-    // known only when the program runs.
+    // `'a'..='z'` and such, by the first and the last of its characters.
+    CharRange(char, char),
+    // A range with a constant at one of its ends, or at both, whose values are
+    // known only when the program runs, or with ends of different types, which
+    // is an error.
     ConstRange {
         start: Option<Box<Expr>>,
         end: Option<Box<Expr>>,

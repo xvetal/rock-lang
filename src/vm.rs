@@ -4473,6 +4473,29 @@ Ok("y\n")
     }
 
     #[test]
+    fn char_range_patterns() {
+        assert_eq!(
+            output(
+                r#"const LAST: char = 'f';
+                 fn kind(c: char) -> int {
+                     match c {
+                         '0'..='9' => 0,
+                         'a'..=LAST | '_' => 1,
+                         'g'..'z' => 2,
+                         ..' ' => 3,
+                         '\u{400}'.. => 4,
+                         _ => 5,
+                     }
+                 }
+                 print(map("/09:`af_gyz\n\0 \u{3ff}\u{400}\u{10ffff}".chars(), kind));
+                 if let Some(c @ 'a'..='z') = Some('q') { print(c); }
+                 print(match '\u{e000}' { ..='\u{d7ff}' => 1, '\u{e000}'.. => 2 });"#
+            ),
+            "[5, 0, 0, 5, 5, 1, 1, 1, 2, 2, 5, 3, 3, 5, 5, 4, 4]\nq\n2\n"
+        );
+    }
+
+    #[test]
     fn constants_in_patterns() {
         assert_eq!(
             output(
