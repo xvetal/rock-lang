@@ -3274,6 +3274,22 @@ true
         );
     }
 
+    // Each closure has its own copy, also of a variable that it never reads.
+    #[test]
+    fn closures_that_only_assign() {
+        assert_eq!(
+            output(
+                r#"let mut n = 1; let mut s = "a"; let (mut a, mut b) = (1, 2);
+                 let mut set = || { n = 5; };
+                 let mut add = || { n += 1; s += "b"; };
+                 let mut swap = || { let mut inner = || { (a, b) = (3, 4); }; inner(); };
+                 set(); add(); add(); swap();
+                 print((n, s, a, b));"#
+            ),
+            "(1, \"a\", 1, 2)\n"
+        );
+    }
+
     #[test]
     fn closures_returned() {
         assert_eq!(

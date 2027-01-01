@@ -2582,6 +2582,7 @@ impl<'a> Checker<'a> {
         let mut locals: Vec<Local> = (self.locals[..outer].iter())
             .map(|local| Local {
                 used: false,
+                assigned: false,
                 ..local.clone()
             })
             .collect();
@@ -2644,8 +2645,8 @@ impl<'a> Checker<'a> {
             // A copy can only change if the variable is `mut`, so it needs
             // to be.
             local.assigned |= copy.assigned;
-            if copy.used {
-                local.used = true;
+            local.used |= copy.used;
+            if copy.used || copy.assigned {
                 captures.push((local.name.clone(), local.ty.clone()));
             }
         }
