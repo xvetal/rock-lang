@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use crate::ast::written;
 use crate::chunk::Function;
-use crate::lexer::{Base, Fill, Format, write_float};
+use crate::lexer::{Base, Fill, Format, quote, write_float};
 use crate::prelude::short_name;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -362,7 +362,7 @@ fn write_named(
 // Quotes keep `["a, b"]` apart from `["a", "b"]`, and `['1']` from `[1]`.
 fn write_inner(f: &mut fmt::Formatter, value: &Value) -> fmt::Result {
     match value {
-        Value::Str(s) => write!(f, "{s:?}"),
+        Value::Str(s) => write!(f, "{}", quote(s)),
         Value::Char(c) => write!(f, "{c:?}"),
         _ => write!(f, "{value}"),
     }

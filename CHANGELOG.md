@@ -18,6 +18,7 @@
 - Patterns, functions and strings with `{expr}` inside each other deeper than 256 no longer crash `rock` but are an error, as in other code: `nesting is too deep, the limit is 256`
 - A closure that assigns to a variable around it but never reads it, as in `|| { n += 1; }`, no longer crashes `rock`
 - Values nested very deep, such as a linked list of a million nodes, no longer crash `rock` when they are dropped, compared or printed
+- A `{` in a string inside another value is printed as it is written in code, so `print(["\{x}"])` prints `["\{x}"]` and not `["{x}"]`
 
 ## [0.41.0] - 2027-01-01
 

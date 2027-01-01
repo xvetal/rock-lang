@@ -95,15 +95,12 @@ impl fmt::Display for Token {
         match self {
             Token::Int(n) => write!(f, "{n}"),
             Token::Float(x) => write_float(f, *x),
-            Token::Str(s) => write!(f, "{s:?}"),
+            Token::Str(s) => write!(f, "{}", quote(s)),
             Token::Interp(pieces) => {
                 write!(f, "\"")?;
                 for piece in pieces {
                     match piece {
-                        Piece::Text(s) => {
-                            let quoted = format!("{s:?}");
-                            write!(f, "{}", quoted[1..quoted.len() - 1].replace('{', "\\{"))?;
-                        }
+                        Piece::Text(s) => write!(f, "{}", escape(s))?,
                         Piece::Code(tokens) => {
                             let code: Vec<String> = (tokens.iter())
                                 .filter(|t| t.token != Token::Eof)
@@ -694,6 +691,21 @@ fn exponent(chars: &mut Peekable<Chars>, pos: &mut Pos) -> Result<String, String
         return Err(format!("{pos}: expected digits after 'e'"));
     }
     Ok(format!("e{sign}{text}"))
+}
+
+// Writes a string as a literal.
+pub fn quote(s: &str) -> String {
+    format!("\"{}\"", escape(s))
+}
+
+// `s` as it is written between quotes. A `{` of `s` gets a `\`, unlike the one
+// in an escape such as `\u{1b}`.
+fn escape(s: &str) -> String {
+    let parts = s.split('{').map(|part| {
+        let quoted = format!("{part:?}");
+        quoted[1..quoted.len() - 1].to_string()
+    });
+    parts.collect::<Vec<_>>().join("\\{")
 }
 
 // Writes a float as a literal, which always has a dot.
@@ -1509,6 +1521,9 @@ mod tests {
     fn interpolation_counts_braces() {
         let token = &tokens(r#""{ {1} } }""#).unwrap()[0];
         assert_eq!(token.to_string(), r#""{{ 1 } } }""#);
+        for text in [r#""\{x} \u{1b}""#, r#""\{\u{1b}{x }""#] {
+            assert_eq!(tokens(text).unwrap()[0].to_string(), text);
+        }
     }
 
     #[test]

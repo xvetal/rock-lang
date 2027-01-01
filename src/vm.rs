@@ -3393,6 +3393,8 @@ true
         for array in [
             r"['\r', '\0', '\u{1b}', '\u{200b}']",
             r#"["a\r\n\0\u{7f}", "\\u"]"#,
+            r#"["\{x}", "\\\{\{}\u{1b}"]"#,
+            "['{', '}']",
         ] {
             assert_eq!(output(&format!("print({array});")), format!("{array}\n"));
         }

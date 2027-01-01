@@ -7,7 +7,7 @@ use crate::ast::{
     Target, Type, UnaryOp, is_builtin_trait, is_call, name_id, part_of, qualified_name, written,
 };
 use crate::coverage::{Case, Cases, Pat, Search, Witness};
-use crate::lexer::{Base, Fill, Pos};
+use crate::lexer::{Base, Fill, Pos, quote};
 use crate::prelude::{
     APPEND_FILE, ARGS, ASSERT, CLOCK, EPRINT, EXISTS, EXIT, IS_DIR, LIST_DIR, MAKE_DIR, NOW,
     OPTION, PANIC, PRINT, RANDOM_SEED, READ_FILE, READ_LINE, REMOVE_DIR, REMOVE_FILE, RENAME,
@@ -302,7 +302,7 @@ impl fmt::Display for CheckErrorKind {
             }
             CheckErrorKind::DuplicateFunction(name) => write!(f, "duplicate function: {name}"),
             CheckErrorKind::DuplicateTest(name) => {
-                write!(f, "test {name:?} is already defined")
+                write!(f, "test {} is already defined", quote(name))
             }
             CheckErrorKind::Mismatch { expected, found } => {
                 write!(f, "expected {expected}, found {found}")
@@ -4130,7 +4130,7 @@ impl<'a> Checker<'a> {
             PatternKind::Bool(b) => Pat::Case(usize::from(*b), Vec::new()),
             PatternKind::Int(n) => Pat::Range(*n, *n),
             PatternKind::Range(least, greatest) => Pat::Range(*least, *greatest),
-            PatternKind::Str(s) => Pat::Literal(format!("{s:?}")),
+            PatternKind::Str(s) => Pat::Literal(quote(s)),
             PatternKind::Char(c) => Pat::Literal(format!("{c:?}")),
             PatternKind::Const(value) => Pat::Constant(end_text(value)),
             PatternKind::ConstRange {
