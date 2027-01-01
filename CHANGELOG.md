@@ -15,6 +15,7 @@
 - `rock` no longer crashes when nothing reads its output any more, as after `rock test . | head -1`, but ends with the error `cannot write output: broken pipe`
 - Patterns, functions and strings with `{expr}` inside each other deeper than 256 no longer crash `rock` but are an error, as in other code: `nesting is too deep, the limit is 256`
 - A closure that assigns to a variable around it but never reads it, as in `|| { n += 1; }`, no longer crashes `rock`
+- Values nested very deep, such as a linked list of a million nodes, no longer crash `rock` when they are dropped, compared or printed
 
 ## [0.41.0] - 2027-01-01
 

@@ -188,6 +188,19 @@ fn argument_that_is_not_text() {
     );
 }
 
+#[test]
+fn long_list() {
+    let source = "enum List { End, Node(int, [List]) }
+        fn list(n: int) -> List {
+            let mut l = List::End;
+            for i in 0..n { l = List::Node(i, [l]); }
+            l
+        }
+        print(list(300000) == list(300000));";
+    let folder = Folder::new("list", &[("a.rk", source)]);
+    assert_eq!(folder.rock(&["run", "a.rk"], ""), ends(0, "true\n", ""));
+}
+
 // As after `rock test . | head -1`, when `head` has ended.
 #[test]
 fn streams_that_nothing_reads() {

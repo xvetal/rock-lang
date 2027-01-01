@@ -30,9 +30,10 @@ use runtime::{RuntimeError, RuntimeErrorKind};
 use value::Value;
 use vm::Vm;
 
-// The parser limits nesting, but at that limit a debug build needs about 5 MB
-// of stack, too close to the 8 MB main thread.
-const STACK_SIZE: usize = 64 * 1024 * 1024;
+// Values are dropped, compared and printed recursively, and a list of a million
+// nodes, each inside the one before it, needs hundreds of MB. The system only
+// gives the memory that is used.
+const STACK_SIZE: usize = 1024 * 1024 * 1024;
 
 // Unlike `println!` and `eprintln!`, these do not panic if nothing reads what
 // they write, as after `rock test . | head -1`. Without the error stream, the
