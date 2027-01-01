@@ -1,5 +1,9 @@
 use std::{fmt, iter::Peekable, str::Chars};
 
+// The lexer, parser, checker and compiler handle nesting recursively, so it is
+// limited.
+pub const MAX_DEPTH: usize = 256;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Token {
     Int(u64),
@@ -334,15 +338,17 @@ pub fn tokenize_file(input: &str, file: usize) -> Result<Vec<Located>, String> {
         line: 1,
         col: 1,
     };
-    lex(&mut chars, &mut pos, None)
+    lex(&mut chars, &mut pos, None, 0)
 }
 
 // Reads tokens up to the end of the input or, in the `{expr}` of a string
-// that starts at `string`, up to the `}` that closes it.
+// that starts at `string`, up to the `}` that closes it. `depth` counts the
+// strings around it.
 fn lex(
     chars: &mut Peekable<Chars>,
     pos: &mut Pos,
     string: Option<Pos>,
+    depth: usize,
 ) -> Result<Vec<Located>, String> {
     let mut tokens = Vec::new();
     let mut end = *pos;
@@ -457,7 +463,7 @@ fn lex(
                 }
             }
             '.' => Token::Dot,
-            '"' => self::string(chars, pos, start)?,
+            '"' => self::string(chars, pos, start, depth)?,
             '\'' => Token::Char(char_literal(chars, pos, start)?),
             '0'..='9' => {
                 let mut text = String::from(c);
@@ -716,13 +722,23 @@ fn block_comment(chars: &mut Peekable<Chars>, pos: &mut Pos, start: Pos) -> Resu
 }
 
 // A string without `{` is a plain `Str`.
-fn string(chars: &mut Peekable<Chars>, pos: &mut Pos, start: Pos) -> Result<Token, String> {
+fn string(
+    chars: &mut Peekable<Chars>,
+    pos: &mut Pos,
+    start: Pos,
+    depth: usize,
+) -> Result<Token, String> {
+    if depth == MAX_DEPTH {
+        return Err(format!(
+            "{start}: nesting is too deep, the limit is {MAX_DEPTH}"
+        ));
+    }
     let mut pieces = Vec::new();
     let mut text = String::new();
     loop {
         if eat(chars, pos, '{') {
             pieces.push(Piece::Text(std::mem::take(&mut text)));
-            pieces.push(Piece::Code(lex(chars, pos, Some(start))?));
+            pieces.push(Piece::Code(lex(chars, pos, Some(start), depth + 1)?));
             continue;
         }
         let Some(c) = quoted(chars, pos, '"', start, "string")? else {
@@ -1453,6 +1469,16 @@ mod tests {
                 "} 1:14",
                 "end of input 1:14"
             ]
+        );
+    }
+
+    #[test]
+    fn strings_nested_too_deep() {
+        let nested = |n| format!("{}1{}", "\"{".repeat(n), "}\"".repeat(n));
+        assert!(tokens(&nested(MAX_DEPTH)).is_ok());
+        assert_eq!(
+            tokens(&nested(1000)),
+            Err("1:513: nesting is too deep, the limit is 256".to_string())
         );
     }
 

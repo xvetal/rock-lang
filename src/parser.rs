@@ -8,7 +8,7 @@ use crate::ast::{
     Signature, Stmt, StructDecl, Target, TestDecl, TraitDecl, Type, UnaryOp, Variant, has_method,
     is_builtin_trait, is_call, part_of, qualified_name, written,
 };
-use crate::lexer::{Located, NOT_A_FORMAT, Piece, Pos, Token};
+use crate::lexer::{Located, MAX_DEPTH, NOT_A_FORMAT, Piece, Pos, Token};
 use crate::prelude::{OPTION, RESULT, long_name};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -149,9 +149,6 @@ impl fmt::Display for ParseErrorKind {
         }
     }
 }
-
-// The parser, checker and compiler handle nesting recursively, so it is limited.
-const MAX_DEPTH: usize = 256;
 
 type StructFields = (Vec<(String, Pos, Expr)>, Option<Box<Expr>>);
 
@@ -1101,7 +1098,7 @@ impl Parser {
         let outer = self.names.len();
         self.names.push(Name::Body);
         (self.names).extend(params.iter().map(|p| Name::Var(p.name.clone())));
-        let body = self.block();
+        let body = self.nested(Self::block);
         self.names.truncate(outer);
         self.in_fn = false;
         self.in_method = false;
@@ -2304,7 +2301,7 @@ impl Parser {
     }
 
     fn pattern(&mut self) -> Result<Pattern, ParseError> {
-        let first = self.alternative()?;
+        let first = self.nested(Self::alternative)?;
         if self.peek() != &Token::Pipe {
             return Ok(first);
         }
@@ -2312,7 +2309,7 @@ impl Parser {
         let mut alternatives = vec![first];
         while self.peek() == &Token::Pipe {
             self.advance();
-            alternatives.push(self.alternative()?);
+            alternatives.push(self.nested(Self::alternative)?);
         }
         Ok(Pattern {
             kind: PatternKind::Or(alternatives),
@@ -7412,6 +7409,19 @@ mod tests {
                 ")".repeat(MAX_DEPTH + 1)
             );
             assert_eq!(parse_type(&ty), Err(at(ParseErrorKind::TooDeep, 1, 771)));
+            assert_eq!(
+                parse_program(&format!(
+                    "{}{}",
+                    "fn f() { ".repeat(MAX_DEPTH + 1),
+                    "}".repeat(MAX_DEPTH + 1)
+                )),
+                Err(at(ParseErrorKind::TooDeep, 1, 9 * MAX_DEPTH + 10))
+            );
+            let pattern = format!("{}_{}", "(".repeat(1000), ")".repeat(1000));
+            assert_eq!(
+                parse(&format!("match 1 {{ {pattern} => 1 }}")),
+                Err(at(ParseErrorKind::TooDeep, 1, 11 + MAX_DEPTH - 1))
+            );
             assert_eq!(
                 parse(&format!("f{}", "()".repeat(MAX_DEPTH + 1))),
                 Err(at(ParseErrorKind::TooDeep, 1, 514))
